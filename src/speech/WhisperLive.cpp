@@ -4,7 +4,7 @@
 
 #include "WhisperLive.h"
 
-#include "AUI/Curl/ACurlMulti.h"
+#include "AUI/Thread/AThreadPool.h"
 #include "AUI/Json/AJson.h"
 
 #include <range/v3/range/conversion.hpp>
@@ -77,12 +77,18 @@ WhisperLive::WhisperLive(Config config): mWebsocket(_new<AWebsocket>(std::move(c
     });
 
 
-    ACurlMulti::global() << mWebsocket;
+    mRun = AThreadPool::global().async([websocket = mWebsocket] { websocket->run(); });
+    mRun.onException([](const AException& e) { ALogger::err(LOG_TAG) << "Connection failed: " << e; });
+}
+
+WhisperLive::~WhisperLive() {
+    mWebsocket->close();
 }
 
 void WhisperLive::writePcm16khz(std::vector<float> samples) {
-    ACurlMulti::global().getThread()->enqueue([websocket = mWebsocket, samples = std::move(samples)] {
-        websocket->writeBinary(AByteBufferView(reinterpret_cast<const char*>(samples.data()), samples.size() * sizeof(float)));
-    });
+    if (!mConnected) {
+        return;
+    }
+    mWebsocket->writeBinary(AByteBufferView(reinterpret_cast<const char*>(samples.data()), samples.size() * sizeof(float)));
 }
 

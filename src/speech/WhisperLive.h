@@ -2,6 +2,7 @@
 #include "AUI/Common/AObject.h"
 #include "AUI/Common/AString.h"
 #include "AUI/Curl/AWebsocket.h"
+#include "AUI/Thread/AFuture.h"
 
 class WhisperLive: public AObject {
 public:
@@ -11,6 +12,7 @@ public:
         AString model = "base";
     };
     WhisperLive(Config config);
+    ~WhisperLive() override;
 
     void writePcm16khz(std::vector<float> samples);
 
@@ -30,5 +32,6 @@ public:
 
 private:
     AArc<AWebsocket> mWebsocket;
+    AFuture<> mRun = nullptr;   // AWebsocket::run() blocks until the connection is over
     bool mConnected = false;
 };
