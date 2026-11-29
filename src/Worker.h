@@ -28,7 +28,6 @@ private:
     ALogger mLogger{"kuni_worker{}.log"_format(mName)};
     AppBase& mApp;
     ASet<AString> mWorkerPins;
-    AFuture<> mCoroutine;
     std::shared_ptr<bool> mAliveToken = std::make_shared<bool>(true);
     bool mWakeUp = false;
     bool mAskCalledThisTurn = false;
@@ -39,6 +38,9 @@ private:
         s.sessionId = "kuni_main_coro({})"_format(mName);
         return s;
     }();
+
+    // the worker's coroutine. Declared last: AAsyncHolder cancels and waits for it before the members above die.
+    AAsyncHolder mAsync;
 
     AFuture<> handleNotification(std::shared_ptr<bool> alive, NotificationManager::Notification notification);
 

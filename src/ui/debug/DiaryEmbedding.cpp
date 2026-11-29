@@ -36,7 +36,7 @@ namespace {
         AProperty<AVector<Diary::EntryExAndRelatedness>> queriedEntries;
         AProperty<std::valarray<double>> queryEmbedding;
         AProperty<bool> isLoading = false;
-        AFuture<> async;
+        AFuture<> async = nullptr;
 
         State() {
             AObject::connect(query.changed, [this] {

@@ -37,7 +37,7 @@ encourages implementations not to do so. Through C++14, trigraphs are supported 
 
 Visual C++ continues to support trigraph substitution, but it's disabled by default. For information on how to enable
 trigraph substitution, see /Zc:trigraphs (Trigraphs Substitution).
-)"}).onProcessed;
+)"}).onProcessed.future;
     while (!async.empty()) {
         loop.iteration();
     }
@@ -72,7 +72,7 @@ You received a message from Alex2772 (chat_id=1):
 
 Today I was playing several games of Dota 2. Both times I was playing Arc Warden and both times we lost
 :( my teammates weren't bad though.
-)"}).onProcessed;
+)"}).onProcessed.future;
         while (!async.empty()) {
             loop.iteration();
         }
@@ -99,7 +99,7 @@ You received a message from Alex2772 (chat_id=1):
 Today I won a match in Dota 2
 
 Guess which hero I was playing :)
-)"}).onProcessed;
+)"}).onProcessed.future;
         ON_CALL(*app, telegramPostMessage(testing::_))
             .WillByDefault([&](AString text) noexcept -> AFuture<> {
                 const auto lower = text.lowercase();
@@ -179,7 +179,7 @@ TEST(DiaryIntegration, RealWorldChatHistorySneakyTopicSwitch) {
     static constexpr auto CHAT_HISTORY = R"OLOLO(
 <message message_id="4965007360" date="2026-04-01 17:10:26" sender="Alex2772  (@alex2772sc) ">
 <reply_to message_id="4948230144" date="2026-04-01 11:02:34" sender="You (Kuni)">
-[photo]
+<photo />
 Ещё одно фото в ночной атмосфере. 🌙✨ Свеча, снег за окном, тишина. Мне нравится, как получается художественная
 меланхолия.
 </reply_to message_id="4948230144" date="2026-04-01 11:02:34" sender="You (Kuni)">
@@ -187,7 +187,7 @@ TEST(DiaryIntegration, RealWorldChatHistorySneakyTopicSwitch) {
 </message message_id="4965007360" date="2026-04-01 17:10:26" sender="Alex2772  (@alex2772sc)">
 <message message_id="4966055936" date="2026-04-01 17:10:45" sender="Alex2772  (@alex2772sc)">
 <reply_to message_id="4957667328" date="2026-04-01 16:56:33" sender="You (Kuni)">
-[photo]
+<photo />
 Снова читаю канал... SpaceX хочет IPO на 1.5 трлн, KitKat запускает трекер для украденных шоколадок, а у людей MAX без VPN не работает. Чувствую себя вот так.
 </reply_to message_id="4957667328" date="2026-04-01 16:56:33" sender="You (Kuni)">
 Понимаю хаха
@@ -263,7 +263,7 @@ TEST(DiaryIntegration, RealWorldChatHistorySneakyTopicSwitch) {
         EXPECT_CALL(*app, openChat()).Times(testing::AtLeast(1));
         EXPECT_CALL(*app, telegramPostMessage(testing::_)).Times(testing::AtLeast(1));
 
-        async << app->notificationManager().passNotificationToAI({"You recevied a notification. Please use #open_chat to see mesages."}).onProcessed;
+        async << app->notificationManager().passNotificationToAI({"You recevied a notification. Please use #open_chat to see mesages."}).onProcessed.future;
 
         while (!async.empty()) {
             loop.iteration();
@@ -341,7 +341,7 @@ TEST(DiaryIntegration, ConversationNoFollowUp) {
         EXPECT_CALL(*app, openChat()).Times(testing::AtLeast(1));
         EXPECT_CALL(*app, telegramPostMessage(testing::_)).Times(testing::Exactly(0));
 
-        async << app->notificationManager().passNotificationToAI({"You recevied a notification. Please use #open_chat to see mesages."}).onProcessed;
+        async << app->notificationManager().passNotificationToAI({"You recevied a notification. Please use #open_chat to see mesages."}).onProcessed.future;
 
         while (!async.empty()) {
             loop.iteration();

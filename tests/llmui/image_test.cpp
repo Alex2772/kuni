@@ -36,7 +36,7 @@ static AArc<IOpenAIChat::StreamingResponse> makeStreamingTextResponse(AString co
         },
         .usage = { .prompt_tokens = 10, .completion_tokens = 5, .total_tokens = 15 },
     };
-    result->completed.supplyValue();
+    result->completed = AFuture<>::fromValue();
     return result;
 }
 
