@@ -38,6 +38,10 @@ services:
     command: --medvram --api
     mem_limit: 24g
     memswap_limit: 24g # same value = no swap, OOM-kill + restart instead of leaking
+    environment:
+      # image presets LD_PRELOAD (libcusparse), which makes webui.sh skip tcmalloc;
+      # without tcmalloc glibc malloc fragments RAM until the cgroup OOM-kills python
+      LD_PRELOAD: "/usr/lib/x86_64-linux-gnu/libtcmalloc_minimal.so.4 /usr/local/cuda-12.1/targets/x86_64-linux/lib/libcusparse.so.12"
 #    command: --lowvram --api # replace with this if your PC is a potato
     restart: always
     ports:
@@ -132,36 +136,4 @@ services:
       retries: 3
       start_period: 60s
 
-# uncomment below if you want a dashboard with stats
-
-  prometheus:
-    image: prom/prometheus:latest
-    volumes:
-      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml
-      - ./bin/prometheus/data:/prometheus
-    ports:
-      - "9090:9090"
-    restart: always
-    command:
-      - '--config.file=/etc/prometheus/prometheus.yml'
-      - '--storage.tsdb.path=/prometheus'
-#      - '--web.enable-admin-api'
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
-
-  grafana:
-    image: grafana/grafana:latest
-    volumes:
-      - ./bin/grafana/data:/var/lib/grafana
-      - ./grafana/dashboards:/var/lib/grafana/dashboards
-      - ./grafana/dashboards.yml:/etc/grafana/provisioning/dashboards/main.yaml
-      - ./grafana/datasources:/etc/grafana/provisioning/datasources
-    ports:
-      - "3000:3000"
-    restart: always
-    depends_on:
-      - prometheus
-    environment:
-      - GF_SECURITY_ADMIN_USER=admin
-      - GF_SECURITY_ADMIN_PASSWORD=admin # IMPORTANT: change this
-      - GF_USERS_ALLOW_SIGN_UP=false
+# prometheus + grafana moved to 192.168.100.3:~/kuni-monitoring (grafana: http://192.168.100.3:3000)
