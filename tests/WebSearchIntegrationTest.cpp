@@ -110,7 +110,7 @@ TEST(WebSearchIntegration, SearchAppAI) {
     IEventLoop::Handle h(&loop);
     AAsyncHolder async;
 
-    async << app->notificationManager().passNotificationToAI({"You received a notification. Use #openChat"}).onProcessed;
+    async << app->notificationManager().passNotificationToAI({"You received a notification. Use #openChat"}).onProcessed.future;
 
     while (!async.empty()) {
         loop.iteration();

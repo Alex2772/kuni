@@ -11,6 +11,7 @@
 #include "util/timeouts.h"
 #include "AUI/Thread/AFuture.h"
 #include "AUI/Util/kAUI.h"
+#include "util/Signal.h"
 
 static constexpr auto LOG_TAG = "llmui::video_note";
 
@@ -37,7 +38,7 @@ static AFuture<AOptional<AString>> tryTelegramPremiumTranscription(
     }
 
     // Wait for updateMessageContent with the transcription result.
-    AFuture<AString> transcriptionFuture;
+    const auto transcription = ManualFuture<AString>::create();
     auto eventSubscription = AObject::connect(telegram.onEvent, AObject::GENERIC_OBSERVER, [=](AArc<const td::td_api::Object> event) {
         auto update = ITelegramClient::tryCastTo<const td::td_api::updateMessageContent>(*event);
         if (!update) {
@@ -56,11 +57,11 @@ static AFuture<AOptional<AString>> tryTelegramPremiumTranscription(
         }
         if (auto srr = ITelegramClient::tryCastTo<const td::td_api::speechRecognitionResultText>(
                 *updateVideo->video_note_->speech_recognition_result_)) {
-            transcriptionFuture.supplyValue(srr->text_);
+            transcription.resolve(srr->text_);
         } else if (
             auto error = ITelegramClient::tryCastTo<const td::td_api::speechRecognitionResultError>(
                 *updateVideo->video_note_->speech_recognition_result_)) {
-            transcriptionFuture.supplyValue(error->error_->message_);
+            transcription.resolve(error->error_->message_);
         }
         else {
             ALOG_TRACE(LOG_TAG) << "speech recognition result is pending, keep waiting";
@@ -82,7 +83,7 @@ static AFuture<AOptional<AString>> tryTelegramPremiumTranscription(
     ALOG_TRACE(LOG_TAG) << "tryTelegramPremiumTranscription: transcriptionFuture (awaiting)";
     AString text;
     try {
-        text = co_await transcriptionFuture.withTimeout(timeouts::TELEGRAM_SPEECH_RECOGNITION);
+        text = co_await transcription.future.withTimeout(timeouts::TELEGRAM_SPEECH_RECOGNITION);
     } catch (const AException& e) {
         ALogger::warn(LOG_TAG) << "tryTelegramPremiumTranscription: no transcription result, falling back: " << e;
         co_return std::nullopt;

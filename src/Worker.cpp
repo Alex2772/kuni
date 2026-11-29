@@ -398,7 +398,7 @@ Worker::Worker(size_t name, AppBase& app): mName(name), mApp(app) {
     getThread()->enqueue([=, this, alive = mAliveToken] {
         if (!*alive)
             return;
-        mCoroutine = mApp.notificationManager().run(mWorkerPins, [=, this](NotificationManager::Notification notification) -> AFuture<bool> {
+        mAsync << mApp.notificationManager().run(mWorkerPins, [=, this](NotificationManager::Notification notification) -> AFuture<bool> {
             co_await handleNotification(alive, std::move(notification));
             co_return *alive;
         });

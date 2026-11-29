@@ -115,7 +115,7 @@ struct IOpenAIChat {
 
     struct StreamingResponse {
         AProperty<Response> response = Response{};
-        AFuture<> completed{};
+        AFuture<> completed = nullptr;
     };
 
     struct Session: AVector<Message> {

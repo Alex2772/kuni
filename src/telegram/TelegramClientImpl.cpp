@@ -35,10 +35,10 @@ AFuture<ITelegramClient::Object> TelegramClientImpl::sendQuery(td::td_api::objec
     }
 
     auto query_id = ++mCurrentQueryId;
-    AFuture<ITelegramClient::Object> result;
-    mHandlers.emplace(query_id, [result](Object object) { result.supplyValue(std::move(object)); });
+    const auto result = ManualFuture<ITelegramClient::Object>::create();
+    mHandlers.emplace(query_id, [result](Object object) { result.resolve(std::move(object)); });
     mClientManager->send(mClientId, query_id, std::move(f));
-    co_return co_await result;
+    co_return co_await result.future;
 }
 
 void TelegramClientImpl::initClientManager() {
@@ -172,7 +172,7 @@ void TelegramClientImpl::commonHandler(td::tl::unique_ptr<td::td_api::Object> ob
                     [&](td::td_api::connectionStateReady&) {
                         connectionState = ConnectionState::CONNECTED;
                         ALogger::info(LOG_TAG) << "Connection state: connected";
-                        mWaitForConnection.supplyValue();
+                        mWaitForConnection.resolve();
                     },
                     [&](td::td_api::connectionStateConnecting&) { connectionState = ConnectionState::CONNECTING; },
                     [&](td::td_api::connectionStateConnectingToProxy&) {
@@ -307,8 +307,8 @@ void TelegramClientImpl::commonHandler(td::tl::unique_ptr<td::td_api::Object> ob
                   dst = cacheForThisChat[newId] = cacheForThisChat[oldId] = _new<Cached<td::td_api::message>>();
               }
               dst->tg = std::move(*u.message_);
-              if (!dst->populated.hasResult()) {
-                  dst->populated.supplyValue();
+              if (dst->populated == nullptr || !dst->populated.hasResult()) {
+                  dst->populated = AFuture<>::fromValue();
               }
           },
           [this](td::td_api::updateChatAddedToList& u) {
@@ -340,8 +340,8 @@ void TelegramClientImpl::commonHandler(td::tl::unique_ptr<td::td_api::Object> ob
                   dst = cacheForThisChat[newId] = cacheForThisChat[oldId] = _new<Cached<td::td_api::message>>();
               }
               dst->tg = std::move(*u.message_);
-              if (!dst->populated.hasResult()) {
-                  dst->populated.supplyValue();
+              if (dst->populated == nullptr || !dst->populated.hasResult()) {
+                  dst->populated = AFuture<>::fromValue();
               }
           },
           [&](auto& i) {},

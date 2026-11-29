@@ -48,7 +48,7 @@ struct ITelegramClient {
     template<typename TgObject>
     struct Cached {
         TgObject tg;
-        AFuture<> populated;
+        AFuture<> populated = nullptr;
     };
 
     [[nodiscard]]

@@ -117,7 +117,7 @@ protected:
 private:
     _<MetricsBreadcumbs> mMetricBreadcumbs = _new<MetricsBreadcumbs>();
     const Init mInit;
-    AFuture<> mNotificationsSignal;
+    AFuture<> mNotificationsSignal = nullptr;
     _<ATimer> mWakeupTimer;
     NotificationManager mNotificationManager;
     AString mSystemPromptSuffix;

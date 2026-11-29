@@ -154,11 +154,11 @@ Act proactively!
         AOptional<MetricsBreadcumbs::Point> metric;
     };
     auto state = _new<State>();
-    notification.onStartedProcessing.onSuccess([this, state] {
+    notification.onStartedProcessing.future.onSuccess([this, state] {
         mActingProactively = true;
         state->metric.emplace(metricBreadcumbs(), "function", "actProactively");
     });
-    notification.onProcessed.onSuccess([this, state] {
+    notification.onProcessed.future.onSuccess([this, state] {
         mActingProactively = false;
         state->metric = std::nullopt;
     });

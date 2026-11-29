@@ -35,7 +35,7 @@ public:
 static AArc<IOpenAIChat::StreamingResponse> makeStreamingResponse(IOpenAIChat::Response resp) {
     auto result = _new<IOpenAIChat::StreamingResponse>();
     result->response.raw = std::move(resp);
-    result->completed.supplyValue();
+    result->completed = AFuture<>::fromValue();
     return result;
 }
 

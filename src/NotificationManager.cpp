@@ -23,18 +23,18 @@ NotificationManager::passNotificationToAI(Notification notification) {
 
     if (result.notification.pin) {
         // wake up suitable worker based on pin.
-        for (const auto& worker : mWorkers) {
+        for (const auto& worker : *mWorkers) {
             if (worker.pins.contains(*result.notification.pin)) {
-                worker.wakeUp.supplyValue();
+                worker.wakeUp.resolve();
                 return result;
             }
         }
     }
 
     // wake up first idle worker.
-    for (const auto& worker : mWorkers) {
-        if (!worker.wakeUp.hasValue()) {
-            worker.wakeUp.supplyValue();
+    for (const auto& worker : *mWorkers) {
+        if (!worker.wakeUp.isResolved()) {
+            worker.wakeUp.resolve();
             return result;
         }
     }
@@ -68,7 +68,7 @@ int NotificationManager::effectivePriority(const NotificationHandle& handle) con
     // chat is "warm" right now, so prefer continuing that conversation over unrelated ones - this creates a
     // natural burst of quick back-and-forth replies. Recomputed on every call (not cached at insertion time),
     // so the boost evaporates by itself the moment the worker flushes/loses the pin - no explicit cooldown needed.
-    if (handle.notification.pin && ranges::any_of(mWorkers, [&](const Worker& worker) {
+    if (handle.notification.pin && ranges::any_of(*mWorkers, [&](const Worker& worker) {
             return worker.pins.contains(*handle.notification.pin);
         })) {
         result += config().notificationHotPinBoost;
@@ -94,7 +94,7 @@ NotificationManager::nextNotification(ASet<AString>& pins) {
     AOptional<std::deque<NotificationHandle>::const_iterator> best;
     for (auto it = mNotifications.begin(); it != mNotifications.end(); ++it) {
         if (it->notification.pin && !pins.contains(*it->notification.pin) &&
-            ranges::any_of(mWorkers, [&](const Worker& worker) { return worker.pins.contains(*it->notification.pin); })) {
+            ranges::any_of(*mWorkers, [&](const Worker& worker) { return worker.pins.contains(*it->notification.pin); })) {
             // this notification is pinned to other worker, skip.
             continue;
         }

@@ -26,8 +26,7 @@ public:
     TelegramMock() {
         auto* p = this;
         ON_CALL(*p, waitForConnection).WillByDefault([]() -> const AFuture<>& {
-            static AFuture<> ready;
-            ready.supplyValue();
+            static AFuture<> ready = AFuture<>::fromValue();
             return ready;
         });
     }

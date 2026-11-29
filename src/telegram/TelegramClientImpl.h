@@ -1,5 +1,6 @@
 #pragma once
 #include "ITelegramClient.h"
+#include "util/Signal.h"
 
 #include <td/telegram/Client.h>
 #include <td/telegram/td_api.h>
@@ -26,13 +27,13 @@ public:
 
     [[nodiscard]]
     const AFuture<>& waitForConnection() const noexcept override {
-        return mWaitForConnection;
+        return mWaitForConnection.future;
     }
 
     [[nodiscard]] int64_t myId() const override { return mMyId; }
 
 private:
-    AFuture<> mWaitForConnection;
+    Signal mWaitForConnection = Signal::create();
     _<ATimer> mTgUpdateTimer;
     std::unique_ptr<td::ClientManager> mClientManager;
     td::ClientManager::ClientId mClientId{};

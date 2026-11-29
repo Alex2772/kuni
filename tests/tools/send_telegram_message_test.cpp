@@ -21,10 +21,9 @@ public:
     MOCK_METHOD(const AFuture<>&, waitForConnection, (), (const, noexcept, override));
     MOCK_METHOD(int64_t, myId, (), (const, override));
 
-    AFuture<> ready;
+    AFuture<> ready = AFuture<>::fromValue();
 
     TelegramMock() {
-        ready.supplyValue();
         ON_CALL(*this, waitForConnection).WillByDefault([this]() -> const AFuture<>& {
             return ready;
         });
@@ -122,7 +121,7 @@ TEST(SendTelegramMessageTest, SuccessSimpleText) {
     // but since there are no Kuni's previous messages, the loop over history is skipped.
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_))
         .Times(1)
-        .WillRepeatedly(testing::Return(AFuture(std::valarray<double>{-0.2})));
+        .WillRepeatedly(testing::Return(AFuture<std::valarray<double>>::fromValue(std::valarray<double>{-0.2})));
 
     auto tool = tools::sendTelegramMessage(
         telegram, openAI, chat, std::move(messages));
@@ -311,7 +310,7 @@ TEST(SendTelegramMessageTest, ReplyToExistingMessage) {
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_))
         .Times(1)
-        .WillRepeatedly(testing::Return(AFuture(std::valarray<double>{-0.2})));
+        .WillRepeatedly(testing::Return(AFuture<std::valarray<double>>::fromValue(std::valarray<double>{-0.2})));
 
     auto tool = tools::sendTelegramMessage(
         telegram, openAI, chat, std::move(messages));
@@ -348,7 +347,7 @@ TEST(SendTelegramMessageTest, TooManyMessagesInRowThrows) {
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_))
         .Times(testing::AtLeast(1))
-        .WillRepeatedly(testing::Return(AFuture(std::valarray<double>{-0.2})));
+        .WillRepeatedly(testing::Return(AFuture<std::valarray<double>>::fromValue(std::valarray<double>{-0.2})));
 
     auto tool = tools::sendTelegramMessage(
         telegram, openAI, chat, std::move(messages));
@@ -390,7 +389,7 @@ TEST(SendTelegramMessageTest, MultiLineMessageGetsSplit) {
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_))
         .Times(testing::AtLeast(1))
-        .WillRepeatedly(testing::Return(AFuture(std::valarray<double>{-0.2})));
+        .WillRepeatedly(testing::Return(AFuture<std::valarray<double>>::fromValue(std::valarray<double>{-0.2})));
 
     auto tool = tools::sendTelegramMessage(
         telegram, openAI, chat, std::move(messages));
@@ -423,7 +422,7 @@ TEST(SendTelegramMessageTest, InvalidPhotoFilenameSlash) {
         });
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_))
         .Times(0)
-        .WillRepeatedly(testing::Return(AFuture(std::valarray<double>{-0.2})));
+        .WillRepeatedly(testing::Return(AFuture<std::valarray<double>>::fromValue(std::valarray<double>{-0.2})));
 
     auto tool = tools::sendTelegramMessage(
         telegram, openAI, chat, std::move(messages));
@@ -460,7 +459,7 @@ TEST(SendTelegramMessageTest, InvalidPhotoFilenameDotDot) {
         });
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_))
         .Times(0)
-        .WillRepeatedly(testing::Return(AFuture(std::valarray<double>{-0.2})));
+        .WillRepeatedly(testing::Return(AFuture<std::valarray<double>>::fromValue(std::valarray<double>{-0.2})));
 
     auto tool = tools::sendTelegramMessage(
         telegram, openAI, chat, std::move(messages));
@@ -497,7 +496,7 @@ TEST(SendTelegramMessageTest, InvalidAudioFilenameSlash) {
         });
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_))
         .Times(0)
-        .WillRepeatedly(testing::Return(AFuture(std::valarray<double>{-0.2})));
+        .WillRepeatedly(testing::Return(AFuture<std::valarray<double>>::fromValue(std::valarray<double>{-0.2})));
 
     auto tool = tools::sendTelegramMessage(
         telegram, openAI, chat, std::move(messages));
@@ -573,7 +572,7 @@ TEST(SendTelegramMessageTest, RepeatDetectionThrows) {
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_))
         .Times(testing::AtLeast(2))
-        .WillRepeatedly(testing::Return(AFuture(embeddingVec)));
+        .WillRepeatedly(testing::Return(AFuture<std::valarray<double>>::fromValue(embeddingVec)));
 
     // sendQuery may be called for typing action before the throw
     EXPECT_CALL(*telegram, sendQuery(testing::_))
@@ -615,7 +614,7 @@ TEST(SendTelegramMessageTest, FirstMessageEncouragesFollowUp) {
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_))
         .Times(1)
-        .WillRepeatedly(testing::Return(AFuture(std::valarray<double>{-0.2})));
+        .WillRepeatedly(testing::Return(AFuture<std::valarray<double>>::fromValue(std::valarray<double>{-0.2})));
 
     auto tool = tools::sendTelegramMessage(
         telegram, openAI, chat, std::move(messages));

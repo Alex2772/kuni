@@ -21,10 +21,9 @@ public:
     MOCK_METHOD(AFuture<Object>, sendQuery, (td::td_api::object_ptr<td::td_api::Function> f), (override));
     MOCK_METHOD(const AFuture<>&, waitForConnection, (), (const, noexcept, override));
     MOCK_METHOD(int64_t, myId, (), (const, override));
-    AFuture<> ready;
+    AFuture<> ready = AFuture<>::fromValue();
 
     TelegramMock() {
-        ready.supplyValue();
         ON_CALL(*this, waitForConnection).WillByDefault([this]() -> const AFuture<>& {
             return ready;
         });
@@ -141,7 +140,7 @@ TEST(GetChatPhotoTest, HasPhotoSuccess) {
         },
         .usage = { .prompt_tokens = 10, .completion_tokens = 5, .total_tokens = 15 },
     };
-    fakeStreaming->completed.supplyValue();
+    fakeStreaming->completed = AFuture<>::fromValue();
 
     EXPECT_CALL(*openAI, chatStreaming(testing::_, testing::_))
         .Times(1)

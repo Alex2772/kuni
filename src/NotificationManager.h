@@ -2,6 +2,7 @@
 #include "OpenAITools.h"
 #include "AUI/Util/kAUI.h"
 #include "AUI/Thread/AFuture.h"
+#include "util/Signal.h"
 
 #include <chrono>
 #include <deque>
@@ -46,12 +47,12 @@ public:
         /**
          * @brief Resolves when the notification was passed to the worker.
          */
-        AFuture<> onStartedProcessing;
+        Signal onStartedProcessing = Signal::create();
 
         /**
          * @brief Resolved by the worker when the notification pass completely processed.
          */
-        AFuture<> onProcessed;
+        Signal onProcessed = Signal::create();
 
         /**
          * @brief Time point the notification was inserted into the queue.
@@ -74,18 +75,21 @@ public:
             { workerCallback(std::move(h)) } -> aui::same_as<AFuture<bool>>;
         }
     AFuture<> run(ASet<AString>& workerPins, WorkerCallback worker) {
-        auto workerRegistrationToken = mWorkers.insert(mWorkers.end(), Worker { workerPins });
-        AUI_DEFER { mWorkers.erase(workerRegistrationToken); };
+        // the coroutine owns a reference to the list: when it is resumed after the manager is gone (cancellation or
+        // abandoned wakeUp are delivered asynchronously), the cleanup below must not touch a dead manager.
+        const auto workers = mWorkers;
+        auto workerRegistrationToken = workers->insert(workers->end(), Worker { workerPins });
+        AUI_DEFER { workers->erase(workerRegistrationToken); };
         while (true) {
             auto handle = nextNotification(workerPins);
             if (!handle) {
-                co_await workerRegistrationToken->wakeUp;
-                workerRegistrationToken->wakeUp =  AFuture<>();   // reset
+                co_await workerRegistrationToken->wakeUp.future;
+                workerRegistrationToken->wakeUp = Signal::create();   // reset
                 continue;
             }
             handle->notification.message += "\nCurrent time: {} UTC"_format(std::chrono::system_clock::now());
-            handle->onStartedProcessing.supplyValue();
-            AUI_DEFER { handle->onProcessed.supplyValue(); };
+            handle->onStartedProcessing.resolve();
+            AUI_DEFER { handle->onProcessed.resolve(); };
             if (!co_await worker(std::move(handle->notification))) {
                 break;
             }
@@ -118,9 +122,9 @@ private:
     std::deque<NotificationHandle> mNotifications;
     struct Worker {
         const ASet<AString>& pins;
-        AFuture<> wakeUp;
+        Signal wakeUp = Signal::create();
     };
-    std::list<Worker> mWorkers;
+    std::shared_ptr<std::list<Worker>> mWorkers = std::make_shared<std::list<Worker>>();
 
     /**
      * @brief Finds next notification to process.
