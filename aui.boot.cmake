@@ -1097,8 +1097,10 @@ function(auib_import AUI_MODULE_NAME URL)
                 foreach (_entry ${AUI_BOOT_ROOT_ENTRIES})
                     list(APPEND FORWARDED_LIBS "-D${_entry}")
                 endforeach()
+                # Newer AUI Boot packages use this marker to avoid waiting on the parent's repository lock.
                 set(FINAL_CMAKE_ARGS
                         -DAUI_BOOT=TRUE
+                        -DAUI_BOOT_INSIDE=TRUE
                         --no-warn-unused-cli # zaebalo
                         ${FORWARDED_LIBS}
                         ${AUIB_IMPORT_CMAKE_ARGS}
