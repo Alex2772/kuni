@@ -439,6 +439,20 @@ TEST(OpenAIChat, MessageToJsonSimple) {
     EXPECT_EQ(json[0]["content"].asString(), "plain text message");
 }
 
+TEST(OpenAIChat, ToolReplyNameIsSerialized) {
+    IOpenAIChat::Message msg {
+        .role = IOpenAIChat::Message::Role::TOOL,
+        .content = "tool result",
+        .tool_call_id = "call_1",
+        .name = "search_chats",
+    };
+    const auto json = aui::to_json(IOpenAIChat::Session { msg });
+    ASSERT_EQ(json.asArray().size(), 1u);
+    EXPECT_EQ(json[0]["role"].asString(), "tool");
+    EXPECT_EQ(json[0]["tool_call_id"].asString(), "call_1");
+    EXPECT_EQ(json[0]["name"].asString(), "search_chats");
+}
+
 TEST(OpenAIChat, MessageToJsonAssistantWithReasoning) {
     IOpenAIChat::Message msg{
         .role = IOpenAIChat::Message::Role::ASSISTANT,

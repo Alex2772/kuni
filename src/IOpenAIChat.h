@@ -45,6 +45,7 @@ struct IOpenAIChat {
           } role;
         String content;
         String tool_call_id;
+        String name;
         String reasoning;
         String reasoning_content; // deepseek requires this
         struct ToolCall {
@@ -72,6 +73,7 @@ struct IOpenAIChat {
             role = other.role;
             content += other.content;
             tool_call_id = other.tool_call_id;
+            name = other.name;
             reasoning += other.reasoning;
             reasoning_content += other.reasoning_content;
 
@@ -220,10 +222,11 @@ AJSON_FIELDS(IOpenAIChat::Message::ToolCall,
 AJSON_FIELDS(IOpenAIChat::Message,
              (role, "role", AJsonFieldFlags::OPTIONAL)
              (content, "content", AJsonFieldFlags::OPTIONAL)
+             (name, "name", AJsonFieldFlags::OPTIONAL)
              (reasoning, "reasoning", AJsonFieldFlags::OPTIONAL)
              (reasoning_content, "reasoning_content", AJsonFieldFlags::OPTIONAL)
-             (tool_call_id, "tool_call_id", AJsonFieldFlags::OPTIONAL)(tool_calls, "tool_calls",
-                                                                          AJsonFieldFlags::OPTIONAL))
+             (tool_call_id, "tool_call_id", AJsonFieldFlags::OPTIONAL)
+             (tool_calls, "tool_calls", AJsonFieldFlags::OPTIONAL))
 
 AJSON_FIELDS(IOpenAIChat::Response::Choice,
              AJSON_FIELDS_ENTRY(index) AJSON_FIELDS_ENTRY(message) AJSON_FIELDS_ENTRY(finish_reason))
@@ -286,4 +289,3 @@ AJSON_FIELDS(IOpenAIChat::AudioTranscription,
              AJSON_FIELDS_ENTRY(text)
              AJSON_FIELDS_ENTRY(segments)
              )
-

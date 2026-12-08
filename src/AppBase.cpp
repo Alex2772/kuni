@@ -88,6 +88,10 @@ AppBase::AppBase(Init init): mInit(std::move(init)), mDiary({
 }
 
 AFuture<> AppBase::diaryDumpMessages(IOpenAIChat::Session& temporaryContext) {
+    co_await diaryDumpMessages(temporaryContext, temporaryContext.size());
+}
+
+AFuture<> AppBase::diaryDumpMessages(IOpenAIChat::Session& temporaryContext, size_t count) {
     std::unique_lock lock(mWorkingMemoryLock, std::defer_lock);
     while (!lock.try_lock()) {
         co_await AThread::asyncSleep(1s);
@@ -97,27 +101,44 @@ AFuture<> AppBase::diaryDumpMessages(IOpenAIChat::Session& temporaryContext) {
     // mDiary.reload(); // will find plagiarism against all entries. // commented out: exclude plagiarism checks for
     // included entries
     AUI_DEFER { mDiary.reload(); };
-    if (temporaryContext.empty()) {
+    if (count > temporaryContext.size()) {
+        count = temporaryContext.size();
+    }
+    if (count == 0) {
         co_return;
     }
+    IOpenAIChat::Session retired(temporaryContext.begin(), temporaryContext.begin() + count);
+    retired.sessionId = temporaryContext.sessionId;
+    auto archiveDir = mInit.workingDir / "context_archive";
+    archiveDir.makeDirs();
+    const auto archiveName = "{}.json"_format(std::chrono::system_clock::now().time_since_epoch().count());
+    AJson::Array archive;
+    for (const auto& message : retired) {
+        archive << aui::to_json(message);
+    }
+    AFileOutputStream(archiveDir / archiveName) << AJson::toString(archive);
+
     AString previousWorkingMemory;
     if ((mInit.workingDir / WORKING_MEMORY_PATH).isRegularFileExists()) {
         AByteBuffer buf;
         buf << AFileInputStream(mInit.workingDir / WORKING_MEMORY_PATH);
         previousWorkingMemory = AStringView(buf.data(), buf.size());
     }
-    auto importantThingsToRemember = util::importantThingsToRemember(*this, *openAI(), temporaryContext, previousWorkingMemory);
+    auto importantThingsToRemember = util::importantThingsToRemember(*this, *openAI(), retired, previousWorkingMemory);
 
-    co_await util::diarySaveEntries(mDiary, temporaryContext, {
-        .systemPrompt = getSystemPrompt(),
-        // no tools should be involved.
-    });
+    co_await util::diarySaveEntries(
+        mDiary,
+        retired,
+        {
+          .systemPrompt = getSystemPrompt(),
+          // no tools should be involved.
+        });
     {
         // do it in separate lines: first, we wait for LLM response, second, we overwrite file (destructive operation).
         auto workingMemoryMd = co_await importantThingsToRemember;
         AFileOutputStream(mInit.workingDir / WORKING_MEMORY_PATH) << workingMemoryMd;
     }
-    temporaryContext.clear();
+    temporaryContext.erase(temporaryContext.begin(), temporaryContext.begin() + count);
     mSystemPromptSuffix.clear();
 }
 

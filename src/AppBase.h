@@ -23,6 +23,7 @@ public:
 
     AFuture<> diaryDumpMessages();
     AFuture<> diaryDumpMessages(IOpenAIChat::Session& temporaryContext);
+    AFuture<> diaryDumpMessages(IOpenAIChat::Session& temporaryContext, size_t count);
 
     void actProactively();
 

@@ -405,6 +405,7 @@ private:
               },
             },
             .priority = priority,
+            .chatId = chat->id_,
             .pin = "<chat id=\"{}\" />"_format(chat->id_),
         });
 

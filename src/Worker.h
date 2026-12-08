@@ -33,6 +33,8 @@ private:
     bool mWakeUp = false;
     bool mAskCalledThisTurn = false;
     aui::float_within_0_1 mRelevanceThreshold = 0.5f;
+    size_t mRequestsSinceCompaction = 0;
+    int64_t mLastTokenCount = 0;
 
     IOpenAIChat::Session mTemporaryContext = [this] {
         IOpenAIChat::Session s;

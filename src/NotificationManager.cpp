@@ -47,6 +47,12 @@ void NotificationManager::removeNotifications(const AString& substring) {
     }), mNotifications.end());
 }
 
+bool NotificationManager::hasPendingNotificationForChat(int64_t chatId) const {
+    return ranges::any_of(mNotifications, [chatId](const NotificationHandle& handle) {
+        return handle.notification.chatId == chatId;
+    });
+}
+
 AOptional<NotificationManager::NotificationHandle>
 NotificationManager::nextNotification(ASet<AString>& pins) {
     auto take = [&](std::deque<NotificationHandle>::const_iterator it) {

@@ -10,6 +10,7 @@
 #include "NotificationManager.h"
 #include "AppBase.h"
 #include "IOpenAIChat.h"
+#include "util/context_compaction.h"
 
 #include <random>
 
@@ -85,8 +86,13 @@ static AFuture<> processShortcutOpen(NotificationManager::Notification& notifica
 }
 
 [[nodiscard]]
-static bool
-processIgnoreChance(ALogger& logger, IOpenAIChat::Session& temporaryContext, bool& canIgnore, const IOpenAIChat::Message& lastLLMResponse) {
+static bool notificationHasPendingUpdate(const NotificationManager& notifications, int64_t chatId) {
+    return chatId != 0 && notifications.hasPendingNotificationForChat(chatId);
+}
+
+[[nodiscard]]
+static bool processIgnoreChance(
+    ALogger& logger, IOpenAIChat::Session& temporaryContext, bool& canIgnore, const IOpenAIChat::Message& lastLLMResponse) {
 #ifndef AUI_TESTS_MODULE
     if (std::uniform_real_distribution(0.f, 1.f)(gRandomEngine) < config().suggestIgnoreChance) {   // attempt to make
                                                                                                     // LLM lazy and
@@ -103,6 +109,7 @@ processIgnoreChance(ALogger& logger, IOpenAIChat::Session& temporaryContext, boo
                         "Error: do you really want to continue? Think again; repeat `{}` to continue or call wait() to finish."_format(
                             AStringView(tc.function.name)),
                     .tool_call_id = tc.id,
+                    .name = tc.function.name,
                 };
             }
             logger.info(LOG_TAG) << "Begging LLM to be lazy (ignore message)";
@@ -127,9 +134,10 @@ AFuture<> Worker::handleNotification(std::shared_ptr<bool> alive, NotificationMa
 
         mLogger.info(LOG_TAG) << "Processing notification: " << notification.message;
 
+        size_t notificationIndex = mTemporaryContext.size();
         mTemporaryContext << IOpenAIChat::Message {
             .role = IOpenAIChat::Message::Role::USER,
-            .content = std::move(notification.message),
+            .content = notification.message,
         };
 
         // naxyi was here.
@@ -183,6 +191,23 @@ AFuture<> Worker::handleNotification(std::shared_ptr<bool> alive, NotificationMa
         }
 
     naxyi_preserve_ctx:
+        if (mRequestsSinceCompaction >= 32 ||
+            (mLastTokenCount > 0 && static_cast<size_t>(mLastTokenCount) >= config().diaryTokenCountTrigger)) {
+            const auto count = util::compactableContextPrefixSize(mTemporaryContext, notificationIndex);
+            if (count > 0) {
+                try {
+                    co_await mApp.diaryDumpMessages(mTemporaryContext, count);
+                    notificationIndex -= count;
+                    mRequestsSinceCompaction = 0;
+                    mLastTokenCount = 0;
+                } catch (const AException& e) {
+                    mLogger.err(LOG_TAG) << "Context compaction failed; keeping history: " << e;
+                }
+            }
+        }
+        if (pauseFlag) {
+            co_return;
+        }
         updateTools(notification.actions);
         if (!mAskCalledThisTurn) {
             // remind LLM to call #ask before responding.
@@ -236,6 +261,13 @@ AFuture<> Worker::handleNotification(std::shared_ptr<bool> alive, NotificationMa
             co_return std::move(*response->response);
         }();
         AUI_ASSERT(AThread::current() == getThread());
+
+        ++mRequestsSinceCompaction;
+        mLastTokenCount = botAnswer.usage.prompt_tokens > 0 ? botAnswer.usage.prompt_tokens : botAnswer.usage.total_tokens;
+        if (notificationHasPendingUpdate(mApp.notificationManager(), notification.chatId)) {
+            mLogger.info(LOG_TAG) << "Discarding stale draft; newer notification is queued for chat " << notification.chatId;
+            co_return;
+        }
 
         if (botAnswer.choices.empty() || botAnswer.choices.at(0).message.tool_calls.empty()) {
             // no tool calls.
@@ -307,13 +339,14 @@ AFuture<> Worker::handleNotification(std::shared_ptr<bool> alive, NotificationMa
                 // the standard AException workflow which is used for technical errors (such as you were
                 // banned, or no internet connection) whose are meaningful to LLM and it can adopt to.
 
-                if (botAnswer.usage.prompt_tokens > config().diaryTokenCountTrigger) {
-                    // we are stuck; ignore the event
-                    mLogger.warn("AppBase")
-                        << "LLM can't find proper response to the notification; "
-                           "context is overflown. Ignoring event and dumping context";
-                    co_await diaryDumpMessages();
-                    co_return;
+                if (mLastTokenCount > 0 && static_cast<size_t>(mLastTokenCount) >= config().diaryTokenCountTrigger) {
+                    if (util::compactableContextPrefixSize(mTemporaryContext) == 0) {
+                        mLogger.warn(LOG_TAG)
+                            << "Context is over the configured threshold but has no compactable "
+                               "prefix";
+                        co_return;
+                    }
+                    goto naxyi_preserve_ctx;
                 }
                 goto naxyi_preserve_ctx;
             }
@@ -324,11 +357,7 @@ AFuture<> Worker::handleNotification(std::shared_ptr<bool> alive, NotificationMa
         }
 
         if (pauseFlag) {
-        finish:
-            if (botAnswer.usage.total_tokens >= config().diaryTokenCountTrigger) {
-                co_await diaryDumpMessages();
-            }
-            co_return;
+            goto naxyi_preserve_ctx;
         }
         if (!notification.actions.handlers().empty()) {
             mTemporaryContext.last().content +=
@@ -362,13 +391,14 @@ AFuture<> Worker::handleNotification(std::shared_ptr<bool> alive, NotificationMa
     }
 }
 
-Worker::Worker(size_t name, AppBase& app): mName(name), mApp(app) {
+Worker::Worker(size_t name, AppBase& app) : mName(name), mApp(app) {
     mAliveToken = _new<bool>(true);
 
-    getThread()->enqueue([=, alive = mAliveToken] {
+    getThread()->enqueue([this, alive = mAliveToken] {
         if (!*alive)
             return;
-        mCoroutine = mApp.notificationManager().run(mWorkerPins, [=](NotificationManager::Notification notification) -> AFuture<bool> {
+        mCoroutine = mApp.notificationManager().run(
+            mWorkerPins, [this, alive](NotificationManager::Notification notification) -> AFuture<bool> {
             co_await handleNotification(alive, std::move(notification));
             co_return *alive;
         });
@@ -380,8 +410,8 @@ Worker::~Worker() { *mAliveToken = false; }
 AString Worker::takeDiaryEntry(const Diary::EntryExAndRelatedness& i) {
     mLogger.trace(LOG_TAG) << "takeDiaryEntry: " << i.entry->id;
     if (ranges::any_of(mTemporaryContext, [&](const IOpenAIChat::Message& m) {
-        return m.content.contains(i.entry->freeformBody);
-    })) {
+            return m.content.contains(i.entry->freeformBody);
+        })) {
         // if mTemporaryContext already contains this diary entry verbatim - we don't need to reinclude it - it makes
         // no sense to consume tokens for the same thing.
         //
@@ -391,7 +421,9 @@ AString Worker::takeDiaryEntry(const Diary::EntryExAndRelatedness& i) {
 
     i.entry->metadata.score += (i.relatedness - 0.5f) * 2.f;
     i.entry->incrementUsageCount();
-    mLogger.info("AppBase") << "Loaded into context: " << i.entry->id << ".md relatedness=" << i.relatedness << "\n" << i.entry->freeformBody;
+    mLogger.info("AppBase")
+        << "Loaded into context: " << i.entry->id << ".md relatedness=" << i.relatedness << "\n"
+        << i.entry->freeformBody;
     auto formattedTag = "{} additional_context just_for_reasoning no_plagiarism no_copy"_format("your_diary_page");
     AString result = "<{}>\n{}\n</{}>\n"_format(formattedTag, i.entry->freeformBody, formattedTag);
     mApp.diary().unload(i.entry);

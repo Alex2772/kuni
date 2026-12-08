@@ -14,6 +14,7 @@
 //
 
 #include "NotificationManager.h"
+#include "util/context_compaction.h"
 #include <gmock/gmock.h>
 #include <AUI/Thread/AEventLoop.h>
 #include <AUI/Thread/AAsyncHolder.h>
@@ -453,4 +454,74 @@ TEST_F(NotificationManagerUnitTest, TwoWorkersEachKeepOwnPinnedChat) {
     while (!mAsync.empty()) {
         mLoop.iteration();
     }
+}
+
+TEST_F(NotificationManagerUnitTest, ReportsPendingNotificationForMatchingChatOnly) {
+    NotificationManager manager;
+    manager.passNotificationToAI({
+      .message = "new message",
+      .actions = emptyActions(),
+      .chatId = 42,
+    });
+
+    EXPECT_TRUE(manager.hasPendingNotificationForChat(42));
+    EXPECT_FALSE(manager.hasPendingNotificationForChat(43));
+
+    manager.removeNotifications("new message");
+    EXPECT_FALSE(manager.hasPendingNotificationForChat(42));
+}
+
+TEST_F(NotificationManagerUnitTest, CompactionKeepsRecentToolExchangeIntact) {
+    IOpenAIChat::Session context;
+    auto append = [&](IOpenAIChat::Message::Role role, AString content) {
+        context << IOpenAIChat::Message { .role = role, .content = std::move(content) };
+    };
+    for (int i = 0; i < 5; ++i) {
+        append(IOpenAIChat::Message::Role::USER, "old-{}"_format(i));
+    }
+    append(IOpenAIChat::Message::Role::ASSISTANT, "tool calls");
+    append(IOpenAIChat::Message::Role::TOOL, "tool result 1");
+    append(IOpenAIChat::Message::Role::TOOL, "tool result 2");
+    append(IOpenAIChat::Message::Role::USER, "recent request");
+    append(IOpenAIChat::Message::Role::ASSISTANT, "recent response");
+    append(IOpenAIChat::Message::Role::TOOL, "recent tool result 1");
+    append(IOpenAIChat::Message::Role::TOOL, "recent tool result 2");
+
+    const auto prefix = util::compactableContextPrefixSize(context);
+    ASSERT_EQ(prefix, 5u);
+    EXPECT_EQ(context[prefix].role, IOpenAIChat::Message::Role::ASSISTANT);
+    EXPECT_EQ(context[prefix + 1].role, IOpenAIChat::Message::Role::TOOL);
+    EXPECT_EQ(context[prefix + 2].role, IOpenAIChat::Message::Role::TOOL);
+    EXPECT_EQ(context.size() - prefix, 7u);
+}
+
+TEST_F(NotificationManagerUnitTest, CompactionWaitsUntilMoreThanSixMessages) {
+    IOpenAIChat::Session context;
+    for (int i = 0; i < 6; ++i) {
+        context << IOpenAIChat::Message {
+            .role = IOpenAIChat::Message::Role::USER,
+            .content = "message-{}"_format(i),
+        };
+    }
+    EXPECT_EQ(util::compactableContextPrefixSize(context), 0u);
+}
+
+TEST_F(NotificationManagerUnitTest, CompactionPreservesActiveNotificationInOrder) {
+    IOpenAIChat::Session context;
+    auto append = [&](IOpenAIChat::Message::Role role, AString content) {
+        context << IOpenAIChat::Message { .role = role, .content = std::move(content) };
+    };
+    append(IOpenAIChat::Message::Role::USER, "old request 1");
+    append(IOpenAIChat::Message::Role::USER, "old request 2");
+    append(IOpenAIChat::Message::Role::ASSISTANT, "tool calls");
+    append(IOpenAIChat::Message::Role::TOOL, "tool result");
+    append(IOpenAIChat::Message::Role::USER, "active notification");
+    for (int i = 0; i < 7; ++i) {
+        append(IOpenAIChat::Message::Role::ASSISTANT, "follow-up-{}"_format(i));
+    }
+
+    const auto prefix = util::compactableContextPrefixSize(context, 4);
+    EXPECT_EQ(prefix, 4u);
+    EXPECT_EQ(context[prefix].content, "active notification");
+    EXPECT_EQ(context[prefix].role, IOpenAIChat::Message::Role::USER);
 }

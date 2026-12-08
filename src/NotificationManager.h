@@ -29,6 +29,9 @@ public:
          */
         int priority = 0;
 
+        /** Telegram chat that produced this notification, if applicable. */
+        int64_t chatId = 0;
+
         /**
          * @brief Optional freeform pin token that poisons the worker that will process the notification.
          * @details
@@ -96,6 +99,8 @@ public:
      * Can be used to remove obsolete notifications from the queue.
      */
     void removeNotifications(const AString& substring);
+
+    [[nodiscard]] bool hasPendingNotificationForChat(int64_t chatId) const;
 
 private:
     std::deque<NotificationHandle> mNotifications;
