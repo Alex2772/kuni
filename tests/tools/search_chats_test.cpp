@@ -185,3 +185,58 @@ TEST(SearchChatsTest, AtPrefixStripped) {
 
     EXPECT_TRUE(result.contains("No chats found")) << "result = " << result;
 }
+
+TEST(SearchChatsTest, TrimsQueryAndSkipsUsernameLookupForChatNames) {
+    auto telegram = _new<TelegramMock>();
+    EXPECT_CALL(*telegram, sendQuery(testing::_))
+        .WillOnce([](td::td_api::object_ptr<td::td_api::Function> query) -> AFuture<ITelegramClient::Object> {
+            EXPECT_EQ(query->get_id(), td::td_api::searchChatsOnServer::ID);
+            const auto& search = static_cast<const td::td_api::searchChatsOnServer&>(*query);
+            EXPECT_EQ(search.query_, "My channel");
+            co_return td::td_api::make_object<td::td_api::chats>();
+        });
+
+    auto tool = tools::searchChats(std::move(telegram));
+    OpenAITools actions {};
+    auto result = util::await_synchronously(tool.handler({
+      .tools = actions,
+      .args = AJson::Object { { "query", "  My channel \n" } },
+      .temporaryContext = {},
+      .allToolCalls = {},
+    }));
+    EXPECT_TRUE(result.contains("No chats found"));
+}
+
+TEST(SearchChatsTest, RejectedUsernamePreservesTitleMatch) {
+    auto telegram = _new<TelegramMock>();
+    EXPECT_CALL(*telegram, sendQuery(testing::_))
+        .WillOnce([](td::td_api::object_ptr<td::td_api::Function> query) -> AFuture<ITelegramClient::Object> {
+            EXPECT_EQ(query->get_id(), td::td_api::searchChatsOnServer::ID);
+            auto chats = td::td_api::make_object<td::td_api::chats>();
+            chats->chat_ids_ = { config().papikChatId };
+            co_return chats;
+        })
+        .WillOnce([](td::td_api::object_ptr<td::td_api::Function> query) -> AFuture<ITelegramClient::Object> {
+            EXPECT_EQ(query->get_id(), td::td_api::getChat::ID);
+            auto chat = td::td_api::make_object<td::td_api::chat>();
+            chat->id_ = config().papikChatId;
+            chat->title_ = "My channel";
+            chat->type_ = td::td_api::make_object<td::td_api::chatTypePrivate>();
+            co_return chat;
+        })
+        .WillOnce([](td::td_api::object_ptr<td::td_api::Function> query) -> AFuture<ITelegramClient::Object> {
+            EXPECT_EQ(query->get_id(), td::td_api::searchPublicChat::ID);
+            co_return td::td_api::make_object<td::td_api::error>(400, "USERNAME_INVALID");
+        });
+
+    auto tool = tools::searchChats(std::move(telegram));
+    OpenAITools actions {};
+    auto result = util::await_synchronously(tool.handler({
+      .tools = actions,
+      .args = AJson::Object { { "query", "mychannel" } },
+      .temporaryContext = {},
+      .allToolCalls = {},
+    }));
+    EXPECT_TRUE(result.contains("My channel")) << result;
+    EXPECT_TRUE(result.contains("existing_chats")) << result;
+}
