@@ -4,12 +4,14 @@
 
 #include "send_telegram_message.h"
 
+#include "speech/VoiceGenerator.h"
 #include "prompts.h"
 #include "AUI/IO/AFileInputStream.h"
 #include "AUI/Util/kAUI.h"
 #include "llmui/telegram.h"
 #include "util/cosine_similarity.h"
 #include "util/post_message.h"
+#include "util/is_accessible_from_lockdown.h"
 
 #include <random>
 #include <range/v3/algorithm/contains.hpp>
@@ -23,18 +25,29 @@ static constexpr auto LOG_TAG = "tools::sendTelegramMessage";
 using namespace std::chrono_literals;
 extern std::default_random_engine gRandomEngine;
 
+tools::VoiceSynthesis tools::configuredVoiceSynthesis() {
+    if (!config().capabilityRecordVoice) {
+        return {};
+    }
+    return [](AString speech) -> AFuture<APath> {
+        VoiceGenerator generator;
+        co_return (co_await generator.generate(std::move(speech), "ru", 1.2)).path;
+    };
+}
+
 OpenAITools::Tool tools::sendTelegramMessage(
     _<ITelegramClient> telegram,
     _<IOpenAIChat> openAI,
     _<td::td_api::chat> chat,
-    _<td::td_api::array<td::td_api::object_ptr<td::td_api::message>>> messages) {
-
+    _<td::td_api::array<td::td_api::object_ptr<td::td_api::message>>> messages,
+    VoiceSynthesis synthesize) {
     struct State {
         int messagesInARow = 0;
         int64_t lastReplyToMessageId = 0;
     };
 
-    return {
+    const bool canGenerateVoice = static_cast<bool>(synthesize);
+    OpenAITools::Tool tool{
         .name = "send_telegram_message",
         .description = "Sends a message to the \"{}\" chat. Requirements:\n"
            "- before asking them a question, double-check yourself with #ask_query\n"
@@ -46,7 +59,7 @@ OpenAITools::Tool tools::sendTelegramMessage(
                     {
                         {"text", {
                             .type = "string",
-                            .description = "Text of the message. May not be specified if photo_filename is set. "
+                            .description = "Text of the message. May not be specified if photo_filename or speech is set. "
                             "Pass null if not sending any text (e.g., when sending only a photo/audio).",
                             .nullable = true},
                         },
@@ -76,6 +89,7 @@ OpenAITools::Tool tools::sendTelegramMessage(
         .handler = [telegram = std::move(telegram),
                     openAI = std::move(openAI),
                     chat = std::move(chat),
+                    synthesize = std::move(synthesize),
                     state = _new<State>(0),
                     messages = std::move(messages)
                     ](OpenAITools::Ctx ctx) -> AFuture<AString> {
@@ -84,8 +98,11 @@ OpenAITools::Tool tools::sendTelegramMessage(
                 throw AException("Too many messages in a row. Don't spam!");
             }
 
+            const AString speech = ctx.args["speech"].asStringOpt().valueOr("").trim(" \r\n\t");
+            const bool isRecordingVoiceNote = !speech.empty() && static_cast<bool>(synthesize);
             auto isTyping = _new<std::atomic_bool>(true);
-            auto typingCoro = [](_weak<ITelegramClient> telegram, int64_t chatId, _<std::atomic_bool> isTyping) -> AFuture<> {
+            auto typingCoro = [](_weak<ITelegramClient> telegram, int64_t chatId, _<std::atomic_bool> isTyping, bool isRecordingVoiceNote)
+                -> AFuture<> {
                 while (isTyping->load()) {
                     {
                         auto tg = telegram.lock();
@@ -93,11 +110,17 @@ OpenAITools::Tool tools::sendTelegramMessage(
                             // we don't want to prolong lifetime of telegram (mostly because of unit tests)
                             break;
                         }
-                        tg->sendQuery(ITelegramClient::toPtr(td::td_api::sendChatAction(chatId, {}, {}, ITelegramClient::toPtr(td::td_api::chatActionTyping()))));
+                        td::td_api::object_ptr<td::td_api::ChatAction> chatAction;
+                        if (isRecordingVoiceNote) {
+                            chatAction = ITelegramClient::toPtr(td::td_api::chatActionRecordingVoiceNote());
+                        } else {
+                            chatAction = ITelegramClient::toPtr(td::td_api::chatActionTyping());
+                        }
+                        tg->sendQuery(ITelegramClient::toPtr(td::td_api::sendChatAction(chatId, {}, {}, std::move(chatAction))));
                     }
                     co_await AThread::asyncSleep(500ms);
                 }
-            }(telegram, chat->id_, isTyping);
+            }(telegram, chat->id_, isTyping, isRecordingVoiceNote);
             AUI_DEFER { isTyping->store(false); };
 
             if (ctx.args.contains("chat_id")) {
@@ -120,8 +143,16 @@ OpenAITools::Tool tools::sendTelegramMessage(
                 return value;
             }();
 
-            if (message.empty() && photoFilename.empty() && audioFilename.empty()) {
-                co_return "Error: At least one of \"text\", \"photo_filename\" or \"audio_filename\" must be populated";
+            if (!speech.empty()) {
+                if (!synthesize) {
+                    co_return "Error: voice generation is disabled";
+                }
+                if (!message.empty() || !photoFilename.empty() || !audioFilename.empty()) {
+                    co_return "Error: send speech on its own";
+                }
+            }
+            if (speech.empty() && message.empty() && photoFilename.empty() && audioFilename.empty()) {
+                co_return "Error: At least one of \"text\", \"photo_filename\", \"audio_filename\" or \"speech\" must be populated";
             }
             if (!photoFilename.empty() && !audioFilename.empty()) {
                 co_return "Error: cannot attach both photo and audio in a single message";
@@ -147,7 +178,7 @@ OpenAITools::Tool tools::sendTelegramMessage(
             }
 
 #ifndef AUI_TESTS_MODULE
-            if (photoFilename.empty() && audioFilename.empty()) {
+            if (speech.empty() && photoFilename.empty() && audioFilename.empty()) {
                 bool shouldRemind = std::uniform_real_distribution<>(0.0, 1.0)(gRandomEngine) < config().toolReminderProbability;
                 if (shouldRemind) {
                     AString reminderMessage = "Constant texting is too dull for the user!\n";
@@ -160,7 +191,7 @@ OpenAITools::Tool tools::sendTelegramMessage(
                         reminderMessage += "- Consider sending photos from your gallery or generated by #take_photo tool to make the conversation more lively and engaging!\n";
                     }
                     if (config().capabilityRecordVoice) {
-                        reminderMessage += "- Consider recording voice notes by #record_audio tool and sending them to make the conversation more lively and engaging!\n";
+                        reminderMessage += "- Consider sending a voice note with the speech parameter to make the conversation more lively and engaging!\n";
                     }
                     throw AException(reminderMessage);
                 }
@@ -341,6 +372,13 @@ OpenAITools::Tool tools::sendTelegramMessage(
             // LLM uses "—" (long dash) instead of "-". fix it.
             message = message.replacedAll("—", "-");
 
+            if (!speech.empty()) {
+                if (!co_await util::isAccessibleFromLockdown(*telegram, chat->id_)) {
+                    co_return "Error: chat is restricted by lockdown";
+                }
+                audioPath = co_await synthesize(speech);
+            }
+
             AString result;
             // actually send a message. we don't really need to wait until tdlib reports message sent
             // successfully (this is exactly when in telegram desktop the message status changes from clock
@@ -379,7 +417,7 @@ OpenAITools::Tool tools::sendTelegramMessage(
 
             if (state->messagesInARow > 5) {
                 result += "\n\nWarning: you have sent {} messages in a row! Give your participant space to breathe!"_format(state->messagesInARow);
-            } else if (state->messagesInARow < 3) {
+            } else if (state->messagesInARow < 3 && speech.empty() && audioFilename.empty()) {
                 // in addition to prompt, we'll encourage llm to add a follow-up messages to make dialogs more
                 // natural:
                 // - (1) hi~
@@ -392,4 +430,15 @@ OpenAITools::Tool tools::sendTelegramMessage(
             co_return result;
         },
     };
+    if (canGenerateVoice) {
+        tool.parameters.properties["speech"] = {
+            .type = "string",
+            .description =
+                "Generate and send a short voice note. Supply just the spoken words, without other attachments or "
+                "text.",
+            .nullable = true,
+        };
+        tool.parameters.required << "speech";
+    }
+    return tool;
 }

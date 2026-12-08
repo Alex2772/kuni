@@ -3,6 +3,7 @@
 //
 
 #include "tools/send_telegram_message.h"
+#include "prompts.h"
 #include "../common.h"
 #include "AUI/Thread/AAsyncHolder.h"
 #include "AUI/Thread/AEventLoop.h"
@@ -555,17 +556,15 @@ TEST(SendTelegramMessageTest, RepeatDetectionThrows) {
     auto messages = _new<td::td_api::array<td::td_api::object_ptr<td::td_api::message>>>();
     messages->push_back(makeMessage(1, 123456 /* Kuni's ID */, "Hello there!"));
 
-    EXPECT_CALL(*telegram, myId())
-        .Times(testing::AtLeast(1))
-        .WillRepeatedly(testing::Return(123456 /* Kuni's ID */));
+    EXPECT_CALL(*telegram, myId()).Times(testing::AtLeast(1)).WillRepeatedly(testing::Return(123456 /* Kuni's ID */));
 
     // Embedding: return a vector that will produce high similarity
     // We return the same vector for both calls (target and history) -> cosine_similarity = 1.0
-    std::valarray<double> embeddingVec = {0.1, 0.2, 0.3, 0.4, 0.5};
+    std::valarray<double> embeddingVec = { 0.1, 0.2, 0.3, 0.4, 0.5 };
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_))
         .Times(testing::AtLeast(2))
-        .WillRepeatedly(testing::Return(AFuture(embeddingVec)));
+        .WillRepeatedly([embeddingVec](IOpenAIChat::Params, AString) { return AFuture(embeddingVec); });
 
     // sendQuery may be called for typing action before the throw
     EXPECT_CALL(*telegram, sendQuery(testing::_))
@@ -574,19 +573,20 @@ TEST(SendTelegramMessageTest, RepeatDetectionThrows) {
             co_return co_await dispatchSendQuery(std::move(f));
         });
 
-    auto tool = tools::sendTelegramMessage(
-        telegram, openAI, chat, std::move(messages));
+    auto tool = tools::sendTelegramMessage(telegram, openAI, chat, std::move(messages));
 
-    OpenAITools tools{};
-    EXPECT_THROW(
+    OpenAITools tools {};
+    try {
         util::await_synchronously(tool.handler({
-            .tools = tools,
-            .args = AJson::Object{{"text", "Hello there!"}},
-            .temporaryContext = {},
-            .allToolCalls = {},
-        })),
-        AException
-    );
+          .tools = tools,
+          .args = AJson::Object { { "text", "Hello there!" } },
+          .temporaryContext = {},
+          .allToolCalls = {},
+        }));
+        FAIL() << "Expected repeat detection to reject the message";
+    } catch (const AException& e) {
+        EXPECT_TRUE(e.getMessage().contains(prompts().antiRepeatPrompt)) << e.getMessage();
+    }
 }
 
 // ===========================================================================
@@ -614,11 +614,56 @@ TEST(SendTelegramMessageTest, FirstMessageEncouragesFollowUp) {
 
     OpenAITools tools{};
     auto result = util::await_synchronously(tool.handler({
-        .tools = tools,
-        .args = AJson::Object{{"text", "Hi!"}},
-        .temporaryContext = {},
-        .allToolCalls = {},
+      .tools = tools,
+      .args = AJson::Object { { "text", "Hi!" } },
+      .temporaryContext = {},
+      .allToolCalls = {},
     }));
 
     EXPECT_TRUE(result.contains("follow-up")) << "result = " << result;
+}
+
+TEST(SendTelegramMessageTest, GeneratesAndSendsVoiceNoteInOneCall) {
+    auto telegram = _new<TelegramMock>();
+    auto openAI = _new<OpenAIMock>();
+    auto chat = makeChat("Voice Chat");
+    auto messages = makeMessages();
+    int generated = 0;
+    int sent = 0;
+
+    EXPECT_CALL(*telegram, sendQuery(testing::_))
+        .WillRepeatedly([&](td::td_api::object_ptr<td::td_api::Function> query) -> AFuture<ITelegramClient::Object> {
+            if (query->get_id() == td::td_api::sendMessage::ID) {
+                const auto& request = static_cast<const td::td_api::sendMessage&>(*query);
+                EXPECT_EQ(request.input_message_content_->get_id(), td::td_api::inputMessageVoiceNote::ID);
+                ++sent;
+            }
+            co_return co_await dispatchSendQuery(std::move(query));
+        });
+    tools::VoiceSynthesis synthesize = [&](AString speech) -> AFuture<APath> {
+        EXPECT_EQ(speech, "Hello from Kuni");
+        ++generated;
+        co_return TEST_DATA / "audio.ogg";
+    };
+
+    auto tool = tools::sendTelegramMessage(telegram, openAI, chat, messages, std::move(synthesize));
+    ASSERT_TRUE(tool.parameters.properties.contains("speech"));
+    EXPECT_TRUE(tool.parameters.properties["speech"].nullable);
+    EXPECT_THAT(tool.parameters.required, ::testing::Contains("speech"));
+
+    OpenAITools actions {};
+    auto call = [&](AJson args) {
+        return util::await_synchronously(tool.handler({
+          .tools = actions,
+          .args = std::move(args),
+          .temporaryContext = {},
+          .allToolCalls = {},
+        }));
+    };
+
+    EXPECT_TRUE(call(AJson::Object { { "speech", "Hello from Kuni" }, { "text", "conflict" } }).contains("Error"));
+    EXPECT_EQ(generated, 0);
+    EXPECT_TRUE(call(AJson::Object { { "speech", "Hello from Kuni" } }).contains("sent successfully"));
+    EXPECT_EQ(generated, 1);
+    EXPECT_EQ(sent, 1);
 }
