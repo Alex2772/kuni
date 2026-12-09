@@ -1,14 +1,39 @@
 #include "config.h"
+#include "ConfigEnvironment.h"
 
 #include <toml.hpp>
+#include <cmath>
 
 #include "AUI/IO/APath.h"
 #include "AUI/Logging/ALogger.h"
 #include "util/FileWatcher.h"
-#include "AUI/Platform/unix/UnixIoThread.h"
 #include "AUI/Util/kAUI.h"
 
-TOML11_DEFINE_CONVERSION_NON_INTRUSIVE(Endpoint, baseUrl, bearerKey)
+template <>
+struct toml::from<Endpoint> {
+    template <typename T>
+    static Endpoint from_toml(const toml::basic_value<T>& value) {
+        return {
+          .baseUrl = toml::find<std::string>(value, "baseUrl"),
+          .bearerKey = toml::find_or<std::string>(value, "bearerKey", ""),
+          .apiFormat = toml::find_or<std::string>(value, "api_format", "openai_chat"),
+          .anthropicVersion = toml::find_or<std::string>(value, "anthropic_version", "2023-06-01"),
+        };
+    }
+};
+
+template <>
+struct toml::into<Endpoint> {
+    template <typename T>
+    static toml::basic_value<T> into_toml(const Endpoint& value) {
+        toml::basic_value<T> result = typename toml::basic_value<T>::table_type {};
+        result["baseUrl"] = value.baseUrl.toStdString();
+        result["bearerKey"] = value.bearerKey.toStdString();
+        result["api_format"] = value.apiFormat.toStdString();
+        result["anthropic_version"] = value.anthropicVersion.toStdString();
+        return result;
+    }
+};
 TOML11_DEFINE_CONVERSION_NON_INTRUSIVE(EndpointAndModel, endpoint, model)
 
 template <>
@@ -142,6 +167,23 @@ static const std::unordered_map<AStringView, AStringView> CONFIG_COMMENTS = {
       "general.telegram_api_hash",
       "tdlib API hash, acquired on the same page as telegram_api_id.",
     },
+    { "telegram.database_directory", "Private persistent TDLib session directory. Keep separate directories for production and test DCs." },
+    { "telegram.files_directory", "TDLib downloaded files directory; empty uses the TDLib default." },
+    { "telegram.use_test_dc", "Use Telegram's separate test servers and test accounts. Never reuse a production session directory." },
+    { "telegram.interactive_auth", "Allow stdin login prompts. Set false for CI/services; supply KUNI_TELEGRAM_PHONE/CODE/PASSWORD or a logged-in session." },
+    { "telegram.auth_timeout_secs", "Maximum time to complete authentication. Missing noninteractive credentials fail immediately." },
+    { "telegram.language_code", "TDLib client system language code." },
+    { "telegram.device_model", "Device name shown in Telegram active sessions." },
+    { "telegram.proxy.server", "Optional Telegram proxy host. Empty disables explicit proxy configuration." },
+    { "telegram.proxy.port", "Telegram proxy TCP port (1..65535)." },
+    { "telegram.proxy.type", "Telegram proxy protocol: socks5 or http." },
+    { "telegram.proxy.username", "Proxy username; prefer KUNI_TELEGRAM_PROXY_USER." },
+    { "telegram.proxy.password", "Proxy password; prefer KUNI_TELEGRAM_PROXY_PASSWORD." },
+    { "misc.llm_max_output_tokens", "Default maximum generated tokens per chat request." },
+    { "misc.tui_mode", "Terminal output: auto (TTY + TERM + NO_COLOR), plain, or color." },
+    { "misc.tui_show_reasoning", "Show reasoning in terminal output, if supplied by the model." },
+    { "capabilities.proxy.bind_address", "Proxy listen address. Default loopback; use 0.0.0.0 only for deliberate remote access." },
+    { "capabilities.proxy.port", "OpenAI-compatible proxy listen port (1..65535)." },
     {
       "general.llm",
       "Main LLM endpoint. Can be text-only.\n"
@@ -301,6 +343,14 @@ static const std::unordered_map<AStringView, AStringView> CONFIG_COMMENTS = {
       "Frames are spread evenly across the video duration. Higher values give the LLM more context\n"
       "about the video but cost more tokens/time to caption.",
     },
+    { "misc.llm_retry_initial_delay",
+      "Initial retry delay in seconds for HTTP 429, 5xx and transport errors before any stream output." },
+    { "misc.llm_retry_max_delay", "Maximum retry delay in seconds." },
+    { "misc.llm_retry_max_attempts", "Maximum total request attempts, including the first. 0 or 1 disables retries." },
+    { "misc.llm_retry_multiplier", "Exponential retry delay multiplier; must be finite and at least 1." },
+    { "misc.file_logs_enabled",
+      "Save LLM request/response JSON to logs/ and last_query.json. Console logging is independent." },
+    { "misc.proxy_logs_enabled", "Save proxy request traces to logs_proxy/ and data/proxy/last_query.json." },
     {
       "misc.video_min_step_ms",
       "Minimum interval (in milliseconds) between two sampled video frames.\n"
@@ -316,6 +366,15 @@ static const std::unordered_map<AStringView, AStringView> CONFIG_COMMENTS = {
       "capabilities.vision.llm_image_to_text",
       "LLM endpoint and model used to transcribe images/stickers to text.\n"
       "Should be a vision-capable model. Transcriptions are cached to save tokens.",
+    },
+    {
+      "capabilities.vision.max_context_messages",
+      "Maximum number of recent messages included in an image description request.\n"
+      "0 disables conversation context. Embedded image data from previous turns is removed.",
+    },
+    {
+      "capabilities.vision.max_output_tokens",
+      "Maximum output tokens per image/sticker description. Lower this for providers with small output quotas.",
     },
     {
       "capabilities.vision.llm_image_to_text_cheap",
@@ -399,6 +458,14 @@ static const std::unordered_map<AStringView, AStringView> CONFIG_COMMENTS = {
       "If set to false, Kuni will check chats if notification was received during program runtime.\n"
       "LLM is still able to call get_telegram_chats and iterate through them \"manually\"\n"
       "This was implemented as a countermeasure to spamming Kuni's DM.",
+    },
+    {
+      "misc.accept_edited_messages",
+      "Notify Kuni when incoming message text or captions change. Rapid edits are combined after two seconds.",
+    },
+    {
+      "misc.edited_message_max_age_secs",
+      "Maximum age of the original message eligible for edit notifications, in seconds. 0 removes the age limit.",
     },
     {
       "misc.suggest_ignore_chance",
@@ -587,36 +654,12 @@ static Config load(bool saveBack = false) {
         save(toml);
     }
 
-#ifndef AUI_TESTS_MODULE
-    // validation
-    if (out.telegramEnabled) {
-        {
-            const auto& value = toml["general"]["telegram_api_id"];
-            if (value.as_integer() == 0) {
-                ALogger::err(LOG_TAG) << toml::format_error((toml::make_error_info(
-                    "general.telegram_api_id should be populated", value, "the actual value is 0")));
-                std::exit(-1);
-            }
-        }
-        {
-            const auto& value = toml["general"]["telegram_api_hash"];
-            if (value.as_string().empty()) {
-                ALogger::err(LOG_TAG) << toml::format_error((toml::make_error_info(
-                    "general.telegram_api_hash should be populated", value, "the actual string is empty")));
-                std::exit(-1);
-            }
-        }
-        {
-            const auto& value = toml["misc"]["suggest_ignore_chance"];
-            if (value.as_floating() < 0 || value.as_floating() > 0.98f) {
-                ALogger::err(LOG_TAG) << toml::format_error((toml::make_error_info(
-                    "misc.suggest_ignore_chance should be between 0.0 and 1.0",
-                    value,
-                    "the actual value is out of valid range")));
-                std::exit(-1);
-            }
-        }
-    }
+    // Keep credentials out of the TOML auto-save above, also on hot reload.
+    applyEnvironment(out, util::Environment::load());
+#ifdef AUI_TESTS_MODULE
+    validateConfig(out, false);
+#else
+    validateConfig(out);
 #endif
     ALogger::info(LOG_TAG) << CONFIG_TOML << " loaded";
     return out;
@@ -625,6 +668,12 @@ static Config load(bool saveBack = false) {
 emits<> gConfigUpdated;
 
 const Config& config() {
+#ifdef AUI_TESTS_MODULE
+    // Unit tests must not read, rewrite or watch a developer's private config.toml.
+    // Opt-in integration fixtures explicitly apply their environment and restore defaults afterwards.
+    static Config cfg;
+    return cfg;
+#else
     static Config cfg = load(true);
     AUI_DO_ONCE {
         static auto watcher = _new<util::FileWatcher>();
@@ -650,4 +699,5 @@ const Config& config() {
 #endif
     };
     return cfg;
+#endif
 }

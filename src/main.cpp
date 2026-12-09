@@ -21,6 +21,7 @@
 #include "AUI/Image/jpg/JpgImageLoader.h"
 #include "telegram/ITelegramClient.h"
 #include "telegram/TelegramClientImpl.h"
+#include "telegram/MessageEditTracker.h"
 #include "StableDiffusionClientImpl.h"
 #include "OpenAIChatImpl.h"
 #include "OpenAIChatMeasurable.h"
@@ -82,6 +83,8 @@ AEventLoop gEventLoop;
 extern "C" AStringView project_version_info();
 
 class App : public AppBase {
+    MessageEditTracker mMessageEdits;
+
 public:
     AVector<_<IChatHistoryMessageProcessor>> chatHistoryMessageProcessors;
 
@@ -332,6 +335,10 @@ private:
             co_return;
         }
 
+        mMessageEdits.remember(
+            { u->message_->chat_id_, u->message_->id_ },
+            llmui::extractMessageTypeAndText(const_cast<td::td_api::message&>(*u->message_)));
+
         auto chat = co_await mTelegram->getChat(u->message_->chat_id_);
 
         if (chat->notification_settings_) {
@@ -414,6 +421,78 @@ private:
         }
 
         co_return;
+    }
+
+    AFuture<> handleTelegramEvent(AArc<const td::td_api::updateMessageContent> update) {
+        co_await processMessageEdit(update->chat_id_, update->message_id_);
+    }
+
+    AFuture<> handleTelegramEvent(AArc<const td::td_api::updateMessageEdited> update) {
+        co_await processMessageEdit(update->chat_id_, update->message_id_);
+    }
+
+    AFuture<> processMessageEdit(int64_t chatId, int64_t messageId) {
+        if (!config().acceptEditedMessages) {
+            co_return;
+        }
+        const MessageEditTracker::Key key { chatId, messageId };
+        const auto revision = mMessageEdits.schedule(key);
+        AUI_DEFER { mMessageEdits.cancel(key, revision); };
+        if (!co_await util::isAccessibleFromLockdown(*telegram(), chatId) ||
+            !co_await util::isAccessibleFromLockdown(*telegram(), chatId, config().chatNotificationFilter)) {
+            co_return;
+        }
+        // Both TDLib updates can describe the same edit; wait for the final version in a burst.
+        co_await AThread::asyncSleep(2s);
+        if (!mMessageEdits.isCurrent(key, revision) || !config().acceptEditedMessages)
+            co_return;
+        auto msg = co_await mTelegram->sendQueryWithResult(ITelegramClient::toPtr(td::td_api::getMessage(chatId, messageId)));
+        if (!msg || !msg->sender_id_ || !msg->content_ || msg->edit_date_ == 0 || msg->is_outgoing_)
+            co_return;
+        int64_t userId = 0;
+        if (auto user = ITelegramClient::tryCastTo<const td::td_api::messageSenderUser>(*msg->sender_id_))
+            userId = user->user_id_;
+        if (userId == mTelegram->myId())
+            co_return;
+        const auto now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+        if (config().editedMessageMaxAgeSecs.count() > 0 && msg->date_ > 0 &&
+            now - msg->date_ > config().editedMessageMaxAgeSecs.count())
+            co_return;
+        auto chat = co_await mTelegram->getChat(chatId);
+        if (chat->notification_settings_ && chat->notification_settings_->mute_for_ > 0 &&
+            std::uniform_real_distribution<>(0.0, 1.0)(gRandomEngine) < 0.8)
+            co_return;
+        auto text = llmui::extractMessageTypeAndText(*msg);
+        const auto change = mMessageEdits.accept(key, revision, text);
+        if (!change.changed)
+            co_return;
+        auto notification = "<notification chat_id=\"{}\">\nA message in \"{}\" (message_id={}) was edited.\n"_format(
+            chatId, chat->title_, messageId);
+        if (change.previous)
+            notification += "WAS: {}\n"_format(*change.previous);
+        notification += "NOW: {}\n</notification>\nUse #open to see the current chat before replying."_format(text);
+        int priority = userId == config().papikChatId ? 1000 : 0;
+        if (priority == 0 && config().wakeUpOnPinnedChat) {
+            for (const auto& position : chat->positions_) {
+                if (position->is_pinned_)
+                    priority = 100;
+            }
+        }
+        notificationManager().passNotificationToAI({
+          .message = std::move(notification),
+          .actions = { {
+            .name = "open",
+            .description = "Open the edited message's chat",
+            .handler = [this, chatId](OpenAITools::Ctx ctx) -> AFuture<AString> {
+                return llmuiOpenTelegramChat(ctx.logger, ctx.tools, chatId, ctx.temporaryContext);
+            },
+          } },
+          .priority = priority,
+          .chatId = chatId,
+          .pin = "<chat id=\"{}\" />"_format(chatId),
+        });
+        if (priority > 0)
+            wakeUpIfSleeping();
     }
 
     void setOnline(bool online = true) {
@@ -537,6 +616,7 @@ public:
         bool isAdmin = false;
         {
             for (auto& msg : messages | ranges::view::reverse) {
+                mMessageEdits.remember({ chatId, msg->id_ }, llmui::extractMessageTypeAndText(*msg));
                 auto msgFormatted =
                     co_await llmui::formatChatHistoryMessage(*telegram(), *msg, *chat, *openAI(), temporaryContext);
                 for (const auto& i : chatHistoryMessageProcessors) {
@@ -746,9 +826,10 @@ AUI_ENTRY {
     _<App> app;
     _<proxy_server::IProxyServer> proxyServer;
     _<proxy_server::ContextBridge> contextBridge;
+    _<TelegramClientImpl> telegram;
 
     if (config().telegramEnabled) {
-        auto telegram = _new<TelegramClientImpl>();
+        telegram = _new<TelegramClientImpl>();
         async << [](_<ITelegramClient> telegram) -> AFuture<> {
             ALogger::info(LOG_TAG) << "Waiting for Telegram network...";
             co_await telegram->waitForConnection();
@@ -761,7 +842,10 @@ AUI_ENTRY {
             }
         }(telegram);
 
-        AObject::connect(telegram->loggedIn, telegram, [&] {
+        AObject::connect(telegram->loggedIn, telegram, [&, weakTelegram = telegram.weak()] {
+            auto telegram = weakTelegram.lock();
+            if (!telegram || app)
+                return;
             auto openAI = _new<OpenAIChatMeasurable>(std::make_unique<OpenAIChatImpl>());
             app = _new<App>(telegram, openAI);
             async << app->sendNotificationsOnInit();

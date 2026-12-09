@@ -45,16 +45,24 @@ AFuture<IStableDiffusionClient::Txt2ImgResponse> StableDiffusionClientImpl::txt2
         headers << "Authorization: Bearer {}"_format(endpoint.bearerKey);
     }
 
-    auto responseBody = (co_await ACurl::Builder(endpoint.baseUrl + "sdapi/v1/txt2img")
-                                           .withMethod(ACurl::Method::HTTP_POST)
-                                           .withHeaders(std::move(headers))
-                                           .withBody(query.toStdString())
-                                           .withTimeout(config().requestTimeoutSecs)
-                                           .runAsync())
-                                          .body;
-    auto response = AJson::fromBuffer(responseBody);
+    auto httpResponse =
+        co_await ACurl::Builder(endpoint.baseUrl + "sdapi/v1/txt2img")
+            .withMethod(ACurl::Method::HTTP_POST)
+            .withHeaders(std::move(headers))
+            .withBody(query.toStdString())
+            .withTimeout(config().requestTimeoutSecs)
+            .runAsync();
+    const auto status = static_cast<int>(httpResponse.code);
+    if (status < 200 || status >= 300) {
+        throw AException("Stable Diffusion HTTP {}: {}"_format(
+            status, AByteBufferView(httpResponse.body).toStdStringView().substr(0, 500)));
+    }
+    auto response = AJson::fromBuffer(httpResponse.body);
 
     ALOG_TRACE(LOG_TAG) << "Response: " << AJson::toString(response);
+    if (!response.contains("images") || !response["images"].isArray()) {
+        throw AException("Stable Diffusion response has no images array: {}"_format(AJson::toString(response).substr(0, 500)));
+    }
     StableDiffusionClientImpl::Txt2ImgResponse res;
     res.images = response["images"].asArray() | ranges::views::transform([](const AJson& v) { return AImage::fromBuffer(AByteBuffer::fromBase64String(v.asString())); }) | ranges::to_vector;
     res.info = response["info"];

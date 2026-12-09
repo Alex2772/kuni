@@ -28,9 +28,10 @@ AFuture<AString> llmui::image(std::span<const IOpenAIChat::Message> temporaryCon
         context += "<character name=\"{}\">\n"_format(config().characterName);
         context += prompts().characterAppearance;
         context += "\n</character name=\"{}\">\n"_format(config().characterName);
-        for (const auto& i : temporaryContext) {
+        const auto count = std::min(config().visionMaxContextMessages, temporaryContext.size());
+        for (const auto& i : temporaryContext.last(count)) {
             context += "<context_item>\n";
-            context += i.content;
+            context += IOpenAIChat::stripImageEmbeddings(i.content);
             context += "\n</context_item>\n";
         }
 
@@ -55,18 +56,25 @@ AFuture<AString> llmui::image(std::span<const IOpenAIChat::Message> temporaryCon
             }
             return prompts().photoToText;
         }();
-        tryAgain:
-        auto response = co_await openAI.chat({
-            .systemPrompt = prompt,
-            .config = config().llmImageToText,
-        }, { { .role = IOpenAIChat::Message::Role::USER, .content = context }});
-        auto content = std::move(response.choices.at(0).message.content);
-        if (content.trim().empty()) {
-            // probably local model overflown its reasoning so we will try again
-            goto tryAgain;
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            auto response = co_await openAI.chat(
+                {
+                  .systemPrompt = prompt,
+                  .maxOutputTokens = config().visionMaxOutputTokens,
+                  .config = config().llmImageToText,
+                },
+                { { .role = IOpenAIChat::Message::Role::USER, .content = context } });
+            if (response.choices.empty()) {
+                throw AException("Vision model returned no choices");
+            }
+            auto content = std::move(response.choices.at(0).message.content);
+            if (content.trim(" \t\r\n").empty()) {
+                continue;
+            }
+            AFileOutputStream(cache) << static_cast<AString&>(content);
+            co_return "<{} description>\n{}\n</{}>"_format(xmlTag, std::move(content), xmlTag);
         }
-        AFileOutputStream(cache) << static_cast<AString&>(content);
-        co_return "<{} description>\n{}\n</{}>"_format(xmlTag, std::move(content), xmlTag);
+        throw AException("Vision model returned empty descriptions after 3 attempts");
     } catch (const AException& e)
     {
         ALogger::err(LOG_TAG) << "Can't describe photo"  << e;

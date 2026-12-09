@@ -55,6 +55,11 @@ void StreamingFilter::processLine(
         return;
     }
 
+    for (const auto& choice : chunk.choices) {
+        if (choice.index < 0 || choice.index >= 1024) {
+            throw AException("LLM choice index is outside the supported range");
+        }
+    }
     chunk.collectTo(mChoices);
 
     const bool anyUnresolved = ranges::any_of(chunk.choices, [&](const util::openai_streaming::StreamingChunk::Choice& choice) {
@@ -138,15 +143,9 @@ void StreamingFilter::processLine(
         if (!nonInjectedToolCalls.empty()) {
             AJson::Array toolCallsJson;
             for (auto& tc : nonInjectedToolCalls) {
-                toolCallsJson.push_back(AJson::Object{
-                    {"index",    static_cast<int64_t>(tc.index)},
-                    {"id",       tc.id},
-                    {"type",     AString("function")},
-                    {"function", AJson::Object{
-                        {"name",      tc.function.name},
-                        {"arguments", tc.function.arguments},
-                    }},
-                });
+                auto toolCallJson = aui::to_json(tc);
+                toolCallJson["index"] = tc.index;
+                toolCallsJson.push_back(std::move(toolCallJson));
             }
             deltaJson["tool_calls"] = std::move(toolCallsJson);
         }

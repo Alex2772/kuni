@@ -13,6 +13,18 @@
   X(std::int64_t, telegramApiId, 0,"general.telegram_api_id") \
   X(AString,telegramApiHash, "", "general.telegram_api_hash") \
   X(bool, telegramEnabled, true, "general.telegram_enabled") \
+  X(AString, telegramDatabaseDirectory, "tdlib", "telegram.database_directory") \
+  X(AString, telegramFilesDirectory, "", "telegram.files_directory") \
+  X(bool, telegramUseTestDc, false, "telegram.use_test_dc") \
+  X(bool, telegramInteractiveAuth, true, "telegram.interactive_auth") \
+  X(std::chrono::seconds, telegramAuthTimeoutSecs, std::chrono::seconds(120), "telegram.auth_timeout_secs") \
+  X(AString, telegramLanguageCode, "en", "telegram.language_code") \
+  X(AString, telegramDeviceModel, "Desktop", "telegram.device_model") \
+  X(AString, telegramProxyServer, "", "telegram.proxy.server") \
+  X(int, telegramProxyPort, 1080, "telegram.proxy.port") \
+  X(AString, telegramProxyType, "socks5", "telegram.proxy.type") \
+  X(AString, telegramProxyUser, "", "telegram.proxy.username") \
+  X(AString, telegramProxyPassword, "", "telegram.proxy.password") \
   X(EndpointAndModel, llm, (EndpointAndModel{.endpoint={"http://localhost:11434/v1/"},.model="deepseek-v4-flash"}), "general.llm") \
   X(EndpointAndModel, embedding, (EndpointAndModel{.endpoint={"http://localhost:11434/v1/"},.model="qwen3-embedding"}), "general.embedding") \
   X(::Config::LockdownMode, lockdown, ::Config::LockdownMode::PAPIK_ONLY, "general.lockdown") \
@@ -36,12 +48,19 @@
   X(size_t, antiRepeatMaxHistory, 32, "misc.anti_repeat_max_history") \
   X(float, suggestIgnoreChance, 0.1f, "misc.suggest_ignore_chance") \
   X(std::chrono::seconds, requestTimeoutSecs, std::chrono::seconds(30), "misc.request_timeout_secs") \
+  X(int, llmMaxOutputTokens, 8192, "misc.llm_max_output_tokens") \
+  X(std::chrono::seconds, llmRetryInitialDelay, std::chrono::seconds(2), "misc.llm_retry_initial_delay") \
+  X(std::chrono::seconds, llmRetryMaxDelay, std::chrono::seconds(32), "misc.llm_retry_max_delay") \
+  X(size_t, llmRetryMaxAttempts, 5, "misc.llm_retry_max_attempts") \
+  X(float, llmRetryMultiplier, 2.0f, "misc.llm_retry_multiplier") \
   X(size_t, videoMaxFrames, 16, "misc.video_max_frames") \
   X(size_t, videoMinStepMs, 1000, "misc.video_min_step_ms") \
   X(bool, remindUseAsk, true, "misc.remind_use_ask") \
   X(int, typingSimulationMinWpm, 120, "misc.typing_simulation_min_wpm") \
   X(int, typingSimulationMaxWpm, 150, "misc.typing_simulation_max_wpm") \
   X(bool, checkChatsOnStartup, true, "misc.check_chats_on_startup") \
+  X(bool, acceptEditedMessages, true, "misc.accept_edited_messages") \
+  X(std::chrono::seconds, editedMessageMaxAgeSecs, std::chrono::seconds(1800), "misc.edited_message_max_age_secs") \
   X(::Config::LockdownMode, chatNotificationFilter, ::Config::LockdownMode::NONE, "misc.chat_notification_filter") \
   X(bool, canJoinChats, false, "misc.can_join_chats") \
   X(bool, canLeaveChats, true, "misc.can_leave_chats") \
@@ -49,6 +68,8 @@
   X(bool, capabilityWebSearch, false, "capabilities.web_search.enabled") \
   X(AString, webSearchOllamaKey, "", "capabilities.web_search.ollama_bearer_key") \
   X(bool, capabilityVision, false, "capabilities.vision.enabled") \
+  X(size_t, visionMaxContextMessages, 2, "capabilities.vision.max_context_messages") \
+  X(int, visionMaxOutputTokens, 500, "capabilities.vision.max_output_tokens") \
   X(EndpointAndModel, llmImageToText, (EndpointAndModel{.endpoint={"http://localhost:11434/v1/"},.model="qwen3.5:9b"}), "capabilities.vision.llm_image_to_text") \
   X(EndpointAndModel, llmImageToTextCheap, (EndpointAndModel{.endpoint={"http://localhost:11434/v1/"},.model="ministral-3:8b"}), "capabilities.vision.llm_image_to_text_cheap") \
   X(bool, capabilityUseStickers, false, "capabilities.use_stickers.enabled") \
@@ -68,6 +89,12 @@
   X(AString, recordVoiceOpenAIFormat, "mp3", "capabilities.record_voice.openai.response_format") \
   X(int, recordVoiceOpenAIPcmSampleRate, 24000, "capabilities.record_voice.openai.pcm_sample_rate") \
   X(bool, proxyEnabled, false, "capabilities.proxy.enabled") \
+  X(AString, proxyBindAddress, "127.0.0.1", "capabilities.proxy.bind_address") \
+  X(int, proxyPort, 10434, "capabilities.proxy.port") \
+  X(AString, tuiMode, "auto", "misc.tui_mode") \
+  X(bool, tuiShowReasoning, true, "misc.tui_show_reasoning") \
+  X(bool, fileLogsEnabled, true, "misc.file_logs_enabled") \
+  X(bool, proxyLogsEnabled, true, "misc.proxy_logs_enabled")
 
 // clang-format on
 

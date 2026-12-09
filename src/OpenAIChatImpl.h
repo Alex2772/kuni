@@ -3,7 +3,7 @@
 
 /**
  * @brief Concrete implementation of IOpenAIChat that communicates with
- *        an OpenAI-compatible API endpoint (e.g., Ollama, OpenRouter).
+ *        an explicitly selected OpenAI Chat or Anthropic Messages API endpoint.
  */
 struct OpenAIChatImpl: IOpenAIChat {
     _<StreamingResponse> chatStreaming(Params params, IOpenAIChat::Session messages) override;

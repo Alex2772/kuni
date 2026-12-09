@@ -2,160 +2,209 @@
 
 #include <chrono>
 #include <iostream>
-#include <string>
-#include <vector>
+#include <map>
+#include <optional>
+#include <ostream>
+#include <string_view>
+#include <utility>
 
 #include "IOpenAIChat.h"
+#include "terminal.h"
 
 /**
- * @brief Pretty TUI printer for streaming LLM responses.
+ * @brief Append-only terminal renderer for accumulated streaming responses.
  *
- * Prints reasoning in dark grey, content in white, tool calls in yellow -
- * incrementally as chunks arrive, like Claude's terminal output.
- *
- * Usage:
- *   TuiStreamingPrinter printer;
- *   printer.update(response);  // call each time response changes
- *   printer.finish();          // call once streaming is done
+ * update() observes the first choice; fields must be accumulated, append-only snapshots. A shorter
+ * snapshot starts a visibly labelled replacement block. Equal-size edits cannot be detected without
+ * rereading old output. The caller serializes updates/finish and keeps the injected ostream alive.
  */
-struct TuiStreamingPrinter {
-    // ANSI color codes
-    static constexpr const char* RESET  = "\033[0m";
-    static constexpr const char* GREY   = "\033[90m";  // dark grey -- reasoning
-    static constexpr const char* WHITE  = "\033[97m";  // bright white -- content
-    static constexpr const char* YELLOW = "\033[33m";  // yellow -- tool call args
-    static constexpr const char* CYAN   = "\033[36m";  // cyan -- tool call name
-    static constexpr const char* DIM    = "\033[2m";   // dim -- separators
+class TuiStreamingPrinter {
+public:
+    using Mode = util::terminal::Mode;
 
-    TuiStreamingPrinter() {
-        std::cout << GREY << "\xe2\x96\xb8 Thinking...\n" << RESET;
-        mStartTime = std::chrono::steady_clock::now();
+    struct Options {
+        Mode mode = Mode::Auto;
+        bool showReasoning = true;
+        bool showTiming = true;
+        std::optional<util::terminal::Environment> environment;
+    };
+
+    TuiStreamingPrinter() : TuiStreamingPrinter(std::cout, Options{}) {}
+    explicit TuiStreamingPrinter(Options options) : TuiStreamingPrinter(std::cout, std::move(options)) {}
+    explicit TuiStreamingPrinter(std::ostream& output) : TuiStreamingPrinter(output, Options{}) {}
+
+    TuiStreamingPrinter(std::ostream& output, Options options)
+      : mOutput(output),
+        mOptions(std::move(options)),
+        mEnvironment(mOptions.environment ? *mOptions.environment : util::terminal::detectEnvironment(output)),
+        mColor(util::terminal::useColor(mOptions.mode, mEnvironment)) {}
+
+    TuiStreamingPrinter(const TuiStreamingPrinter&) = delete;
+    TuiStreamingPrinter& operator=(const TuiStreamingPrinter&) = delete;
+    TuiStreamingPrinter(TuiStreamingPrinter&&) = delete;
+    TuiStreamingPrinter& operator=(TuiStreamingPrinter&&) = delete;
+
+    ~TuiStreamingPrinter() noexcept {
+        try {
+            finish();
+        } catch (...) {
+            // An output device failure must not terminate stack unwinding after a request failure.
+        }
     }
 
     void update(const IOpenAIChat::Response& response) {
-        if (response.choices.empty()) return;
-        const auto& msg = response.choices.at(0).message;
-
-        // --- reasoning_content (DeepSeek style) ---
-        {
-            const std::string rc = msg.reasoning_content.toStdString();
-            if (rc.length() > mPrintedReasoningContent) {
-                if (mPrintedReasoningContent == 0) {
-                    printThinkingTime();
-                    std::cout << GREY << "\xe2\x96\xb8 reasoning\n" << RESET;
-                    mInReasoning = true;
-                }
-                std::cout << GREY;
-                printDelta(rc, mPrintedReasoningContent);
-                std::cout << RESET;
-            }
+        if (mFinished || response.choices.empty()) return;
+        const auto& message = response.choices.front().message;
+        if (mOptions.showReasoning) {
+            printField(message.reasoning_content, mReasoningContent, Section::ReasoningContent);
+            printField(message.reasoning, mReasoning, Section::Reasoning);
         }
-
-        // --- reasoning (standard field) ---
-        {
-            const std::string r = msg.reasoning.toStdString();
-            if (r.length() > mPrintedReasoning) {
-                if (mPrintedReasoning == 0 && !mInReasoning) {
-                    printThinkingTime();
-                    std::cout << GREY << "\xe2\x96\xb8 reasoning\n" << RESET;
-                    mInReasoning = true;
+        printField(message.content, mContent, Section::Content);
+        for (const auto& call : message.tool_calls) {
+            if (call.index < 0 || call.index >= MAX_TOOL_CALLS) {
+                if (!mInvalidToolIndexReported) {
+                    mInvalidToolIndexReported = true;
+                    select(Section::Warning);
+                    write("invalid tool call index; omitted\n");
                 }
-                std::cout << GREY;
-                printDelta(r, mPrintedReasoning);
-                std::cout << RESET;
+                continue;
             }
+            // Accumulated responses may contain empty placeholders for sparse tool indexes.
+            if (call.function.name.empty() && call.function.arguments.empty()) continue;
+            auto& state = mTools[call.index];
+            printField(call.function.name, state.name, Section::ToolName, call.index);
+            printField(call.function.arguments, state.arguments, Section::ToolArguments, call.index);
         }
-
-        // --- content ---
-        {
-            const std::string content = msg.content.toStdString();
-            if (content.length() > mPrintedContent) {
-                if (mPrintedContent == 0) {
-                    if (!mInReasoning) printThinkingTime();
-                    if (mInReasoning) {
-                        // separator between reasoning and answer
-                        std::cout << "\n" << DIM
-                                  << "\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\n"
-                                  << RESET;
-                        mInReasoning = false;
-                    }
-                }
-                std::cout << WHITE;
-                printDelta(content, mPrintedContent);
-                std::cout << RESET;
-            }
-        }
-
-        // --- tool calls ---
-        for (const auto& tc : msg.tool_calls) {
-            const auto idx = static_cast<size_t>(tc.index);
-            if (idx >= mToolCallState.size()) {
-                mToolCallState.resize(idx + 1);
-            }
-            auto& state = mToolCallState[idx];
-
-            // print header once name is known
-            if (!state.headerPrinted && !tc.function.name.empty()) {
-                printThinkingTime();
-                std::cout << "\n" << CYAN << "\xe2\x9a\x99 " << tc.function.name.toStdString()
-                          << RESET << YELLOW << "(";
-                state.headerPrinted = true;
-            }
-
-            if (state.headerPrinted) {
-                const std::string args = tc.function.arguments.toStdString();
-                if (args.length() > state.printedArgs) {
-                    std::cout << YELLOW;
-                    printDelta(args, state.printedArgs);
-                    std::cout << RESET;
-                }
-            }
-        }
-
-        std::cout.flush();
+        mOutput.flush();
     }
 
+    // Explicit finish reports ostream failures; the destructor is a no-throw fallback. Both are
+    // idempotent. It is valid to finish an empty response or one interrupted by a transport error.
     void finish() {
-        // close any open tool call parens
-        for (const auto& state : mToolCallState) {
-            if (state.headerPrinted) {
-                std::cout << YELLOW << ")" << RESET << "\n";
-            }
+        if (mFinished) return;
+        mFinished = true;
+        finishField(mReasoningContent, Section::ReasoningContent);
+        finishField(mReasoning, Section::Reasoning);
+        finishField(mContent, Section::Content);
+        for (auto& [index, state] : mTools) {
+            finishField(state.name, Section::ToolName, index);
+            finishField(state.arguments, Section::ToolArguments, index);
         }
-        if (mPrintedContent > 0 || mPrintedReasoning > 0 || mPrintedReasoningContent > 0 || !mToolCallState.empty()) {
-            std::cout << "\n";
-        }
-        std::cout << RESET;
-        std::cout.flush();
+        newline();
+        mOutput.flush();
     }
 
 private:
-    size_t mPrintedReasoningContent = 0;
-    size_t mPrintedReasoning        = 0;
-    size_t mPrintedContent          = 0;
-    bool   mInReasoning             = false;
-    bool   mThinkingTimePrinted     = false;
-    std::chrono::steady_clock::time_point mStartTime;
+    static constexpr int64_t MAX_TOOL_CALLS = 1024;
+    enum class Section { None, ReasoningContent, Reasoning, Content, ToolName, ToolArguments, Warning };
 
-    struct ToolCallState {
-        bool   headerPrinted = false;
-        size_t printedArgs   = 0;
+    struct FieldState {
+        util::terminal::Utf8Cursor cursor;
+        size_t observed = 0;
+        bool restarted = false;
     };
-    std::vector<ToolCallState> mToolCallState;
+    struct ToolCallState {
+        FieldState name;
+        FieldState arguments;
+    };
 
-    void printThinkingTime() {
-        if (mThinkingTimePrinted) return;
-        mThinkingTimePrinted = true;
-        const auto elapsed = std::chrono::steady_clock::now() - mStartTime;
-        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count();
-        std::cout << DIM << "  (" << ms << "ms)" << RESET << "\n";
+    std::ostream& mOutput;
+    Options mOptions;
+    util::terminal::Environment mEnvironment;
+    bool mColor;
+    bool mFinished = false;
+    bool mAtLineStart = true;
+    bool mTimingPrinted = false;
+    bool mInvalidToolIndexReported = false;
+    Section mSection = Section::None;
+    int64_t mToolIndex = -1;
+    const std::chrono::steady_clock::time_point mStartTime = std::chrono::steady_clock::now();
+    FieldState mReasoningContent;
+    FieldState mReasoning;
+    FieldState mContent;
+    std::map<int64_t, ToolCallState> mTools;
+
+    void write(std::string_view text) {
+        if (text.empty()) return;
+        mOutput.write(text.data(), static_cast<std::streamsize>(text.size()));
+        mAtLineStart = text.back() == '\n';
     }
 
-    // Print only the new suffix of `str` starting from `printed`, update `printed`.
-    void printDelta(std::string_view str, size_t& printed) {
-        if (str.length() > printed) {
-            std::cout << str.substr(printed, str.length() - printed);
-            printed = str.length();
+    void newline() {
+        if (!mAtLineStart) write("\n");
+    }
+
+    void style(Section section) {
+        if (!mColor) return;
+        switch (section) {
+            case Section::ReasoningContent:
+            case Section::Reasoning: mOutput << "\033[90m"; break;
+            case Section::ToolName: mOutput << "\033[36m"; break;
+            case Section::ToolArguments:
+            case Section::Warning: mOutput << "\033[33m"; break;
+            default: break;   // Use the user's terminal foreground color for the answer.
         }
+    }
+
+    void resetStyle() {
+        if (mColor) mOutput << "\033[0m";
+    }
+
+    void select(Section section, int64_t index = -1, bool restarted = false) {
+        if (mSection == section && mToolIndex == index && !restarted) return;
+        newline();
+        if (!mTimingPrinted) {
+            mTimingPrinted = true;
+            if (mOptions.showTiming && mEnvironment.isTty) {
+                const auto elapsed = std::chrono::steady_clock::now() - mStartTime;
+                const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count();
+                write("response (" + std::to_string(ms) + "ms)\n");
+            }
+        }
+        style(section);
+        switch (section) {
+            case Section::ReasoningContent: write("reasoning_content"); break;
+            case Section::Reasoning: write("reasoning"); break;
+            case Section::Content: write("answer"); break;
+            case Section::ToolName: write("tool[" + std::to_string(index) + "].name"); break;
+            case Section::ToolArguments: write("tool[" + std::to_string(index) + "].arguments"); break;
+            case Section::Warning: write("warning"); break;
+            default: break;
+        }
+        if (restarted) write(" (stream restarted)");
+        write(":\n");
+        resetStyle();
+        mSection = section;
+        mToolIndex = index;
+    }
+
+    void printField(const AString& text, FieldState& state, Section section, int64_t index = -1) {
+        // rc.33 AString owns UTF-8/std::string; bytes() gives a reference, not a conversion/copy.
+        const std::string_view bytes(text.bytes());
+        if (bytes.size() < state.observed) {
+            state.cursor = {};
+            state.restarted = true;
+        }
+        state.observed = bytes.size();
+        if (state.cursor.offset >= bytes.size()) return;
+        if (util::terminal::detail::decodeUtf8(bytes.substr(state.cursor.offset)).incomplete) {
+            state.cursor.incomplete = true;
+            return;
+        }
+        select(section, index, state.restarted);
+        state.restarted = false;
+        style(section);
+        const auto result = util::terminal::writeSanitizedSuffix(mOutput, bytes, state.cursor);
+        if (result.wrote) mAtLineStart = result.endsWithNewline;
+        resetStyle();
+    }
+
+    void finishField(FieldState& state, Section section, int64_t index = -1) {
+        if (!state.cursor.incomplete) return;
+        state.cursor.incomplete = false;
+        select(section, index, state.restarted);
+        style(section);
+        write("\xef\xbf\xbd");   // A response ending mid-code-point gets one visible replacement.
+        resetStyle();
     }
 };

@@ -39,9 +39,19 @@ using namespace std::chrono_literals;
 namespace {
 
 struct RequestTrace {
-    AFileOutputStream stream { APath("logs_proxy") / ("{}"_format(std::chrono::system_clock::now()) + ".txt") };
+    std::unique_ptr<AFileOutputStream> stream;
+
+    RequestTrace() {
+        if (!::config().proxyLogsEnabled)
+            return;
+        APath("logs_proxy").makeDirs();
+        stream = std::make_unique<AFileOutputStream>(
+            APath("logs_proxy") / ("{}"_format(std::chrono::system_clock::now()) + ".txt"));
+    }
 
     void write(AStringView tag, AStringView line) {
+        if (!stream || !::config().proxyLogsEnabled)
+            return;
         auto lines =
             line | ranges::view::split('\n') | ranges::view::transform([](auto&& rng) {
                 return AStringView(&*ranges::begin(rng), ranges::distance(rng));
@@ -52,7 +62,7 @@ struct RequestTrace {
             if (line.empty()) {
                 continue;
             }
-            stream << "[{}][{:<16}] {}\n"_format(now, tag, line);
+            *stream << "[{}][{:<16}] {}\n"_format(now, tag, line);
         }
     }
 };
@@ -75,11 +85,10 @@ struct ProxyServerImpl : AObject, proxy_server::IProxyServer {
                 const auto path = "/" + url.path().bytes().substr(url.path().bytes().find("/") + 1);
 
                 static const auto DATA_DIR = APath("data") / "proxy";
-                if (!DATA_DIR.isDirectoryExists()) {
+                if (::config().proxyLogsEnabled) {
                     DATA_DIR.makeDirs();
+                    AFileOutputStream(DATA_DIR / "last_query.json") << req.body;
                 }
-
-                AFileOutputStream(DATA_DIR / "last_query.json") << req.body;
                 auto handle = _new<httplib::ClientImpl::StreamHandle>(upstreamClient.open_stream(
                     req.method,
                     path,
@@ -125,8 +134,6 @@ struct ProxyServerImpl : AObject, proxy_server::IProxyServer {
         static const auto DATA_DIR = APath("data") / "proxy";
         return [this](const httplib::Request& req, httplib::Response& res) {
             try {
-                APath("logs_proxy").makeDirs();
-
                 struct ResponseService : std::enable_shared_from_this<ResponseService> {
                     ProxyServerImpl& parent;
                     httplib::ClientImpl::StreamHandle handle;
@@ -137,6 +144,7 @@ struct ProxyServerImpl : AObject, proxy_server::IProxyServer {
                     AUrl url;
                     RequestTrace trace;
                     AString sessionId = "kuni_proxy_server";
+                    AJson lastForwardedRequest;
 
                     httplib::Client upstream { "http://placeholder" };
 
@@ -169,16 +177,15 @@ struct ProxyServerImpl : AObject, proxy_server::IProxyServer {
                         sseFilter = proxy_server::StreamingFilter(toolNames()); // reset streaming filter
 
                         auto keepMeAlive = shared_from_this();
-                        if (!DATA_DIR.isDirectoryExists()) {
-                            DATA_DIR.makeDirs();
-                        }
-
                         requestJson["session_id"] = sessionId;
-                        if (!requestJson.contains("cache_control")) {
-                            // for claude caching
-                            requestJson["cache_control"] = AJson::Object { { "type", "ephemeral" }};
-                        }
-                        trace.write("kuni -> llm", AJson::toString(requestJson));
+                        auto outgoing = requestJson;
+                        outgoing.asObject().removeIf([](const auto& field) {
+                            return field.first == "session_id" ||
+                                   (field.first == "tools" && field.second.isArray() && field.second.asArray().empty());
+                        });
+                        lastForwardedRequest = outgoing;
+                        const auto body = AJson::toString(outgoing);
+                        trace.write("kuni -> llm", body);
 
                         const auto path = "/" + url.path().bytes().substr(url.path().bytes().find("/") + 1);
                         ALOG_TRACE(LOG_TAG) << "open_stream POST " << path;
@@ -189,7 +196,7 @@ struct ProxyServerImpl : AObject, proxy_server::IProxyServer {
                         if (!parent.config.upstreamEndpoint.bearerKey.empty()) {
                             headers.emplace("Authorization", "Bearer {}"_format(parent.config.upstreamEndpoint.bearerKey));
                         }
-                        handle = upstream.open_stream("POST", path, {}, std::move(headers), AJson::toString(requestJson));
+                        handle = upstream.open_stream("POST", path, {}, std::move(headers), body);
 
                         if (!handle.is_valid()) {
                             ALogger::err(LOG_TAG)
@@ -225,7 +232,7 @@ struct ProxyServerImpl : AObject, proxy_server::IProxyServer {
                                         // assistant content so future client requests can be merged.
                                         write("data: [DONE]\n\n");
                                         sink.done();
-                                        parent.onSentRequestToLLM(requestJson);
+                                        parent.onSentRequestToLLM(lastForwardedRequest);
                                         return true;
                                     }
                                     line = *lineIt;
@@ -269,6 +276,10 @@ struct ProxyServerImpl : AObject, proxy_server::IProxyServer {
                         assistantMsg.role = IOpenAIChat::Message::Role::ASSISTANT;
                         for (auto& choice : lastChoices) {
                             assistantMsg.tool_calls.insertAll(choice.message.tool_calls);
+                            assistantMsg.reasoning += choice.message.reasoning;
+                            assistantMsg.reasoning_content += choice.message.reasoning_content;
+                            if (choice.message.extra_content.isObject())
+                                assistantMsg.extra_content = choice.message.extra_content;
                             if (!choice.message.content.empty()) {
                                 assistantMsg.content = choice.message.content;
                             }

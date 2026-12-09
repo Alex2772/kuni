@@ -23,7 +23,7 @@ struct IOpenAIChat {
      */
     struct Params {
         AString systemPrompt;
-        int maxOutputTokens = 8192;
+        int maxOutputTokens = ::config().llmMaxOutputTokens;
         EndpointAndModel config = ::config().llm;
         AOptional<int64_t> seed;
         AJson tools = AJson::Array{};
@@ -31,6 +31,7 @@ struct IOpenAIChat {
 
     static constexpr auto EMBEDDING_TAG = "kuni_embedding";
     static AString embedImage(AImageView image);
+    static AString stripImageEmbeddings(AStringView text);
 
     struct String: AString {
         using AString::AString;
@@ -42,7 +43,7 @@ struct IOpenAIChat {
             SYSTEM_PROMPT,
             USER,
             TOOL,
-          } role;
+        } role = Role::ASSISTANT;
         String content;
         String tool_call_id;
         String name;
@@ -56,6 +57,7 @@ struct IOpenAIChat {
                 String name;
                 String arguments;
             } function;
+            AJson extra_content;
 
             ToolCall& operator+=(const ToolCall& other) {
                 id += other.id;
@@ -63,10 +65,13 @@ struct IOpenAIChat {
                 type += other.type;
                 function.name += other.function.name;
                 function.arguments += other.function.arguments;
+                if (other.extra_content.isObject() && !other.extra_content.asObject().empty())
+                    extra_content = other.extra_content;
                 return *this;
             }
         };
         AVector<ToolCall> tool_calls;
+        AJson extra_content;
 
         Message& operator+=(const Message& other) {
             // for streaming
@@ -76,8 +81,13 @@ struct IOpenAIChat {
             name = other.name;
             reasoning += other.reasoning;
             reasoning_content += other.reasoning_content;
+            if (other.extra_content.isObject() && !other.extra_content.asObject().empty())
+                extra_content = other.extra_content;
 
             for (const auto& toolCall : other.tool_calls) {
+                if (toolCall.index < 0 || toolCall.index >= 1024) {
+                    throw AException("LLM tool call index is outside the supported range");
+                }
                 while (tool_calls.size() <= toolCall.index) {
                     tool_calls.emplace_back();
                 }
@@ -212,21 +222,17 @@ AJSON_FIELDS(IOpenAIChat::Message::ToolCall::Function,
              (arguments, "arguments", AJsonFieldFlags::OPTIONAL)
              )
 
-AJSON_FIELDS(IOpenAIChat::Message::ToolCall,
-             (id, "id", AJsonFieldFlags::OPTIONAL)
-             (type, "type", AJsonFieldFlags::OPTIONAL)
-             (function, "function", AJsonFieldFlags::OPTIONAL)
-             (index, "index", AJsonFieldFlags::OPTIONAL)
-             )
+template <>
+struct AJsonConv<IOpenAIChat::Message::ToolCall> {
+    static AJson toJson(const IOpenAIChat::Message::ToolCall& value);
+    static void fromJson(const AJson& json, IOpenAIChat::Message::ToolCall& value);
+};
 
-AJSON_FIELDS(IOpenAIChat::Message,
-             (role, "role", AJsonFieldFlags::OPTIONAL)
-             (content, "content", AJsonFieldFlags::OPTIONAL)
-             (name, "name", AJsonFieldFlags::OPTIONAL)
-             (reasoning, "reasoning", AJsonFieldFlags::OPTIONAL)
-             (reasoning_content, "reasoning_content", AJsonFieldFlags::OPTIONAL)
-             (tool_call_id, "tool_call_id", AJsonFieldFlags::OPTIONAL)
-             (tool_calls, "tool_calls", AJsonFieldFlags::OPTIONAL))
+template <>
+struct AJsonConv<IOpenAIChat::Message> {
+    static AJson toJson(const IOpenAIChat::Message& value);
+    static void fromJson(const AJson& json, IOpenAIChat::Message& value);
+};
 
 AJSON_FIELDS(IOpenAIChat::Response::Choice,
              AJSON_FIELDS_ENTRY(index) AJSON_FIELDS_ENTRY(message) AJSON_FIELDS_ENTRY(finish_reason))

@@ -33,15 +33,18 @@ static AFuture<AVector<td::td_api::object_ptr<td::td_api::sticker>>> getSavedSti
 
 AFuture<AString> llmui::listFavoriteStickers(ITelegramClient& telegram, IOpenAIChat& openAI) {
     AString out;
-    auto favoriteStickers =
-        co_await telegram.sendQueryWithResult(ITelegramClient::toPtr(td::td_api::getFavoriteStickers()));
     for (auto& sticker : co_await getSavedStickers(telegram)) {
+        if (!sticker || !sticker->sticker_) {
+            continue;
+        }
         llmui::checkForMaliciousPayloads(sticker->emoji_);
         const auto xmlTag =
             "sticker sticker_id=\"{}\" emoji=\"{}\""_format(sticker->id_, sticker->emoji_);
         // we rely on cache in llmui::image.
         out += co_await llmui::image({}, openAI, co_await llmui::fetchMedia(telegram, sticker->sticker_), xmlTag);
         out += "\n";
+        const auto id = sticker->id_;
+        tools::stickers::knownStickers()[id] = std::move(sticker);
     }
     co_return out;
 }
@@ -72,7 +75,16 @@ OpenAITools::Tool tools::stickers::save(_<ITelegramClient> telegram) {
             if (stickerId == 0) {
                 co_return "Error: sticker_id can't be 0";
             }
-            const auto& sticker = knownStickers().at(stickerId);
+            const auto it = knownStickers().find(stickerId);
+            if (it == knownStickers().end() || !it->second) {
+                co_return "Error: unknown sticker_id \"{}\". Use a sticker_id from the chat history or #sticker_list."_format(stickerId);
+            }
+            const auto& sticker = *it->second;
+            if (!sticker.sticker_ || !sticker.sticker_->remote_ || sticker.sticker_->remote_->id_.empty()) {
+                co_return "Error: sticker \"{}\" has no remote file id"_format(stickerId);
+            }
+            // The cache may change while the Telegram request is suspended.
+            const auto remoteFileId = sticker.sticker_->remote_->id_;
 
             // save sticker to tg.
             // this allows the account holder to manage/add/remove/list stickers that Kuni has saved.
@@ -80,7 +92,8 @@ OpenAITools::Tool tools::stickers::save(_<ITelegramClient> telegram) {
             // also, telegram apparently has a native limit of up to 10 favorite stickers. the oldest one is removed.
             // this kinda suits our goal because (1) we don't want to have too many stickers (2) there are so many
             // stickers out there so sticker rotation is a good thing for us.
-            co_await telegram->sendQueryWithResult(ITelegramClient::toPtr(td::td_api::addFavoriteSticker(ITelegramClient::toPtr(td::td_api::inputFileRemote(sticker->sticker_->remote_->id_)))));
+            co_await telegram->sendQueryWithResult(ITelegramClient::toPtr(
+                td::td_api::addFavoriteSticker(ITelegramClient::toPtr(td::td_api::inputFileRemote(remoteFileId)))));
             co_return "Sticker \"{}\" saved successfully. You should acknowledge your participant you liked the sticker and saved it."_format(stickerId);
         },
     };

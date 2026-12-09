@@ -366,6 +366,9 @@ AFuture<AString> llmui::formatChatHistoryMessage(
     if (!msg.author_signature_.empty()) {
         formattedXmlTag += " author_signature=\"{}\""_format(msg.author_signature_);
     }
+    if (msg.edit_date_ != 0) {
+        formattedXmlTag += " edited=\"true\"";
+    }
 
     if (senderId != telegram.myId() && chat.last_read_inbox_message_id_ <= msg.id_) {
         formattedXmlTag += " unread";

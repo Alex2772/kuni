@@ -42,9 +42,9 @@ AJSON_FIELDS(OpenAITools::Tool::Parameters,
              AJSON_FIELDS_ENTRY(type) AJSON_FIELDS_ENTRY(properties) AJSON_FIELDS_ENTRY(required)
                      AJSON_FIELDS_ENTRY(additionalProperties))
 
-AJSON_FIELDS(OpenAITools::Tool, AJSON_FIELDS_ENTRY(type) AJSON_FIELDS_ENTRY(name) AJSON_FIELDS_ENTRY(description)
-                                        AJSON_FIELDS_ENTRY(parameters) AJSON_FIELDS_ENTRY(strict))
-
+AJSON_FIELDS(
+    OpenAITools::Tool,
+    AJSON_FIELDS_ENTRY(name) AJSON_FIELDS_ENTRY(description) AJSON_FIELDS_ENTRY(parameters) AJSON_FIELDS_ENTRY(strict))
 
 OpenAITools::OpenAITools(std::initializer_list<Tool> tools) {
     ALOG_TRACE("OpenAITools") << "OpenAITools";
@@ -73,7 +73,7 @@ AFuture<IOpenAIChat::Session> OpenAITools::handleToolCalls(const AVector<IOpenAI
     logger.trace("OpenAITools") << "handleToolCalls";
     IOpenAIChat::Session result;
     for (const auto& toolCall : toolCalls) {
-        result << IOpenAIChat::Message{
+        result << IOpenAIChat::Message {
             .role = IOpenAIChat::Message::Role::TOOL,
             .content = removeControlCharacters(co_await [&]() -> AFuture<AString> {
                 try {
@@ -82,12 +82,13 @@ AFuture<IOpenAIChat::Session> OpenAITools::handleToolCalls(const AVector<IOpenAI
                         if (metricsBreadCumbs) {
                             point.emplace(metricsBreadCumbs, "function", toolCall.function.name);
                         }
+                        const auto arguments = toolCall.function.arguments.trim(" \t\r\n");
                         auto handlerResult = co_await c->second.handler({
-                            .logger = logger,
-                            .tools = *this,
-                            .args = AJson::fromString(toolCall.function.arguments),
-                            .temporaryContext = temporaryContext,
-                            .allToolCalls = toolCalls,
+                          .logger = logger,
+                          .tools = *this,
+                          .args = arguments.empty() ? AJson::Object {} : AJson::fromString(arguments),
+                          .temporaryContext = temporaryContext,
+                          .allToolCalls = toolCalls,
                         });
                         for (const auto& i : onAfterToolCall) {
                             i(toolCall.function.name);
@@ -101,6 +102,7 @@ AFuture<IOpenAIChat::Session> OpenAITools::handleToolCalls(const AVector<IOpenAI
                 }
             }()),
             .tool_call_id = toolCall.id,
+            .name = toolCall.function.name,
         };
     }
     co_return result;
