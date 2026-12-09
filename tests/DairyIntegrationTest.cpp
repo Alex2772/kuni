@@ -9,11 +9,21 @@
 #include "common.h"
 #include "OpenAITools.h"
 #include "config.h"
+#include "LiveTestSupport.h"
 
 
 
 
-TEST(DiaryIntegration, Basic) {
+class DiaryIntegration : public live_tests::OpenAI {
+protected:
+    void SetUp() override {
+        if (!live_tests::enabled("KUNI_TEST_EMBEDDING")) GTEST_SKIP() << "Diary tests require KUNI_TEST_EMBEDDING=1";
+        live_tests::OpenAI::SetUp();
+        if (!IsSkipped() && !HasFatalFailure()) requireEndpoint("KUNI_EMBEDDING");
+    }
+};
+
+TEST_F(DiaryIntegration, Basic) {
     APath("test_data").removeFileRecursive();
     populateUnrelatedDiaryEntries();
     AEventLoop loop;
@@ -53,7 +63,7 @@ trigraph substitution, see /Zc:trigraphs (Trigraphs Substitution).
     }
 }
 
-TEST(DiaryIntegration, Remember) {
+TEST_F(DiaryIntegration, Remember) {
     APath("test_data").removeFileRecursive();
     populateUnrelatedDiaryEntries();
     AEventLoop loop;
@@ -120,7 +130,7 @@ Guess which hero I was playing :)
     }
 }
 
-TEST(DiaryIntegration, Query1) {
+TEST_F(DiaryIntegration, Query1) {
     APath("test_data").removeFileRecursive();
     populateUnrelatedDiaryEntries();
     Diary diary({.diaryDir = "test_data", .openAI = _new<OpenAIChatImpl>() });
@@ -160,7 +170,7 @@ TEST(DiaryIntegration, Query1) {
     }
 }
 
-TEST(DiaryIntegration, RealWorldChatHistorySneakyTopicSwitch) {
+TEST_F(DiaryIntegration, RealWorldChatHistorySneakyTopicSwitch) {
     // real world example: Kuni was not able to remember Wrecking Ball from Overwatch; although there are a lot of diary
     // entries related to that.
     // the reason for this is simple: CHAT_HISTORY embedding mostly refers to our dialogue with Kuni about memory
@@ -271,7 +281,7 @@ TEST(DiaryIntegration, RealWorldChatHistorySneakyTopicSwitch) {
     }
 }
 
-TEST(DiaryIntegration, ConversationNoFollowUp) {
+TEST_F(DiaryIntegration, ConversationNoFollowUp) {
     // real world example: Kuni was trying to generate a follow-up despite the conversion was ended in fact.
     // this is especially noticeable because its responses are usually long, and it repeats itself
     // humans don't work like that. people tend to be lazy.
@@ -349,7 +359,7 @@ TEST(DiaryIntegration, ConversationNoFollowUp) {
     }
 }
 
-TEST(DiaryIntegration, Merge) {
+TEST_F(DiaryIntegration, Merge) {
     APath("test_data").removeFileRecursive();
     Diary diary({.diaryDir = "test_data", .openAI = _new<OpenAIChatImpl>() });
     diary.save({
@@ -381,7 +391,7 @@ TEST(DiaryIntegration, Merge) {
     }
 }
 
-TEST(DiaryIntegration, Split) {
+TEST_F(DiaryIntegration, Split) {
     APath("test_data").removeFileRecursive();
     Diary diary({.diaryDir = "test_data", .openAI = _new<OpenAIChatImpl>() });
     diary.save({

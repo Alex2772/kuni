@@ -14,6 +14,8 @@
 #include "common.h"
 #include "proxy_server/proxy_server.h"
 #include "OpenAIChatImpl.h"
+#include "config.h"
+#include <filesystem>
 #include "AUI/Json/Conversion.h"
 #include "util/await_synchronously.h"
 
@@ -267,6 +269,34 @@ TEST_F(ProxyServerTest, BasicPassthrough) {
     ASSERT_FALSE(response.choices.empty());
     EXPECT_EQ(response.choices.at(0).message.content, "Hello from LLM");
     EXPECT_EQ(static_cast<AString&>(response.choices.at(0).finish_reason), "stop");
+    EXPECT_FALSE(llm.receivedRequests.at(0).contains("session_id"));
+    EXPECT_FALSE(llm.receivedRequests.at(0).contains("cache_control"));
+    EXPECT_FALSE(llm.receivedRequests.at(0).contains("tools"));
+}
+
+TEST_F(ProxyServerTest, DisabledTraceLoggingLeavesProxyFilesUntouched) {
+    auto& cfg = const_cast<Config&>(config());
+    const bool previous = cfg.proxyLogsEnabled;
+    cfg.proxyLogsEnabled = false;
+    AUI_DEFER { cfg.proxyLogsEnabled = previous; };
+    const auto snapshot = [] {
+        std::map<std::string, std::filesystem::file_time_type> files;
+        const std::filesystem::path lastQuery("data/proxy/last_query.json");
+        if (std::filesystem::exists(lastQuery))
+            files[lastQuery.string()] = std::filesystem::last_write_time(lastQuery);
+        if (std::filesystem::exists("logs_proxy")) {
+            for (const auto& entry : std::filesystem::directory_iterator("logs_proxy")) {
+                files[entry.path().string()] = entry.last_write_time();
+            }
+        }
+        return files;
+    };
+    const auto before = snapshot();
+    llm.enqueue(MockLlmService::makeSseText("logging disabled"));
+    startProxy();
+    const auto response = awaitStreaming({ { IOpenAIChat::Message::Role::USER, "hi" } });
+    EXPECT_EQ(response.choices.at(0).message.content, "logging disabled");
+    EXPECT_EQ(snapshot(), before);
 }
 
 // Tool injection: proxy intercepts a tool_call, executes it locally, then makes a second

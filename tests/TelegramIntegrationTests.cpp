@@ -1,4 +1,5 @@
 #include "config.h"
+#include "LiveTestSupport.h"
 #include "OpenAIMock.h"
 #include <gmock/gmock.h>
 #include <range/v3/all.hpp>
@@ -10,7 +11,11 @@
 #include "telegram/TelegramClientImpl.h"
 #include "util/post_message.h"
 
-TEST(TelegramIntegration, PostMessage) {
+using TelegramIntegration = live_tests::TelegramIntegration;
+
+TEST_F(TelegramIntegration, PostMessage) {
+    if (!live_tests::enabled("KUNI_TEST_TELEGRAM_MUTATIONS"))
+        GTEST_SKIP() << "PostMessage is a mutation; opt in with KUNI_TEST_TELEGRAM_MUTATIONS=1";
     AEventLoop loop;
     IEventLoop::Handle h(&loop);
     auto telegram = _new<TelegramClientImpl>();
@@ -40,7 +45,7 @@ TEST(TelegramIntegration, PostMessage) {
 }
 
 
-TEST(TelegramIntegration, GiftsFormatting) {
+TEST_F(TelegramIntegration, GiftsFormatting) {
     // telegram gifts have weird formatting
     AEventLoop loop;
     IEventLoop::Handle h(&loop);
@@ -76,4 +81,3 @@ This media type is not supported
         loop.iteration();
     }
 }
-

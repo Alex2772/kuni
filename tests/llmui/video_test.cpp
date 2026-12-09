@@ -13,6 +13,7 @@
 #include "AUI/Image/png/PngImageLoader.h"
 #include "llmui/video.h"
 #include "util/await_synchronously.h"
+#include "../LiveTestSupport.h"
 
 #include <gmock/gmock.h>
 #include <ranges>
@@ -122,6 +123,8 @@ TEST(LlmuiVideoTest, Video) {
 }
 
 TEST(LlmuiVideoIntegrationTest, Sticker) {
+    if (!live_tests::enabled("KUNI_TEST_OPENAI") || !live_tests::enabled("KUNI_TEST_VISION"))
+        GTEST_SKIP() << "Requires KUNI_TEST_OPENAI=1 and KUNI_TEST_VISION=1";
     auto openAI = _new<OpenAIChatImpl>();
     auto videoPath = TEST_DATA / "sticker.webm";
     auto frames = util::await_synchronously(llmui::video({}, *openAI, videoPath));
@@ -134,6 +137,8 @@ TEST(LlmuiVideoIntegrationTest, Sticker) {
 }
 
 TEST(LlmuiVideoIntegrationTest, Video) {
+    if (!live_tests::enabled("KUNI_TEST_OPENAI") || !live_tests::enabled("KUNI_TEST_VISION") || !live_tests::enabled("KUNI_TEST_AUDIO"))
+        GTEST_SKIP() << "Requires KUNI_TEST_OPENAI=1, KUNI_TEST_VISION=1 and KUNI_TEST_AUDIO=1";
     auto openAI = _new<OpenAIChatImpl>();
     auto videoPath = TEST_DATA / "video.mp4";
     auto frames = util::await_synchronously(llmui::video({}, *openAI, videoPath));

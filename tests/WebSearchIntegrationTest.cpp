@@ -4,13 +4,15 @@
 #include "WebSearch.h"
 
 #include "common.h"
+#include "LiveTestSupport.h"
 #include "config.h"
 #include "AUI/Thread/AAsyncHolder.h"
 #include "AUI/Thread/AEventLoop.h"
 
 #include <gmock/gmock-spec-builders.h>
 
-TEST(WebSearchIntegration, Basic) {
+using WebSearchIntegration = live_tests::Web;
+TEST_F(WebSearchIntegration, Basic) {
     AEventLoop loop;
     IEventLoop::Handle h(&loop);
     AAsyncHolder async;
@@ -28,7 +30,10 @@ TEST(WebSearchIntegration, Basic) {
     EXPECT_TRUE(results.at(0).title.contains("aui-framework")) << results.at(0).title;
 }
 
-TEST(WebSearchIntegration, SearchAppAI) {
+TEST_F(WebSearchIntegration, SearchAppAI) {
+    if (!live_tests::enabled("KUNI_TEST_OPENAI")) GTEST_SKIP() << "Also requires KUNI_TEST_OPENAI=1";
+    requireEndpoint("KUNI_LLM");
+    if (HasFatalFailure()) return;
 
     static constexpr auto CHAT_HISTORY = R"OLOLO(
 <message message_id="4965007360" date="2026-04-01 17:10:26" sender="Alex2772  (@alex2772sc) ">

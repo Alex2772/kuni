@@ -383,6 +383,28 @@ TEST(OpenAITools, ToJsonBasic) {
     EXPECT_EQ(json[0]["function"]["parameters"]["required"][0].asString(), "param1");
     EXPECT_EQ(json[0]["function"]["parameters"]["properties"]["param1"]["type"].asString(), "string");
     EXPECT_EQ(json[0]["function"]["strict"].asBool(), true);
+    EXPECT_EQ(json[0]["type"].asString(), "function");
+    EXPECT_FALSE(json[0]["function"].contains("type"));
+}
+
+TEST(OpenAITools, EmptyToolArgumentsBecomeAnObjectAndReplyKeepsName) {
+    int calls = 0;
+    OpenAITools tools { {
+      .name = "no_arguments",
+      .handler = [&](OpenAITools::Ctx ctx) -> AFuture<AString> {
+          EXPECT_TRUE(ctx.args.isObject());
+          EXPECT_TRUE(ctx.args.asObject().empty());
+          ++calls;
+          co_return "ok";
+      },
+    } };
+    const auto results = *tools.handleToolCalls(
+        { { .id = "call_empty", .function = { .name = "no_arguments", .arguments = "  \n\t" } } });
+    ASSERT_EQ(results.size(), 1u);
+    EXPECT_EQ(calls, 1);
+    EXPECT_EQ(results[0].content, "ok");
+    EXPECT_EQ(results[0].name, "no_arguments");
+    EXPECT_EQ(results[0].tool_call_id, "call_empty");
 }
 
 TEST(OpenAITools, ToJsonMultipleTools) {
@@ -519,4 +541,95 @@ TEST(OpenAIChat, ParseResponseUsageNull) {
     EXPECT_EQ(response.usage.total_tokens, 0);
     EXPECT_EQ(response.usage.prompt_cache_hit_tokens, 0);
     EXPECT_EQ(response.usage.prompt_cache_miss_tokens, 0);
+}
+
+TEST(OpenAIChat, PlainMessagesOmitEmptyProviderSpecificFields) {
+    const auto json = aui::to_json(IOpenAIChat::Message { .role = IOpenAIChat::Message::Role::USER, .content = "hello" });
+    EXPECT_EQ(json.asObject().size(), 2u);
+    EXPECT_FALSE(json.contains("name"));
+    EXPECT_FALSE(json.contains("tool_calls"));
+    EXPECT_FALSE(json.contains("reasoning"));
+    EXPECT_FALSE(json.contains("extra_content"));
+    EXPECT_EQ(AJson::fromString(AJson::toString(json))["content"].asString(), "hello");
+}
+
+TEST(OpenAIChat, MultimodalMessagesPreserveMetadataAndUseUrlObjects) {
+    const IOpenAIChat::Session session { {
+      .role = IOpenAIChat::Message::Role::USER,
+      .content =
+          "before<kuni_embedding>data:image/png;base64,one</kuni_embedding>between<kuni_embedding>https://"
+          "example.org/two.png</kuni_embedding>after",
+      .name = "viewer",
+    } };
+    const auto json = aui::to_json(session);
+    ASSERT_EQ(json.asArray().size(), 1u);
+    EXPECT_EQ(json[0]["name"].asString(), "viewer");
+    const auto& parts = json[0]["content"].asArray();
+    ASSERT_EQ(parts.size(), 5u);
+    EXPECT_EQ(parts[1]["image_url"]["url"].asString(), "data:image/png;base64,one");
+    EXPECT_EQ(parts[3]["image_url"]["url"].asString(), "https://example.org/two.png");
+    const auto restored = aui::from_json<IOpenAIChat::Session>(json);
+    EXPECT_EQ(restored.first().content, session.first().content);
+    EXPECT_EQ(restored.first().role, IOpenAIChat::Message::Role::USER);
+}
+
+TEST(OpenAIChat, HistoryRoundTripPreservesRolesAndToolNames) {
+    IOpenAIChat::Session session {
+        { .role = IOpenAIChat::Message::Role::ASSISTANT,
+          .tool_calls = { {
+            .id = "call_123",
+            .function = { .name = "query", .arguments = "{}" },
+          } } },
+        { .role = IOpenAIChat::Message::Role::TOOL, .content = "answer", .tool_call_id = "call_123" },
+    };
+    const auto json = aui::to_json(session);
+    EXPECT_EQ(json[1]["name"].asString(), "query");
+    EXPECT_FALSE(json[0]["tool_calls"][0].contains("index"));
+    EXPECT_FALSE(json[0]["tool_calls"][0].contains("extra_content"));
+    EXPECT_EQ(AJson::fromString(AJson::toString(json))[0]["tool_calls"][0]["id"].asString(), "call_123");
+    EXPECT_FALSE(json[0].contains("reasoning"));
+    const auto restored = aui::from_json<IOpenAIChat::Session>(json);
+    ASSERT_EQ(restored.size(), 2u);
+    EXPECT_EQ(restored[1].role, IOpenAIChat::Message::Role::TOOL);
+    EXPECT_EQ(restored[1].tool_call_id, "call_123");
+    EXPECT_EQ(restored[1].name, "query");
+}
+
+TEST(OpenAIChat, StripImagesRetainsTextAndHandlesUnclosedTags) {
+    EXPECT_EQ(IOpenAIChat::stripImageEmbeddings("start<kuni_embedding>base64</kuni_embedding>end"), "start[image]end");
+    EXPECT_EQ(IOpenAIChat::stripImageEmbeddings("start<kuni_embedding>unfinished"), "start[image]");
+    const IOpenAIChat::Session session { { .role = IOpenAIChat::Message::Role::USER, .content = "unclosed<kuni_embedding>image" } };
+    EXPECT_EQ(aui::to_json(session)[0]["content"].asString(), "unclosed<kuni_embedding>image");
+}
+
+TEST(OpenAIChat, OpaqueProviderSignaturesSurviveStreamingAndHistory) {
+    const auto incoming = AJson::fromString(R"({
+      "role":"assistant", "content":"", "tool_calls":[{
+        "index":0, "id":"call_sig", "type":"function",
+        "function":{"name":"query","arguments":"{}"},
+        "extra_content":{"google":{"thought_signature":"opaque-signature=="}}
+      }]
+    })");
+    const auto delta = aui::from_json<IOpenAIChat::Message>(incoming);
+    IOpenAIChat::Message accumulated;
+    accumulated += delta;
+    accumulated += IOpenAIChat::Message {};
+    const auto outgoing = aui::to_json(accumulated);
+    EXPECT_EQ(
+        outgoing["tool_calls"][0]["extra_content"]["google"]["thought_signature"].asString(), "opaque-signature==");
+    EXPECT_FALSE(outgoing.contains("reasoning"));
+    EXPECT_FALSE(outgoing.contains("reasoning_content"));
+}
+
+TEST(OpenAIChat, ToolFunctionNamesAccumulateFragmentsAndRejectInvalidIndexes) {
+    IOpenAIChat::Message message;
+    message += IOpenAIChat::Message { .tool_calls = { { .index = 0, .function = { .name = "get_", .arguments = "{" } } } };
+    message += IOpenAIChat::Message { .tool_calls = { { .index = 0, .function = { .name = "weather", .arguments = "}" } } } };
+    EXPECT_EQ(message.tool_calls.at(0).function.name, "get_weather");
+    EXPECT_EQ(message.tool_calls.at(0).function.arguments, "{}");
+    const IOpenAIChat::Message negative { .tool_calls = { { .index = -1 } } };
+    const IOpenAIChat::Message excessive { .tool_calls = { { .index = 1000000 } } };
+    EXPECT_THROW(message += negative, AException);
+    EXPECT_THROW(message += excessive, AException);
+    EXPECT_THROW(aui::from_json<IOpenAIChat::Message::ToolCall>(AJson::fromString(R"({"index":4294967296})")), AException);
 }

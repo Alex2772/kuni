@@ -144,3 +144,58 @@ TEST(LlmuiImageTest, CustomXmlTag) {
     }
     imagePath.removeFile();
 }
+
+TEST(LlmuiImageTest, BoundsContextAndOutputWithoutForwardingPreviousImages) {
+    auto& cfg = const_cast<Config&>(config());
+    const auto previous = cfg;
+    AUI_DEFER { cfg = previous; };
+    cfg.visionMaxContextMessages = 2;
+    cfg.visionMaxOutputTokens = 123;
+    auto openAI = _new<OpenAIMock>();
+    const auto path = TEST_DATA / "vision_context_limits.png";
+    const auto cache = APath("cache") / "images" / "vision_context_limits.png.md";
+    AImage image({ 16, 16 }, APixelFormat::RGB);
+    PngImageLoader::save(AFileOutputStream { path }, image);
+    AUI_DEFER {
+        path.removeFile();
+        if (cache.isRegularFileExists())
+            cache.removeFile();
+    };
+    IOpenAIChat::Session context {
+        { .role = IOpenAIChat::Message::Role::USER, .content = "old message to omit" },
+        { .role = IOpenAIChat::Message::Role::USER, .content = "previous photo <kuni_embedding>old-base64</kuni_embedding> caption" },
+        { .role = IOpenAIChat::Message::Role::USER, .content = "recent question" },
+    };
+    EXPECT_CALL(*openAI, chatStreaming(testing::_, testing::_)).WillOnce([](auto params, auto messages) {
+        EXPECT_EQ(params.maxOutputTokens, 123);
+        const auto& content = messages.first().content;
+        EXPECT_FALSE(content.contains("old message to omit"));
+        EXPECT_FALSE(content.contains("old-base64"));
+        EXPECT_TRUE(content.contains("previous photo [image] caption"));
+        EXPECT_TRUE(content.contains("recent question"));
+        EXPECT_TRUE(content.contains("data:image/jpg;base64,"));
+        return makeStreamingTextResponse("limited description");
+    });
+    EXPECT_TRUE(
+        util::await_synchronously(llmui::image(context, *openAI, path, "photo")).contains("limited description"));
+}
+
+TEST(LlmuiImageTest, WhitespaceOnlyDescriptionsStopAfterThreeAttempts) {
+    auto openAI = _new<OpenAIMock>();
+    const auto path = TEST_DATA / "vision_empty_output.png";
+    const auto cache = APath("cache") / "images" / "vision_empty_output.png.md";
+    AImage image({ 16, 16 }, APixelFormat::RGB);
+    PngImageLoader::save(AFileOutputStream { path }, image);
+    AUI_DEFER {
+        path.removeFile();
+        if (cache.isRegularFileExists())
+            cache.removeFile();
+    };
+    EXPECT_CALL(*openAI, chatStreaming(testing::_, testing::_)).Times(3).WillRepeatedly([](auto, auto) {
+        return makeStreamingTextResponse(" \n\t\r");
+    });
+    EXPECT_EQ(
+        util::await_synchronously(llmui::image({}, *openAI, path, "photo")),
+        "<photo description>\nThis media type is not supported\n</photo>");
+    EXPECT_FALSE(cache.isRegularFileExists());
+}

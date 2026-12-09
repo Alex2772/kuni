@@ -90,6 +90,37 @@ static std::string makeChunk(int choiceIndex,
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
+TEST(StreamingFilter, MixedToolsKeepOpaqueSignatureWhenReindexed) {
+    StreamingFilter filter({ "ask" });
+    const auto result = run(
+        filter,
+        {
+          R"(data: {"id":"x","created":0,"choices":[{"index":0,"delta":{"tool_calls":[
+          {"index":0,"id":"local","function":{"name":"ask","arguments":"{}"}},
+          {"index":1,"id":"external","function":{"name":"search","arguments":"{}"},
+           "extra_content":{"google":{"thought_signature":"opaque=="}}}
+        ]},"finish_reason":"tool_calls"}]})",
+          "data: [DONE]",
+        });
+    ASSERT_EQ(result.toolCalls.size(), 1u);
+    EXPECT_EQ(result.toolCalls[0].function.name, "ask");
+    ASSERT_EQ(result.passedThrough.size(), 2u);
+    const auto json = AJson::fromString(result.passedThrough[0].substr(6));
+    const auto& call = json["choices"][0]["delta"]["tool_calls"][0];
+    EXPECT_EQ(call["index"].asInt(), 0);
+    EXPECT_EQ(call["id"].asString(), "external");
+    EXPECT_EQ(call["extra_content"]["google"]["thought_signature"].asString(), "opaque==");
+}
+
+TEST(StreamingFilter, InvalidChoiceIndexesAreRejectedBeforeAccumulation) {
+    StreamingFilter filter({ "ask" });
+    EXPECT_THROW(run(filter, { makeChunk(-1, "bad") }), AException);
+    EXPECT_THROW(run(filter, { makeChunk(1024, "bad") }), AException);
+    const auto result = run(filter, { makeChunk(0, "valid"), "data: [DONE]" });
+    ASSERT_EQ(result.passedThrough.size(), 2u);
+    EXPECT_THAT(result.passedThrough[0], HasSubstr("valid"));
+}
+
 // Plain content chunks (no tool calls) must pass straight through.
 TEST(StreamingFilter, PlainContentPassesThrough) {
     StreamingFilter filter({"ask"});
@@ -265,4 +296,3 @@ TEST(StreamingFilter, ReasoningBeforeToolCallPassesThrough) {
     ASSERT_EQ(result.passedThrough.size(), 4u);
     EXPECT_EQ(result.toolCalls[0].function.name, "ask");
 }
-

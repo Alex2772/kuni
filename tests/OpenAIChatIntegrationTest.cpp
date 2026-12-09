@@ -1,5 +1,6 @@
 #include "IOpenAIChat.h"
 #include "OpenAIChatImpl.h"
+#include "LiveTestSupport.h"
 #include <gmock/gmock.h>
 
 #include "common.h"
@@ -71,7 +72,9 @@ Handle niche topics – For obscure or less‑known libraries/frameworks, still 
 </modeInstructions>
 )";
 
-TEST(OpenAIChatIntegration, Basic) {
+using OpenAIChatIntegration = live_tests::OpenAI;
+
+TEST_F(OpenAIChatIntegration, Basic) {
     AEventLoop loop;
     IEventLoop::Handle h(&loop);
     AAsyncHolder async;
@@ -99,7 +102,7 @@ TEST(OpenAIChatIntegration, Basic) {
     }
 }
 
-TEST(OpenAIChatIntegration, BasicStreaming) {
+TEST_F(OpenAIChatIntegration, BasicStreaming) {
     AEventLoop loop;
     IEventLoop::Handle h(&loop);
     AAsyncHolder async;
@@ -134,7 +137,7 @@ TEST(OpenAIChatIntegration, BasicStreaming) {
     }
 }
 
-TEST(OpenAIChatIntegration, ToolUsage) {
+TEST_F(OpenAIChatIntegration, ToolUsage) {
 
     AEventLoop loop;
     IEventLoop::Handle h(&loop);
@@ -181,7 +184,7 @@ TEST(OpenAIChatIntegration, ToolUsage) {
 }
 
 
-TEST(OpenAIChatIntegration, BasicStreamingToolCalls) {
+TEST_F(OpenAIChatIntegration, BasicStreamingToolCalls) {
     AEventLoop loop;
     IEventLoop::Handle h(&loop);
     AAsyncHolder async;
@@ -240,7 +243,10 @@ TEST(OpenAIChatIntegration, BasicStreamingToolCalls) {
     }
 }
 
-TEST(OpenAIChatIntegration, ImageRecognition) {
+TEST_F(OpenAIChatIntegration, ImageRecognition) {
+    if (!live_tests::enabled("KUNI_TEST_VISION")) GTEST_SKIP() << "Also requires KUNI_TEST_VISION=1";
+    requireEndpoint("KUNI_VISION");
+    if (HasFatalFailure()) return;
     AEventLoop loop;
     IEventLoop::Handle h(&loop);
     AAsyncHolder async;
@@ -266,7 +272,8 @@ TEST(OpenAIChatIntegration, ImageRecognition) {
     }
 }
 
-TEST(OpenAIChatIntegration, ToolAttachments) {
+TEST_F(OpenAIChatIntegration, ToolAttachments) {
+    if (!live_tests::enabled("KUNI_TEST_VISION")) GTEST_SKIP() << "Also requires KUNI_TEST_VISION=1";
     // not sure if return an image from tool works well, so made a dedicated test for it.
 
     AEventLoop loop;
@@ -311,7 +318,10 @@ TEST(OpenAIChatIntegration, ToolAttachments) {
 }
 
 
-TEST(OpenAIChatIntegration, Embeddings) {
+TEST_F(OpenAIChatIntegration, Embeddings) {
+    if (!live_tests::enabled("KUNI_TEST_EMBEDDING")) GTEST_SKIP() << "Also requires KUNI_TEST_EMBEDDING=1";
+    requireEndpoint("KUNI_EMBEDDING");
+    if (HasFatalFailure()) return;
     // not sure if return an image from tool works well, so made a dedicated test for it.
 
     AEventLoop loop;
@@ -336,7 +346,7 @@ TEST(OpenAIChatIntegration, Embeddings) {
 }
 
 
-TEST(OpenAIChatIntegration, ParseResponse) {
+TEST(OpenAIChat, ParseCapturedProviderResponse) {
     static constexpr auto R = R"(
 {
   "id": "gen-1777241316-pffm5r7c8ACtvqbrZqXm",
@@ -387,7 +397,10 @@ TEST(OpenAIChatIntegration, ParseResponse) {
     aui::from_json<IOpenAIChat::Response>(AJson::fromString(R));
 }
 
-TEST(OpenAIChatIntegration, AudioTranscription) {
+TEST_F(OpenAIChatIntegration, AudioTranscription) {
+    if (!live_tests::enabled("KUNI_TEST_AUDIO")) GTEST_SKIP() << "Also requires KUNI_TEST_AUDIO=1";
+    requireEndpoint("KUNI_AUDIO");
+    if (HasFatalFailure()) return;
     util::await_synchronously([]() -> AFuture<> {
         auto session = _new<OpenAIChatImpl>();
 

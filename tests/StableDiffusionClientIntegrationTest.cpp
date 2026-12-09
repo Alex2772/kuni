@@ -1,5 +1,6 @@
 #include "StableDiffusionClientImpl.h"
 #include "common.h"
+#include "LiveTestSupport.h"
 
 #include <gmock/gmock.h>
 #include "AUI/Thread/AAsyncHolder.h"
@@ -7,7 +8,8 @@
 #include "config.h"
 #include "AUI/Image/png/PngImageLoader.h"
 
-TEST(StableDiffusionIntegrationClient, Txt2Img)
+using StableDiffusionIntegrationClient = live_tests::StableDiffusion;
+TEST_F(StableDiffusionIntegrationClient, Txt2Img)
 {
     // This test requires a running Stable Diffusion WebUI with API enabled.
     // If it's not available, this test will fail or timeout.

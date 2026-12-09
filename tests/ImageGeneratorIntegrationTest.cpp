@@ -2,6 +2,7 @@
 #include "StableDiffusionClientImpl.h"
 #include "OpenAIChatImpl.h"
 #include "common.h"
+#include "LiveTestSupport.h"
 
 #include <gmock/gmock.h>
 #include "AUI/Thread/AAsyncHolder.h"
@@ -9,7 +10,8 @@
 #include "config.h"
 #include "AUI/Image/png/PngImageLoader.h"
 
-TEST(ImageGeneratorIntegration, Generate)
+using ImageGeneratorIntegration = live_tests::ImageGeneratorLive;
+TEST_F(ImageGeneratorIntegration, Generate)
 {
     AEventLoop loop;
     IEventLoop::Handle h(&loop);

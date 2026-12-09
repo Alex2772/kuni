@@ -311,3 +311,22 @@ TEST(AskTest, ToolMetadata) {
     EXPECT_TRUE(tool.parameters.required.contains("query"));
     EXPECT_TRUE(tool.parameters.properties.contains("query"));
 }
+
+TEST(AskTest, EmptyProviderResponseReturnsExplicitError) {
+    auto openAI = _new<OpenAIMock>();
+    DiaryMock diary;
+    auto tool = tools::ask([] { return AString {}; }, openAI, diary);
+    EXPECT_CALL(*openAI, chatStreaming(testing::_, testing::_)).WillOnce(Return(makeStreamingResponse({})));
+    OpenAITools tools {};
+    try {
+        util::await_synchronously(tool.handler({
+          .tools = tools,
+          .args = AJson::Object { { "query", "Explain the user's music preferences" } },
+          .temporaryContext = {},
+          .allToolCalls = {},
+        }));
+        FAIL() << "An empty response must not be accepted as a tool result";
+    } catch (const AException& e) {
+        EXPECT_TRUE(e.getMessage().contains("no choices"));
+    }
+}
