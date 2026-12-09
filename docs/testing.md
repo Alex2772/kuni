@@ -100,8 +100,10 @@ does not compile this signal handler.
 
 Windows CI runs `KuniPortableTests`, which links real Kuni unit sources for
 JSON, Unicode/time formatting, retry/SSE decoding, message tracking, and the
-environment parser. It is a genuine C++ target and CTest run, not a configure
-probe. The full desktop target deliberately fails at configure time on Windows
+environment parser. Windows additionally sets `AUIB_NO_PRECOMPILED=ON` so AUI
+and GoogleTest are built with the runner's MSVC toolset; otherwise a cached
+binary built by a different MSVC STL can fail at link time on `__std_*` symbols.
+It is a genuine C++ target and CTest run, not a configure probe. The full desktop target deliberately fails at configure time on Windows
 until `util/FileWatcher` has a native implementation and the unconditional
 `AUI/Platform/unix/UnixIoThread.h` dependency is removed. The workflow records
 this as a full-build gap instead of turning unsupported code into a decorative

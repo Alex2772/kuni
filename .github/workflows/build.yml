@@ -153,9 +153,10 @@ jobs:
           echo "CMAKE_PREFIX_PATH=$(brew --prefix)" >> "$GITHUB_ENV"
       - name: Configure portable application tests
         run: >-
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
-          -DBUILD_TESTING=ON -DKUNI_PORTABLE_TESTS_ONLY=ON
-          -DKUNI_SANITIZER=${{ matrix.sanitizer }}
+           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
+           -DBUILD_TESTING=ON -DKUNI_PORTABLE_TESTS_ONLY=ON
+           -DKUNI_SANITIZER=${{ matrix.sanitizer }}
+           -DAUIB_NO_PRECOMPILED=${{ runner.os == 'Windows' }}
       - name: Build real unit test target
         run: cmake --build build --parallel 2 --target KuniPortableTests
       - name: Run portable units with instrumentation
