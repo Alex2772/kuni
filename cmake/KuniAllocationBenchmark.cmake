@@ -1,0 +1,20 @@
+include_guard(GLOBAL)
+if(NOT KUNI_SANITIZER STREQUAL "none" OR KUNI_COVERAGE)
+    message(FATAL_ERROR "Allocation/timing evidence requires a separate uninstrumented Release build")
+endif()
+
+foreach(_mode Allocation Timing)
+    add_executable(KuniSse${_mode} tools/validation/sse_allocation.cpp)
+    target_compile_features(KuniSse${_mode} PRIVATE cxx_std_20)
+    target_include_directories(KuniSse${_mode} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    aui_link(KuniSse${_mode} PRIVATE aui::core aui::json)
+    aui_add_properties(KuniSse${_mode})
+endforeach()
+target_compile_definitions(KuniSseAllocation PRIVATE KUNI_COUNT_ALLOCATIONS=1)
+
+if(BUILD_TESTING)
+    add_test(NAME kuni.sse-allocation-check COMMAND KuniSseAllocation 23 3 1 91)
+    add_test(NAME kuni.sse-timing-check COMMAND KuniSseTiming 23 3 17 91)
+    set_tests_properties(kuni.sse-allocation-check kuni.sse-timing-check PROPERTIES
+            LABELS "local;allocation" TIMEOUT 15)
+endif()

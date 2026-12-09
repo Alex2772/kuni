@@ -2,219 +2,209 @@ name: Build
 
 on:
   push:
-    branches:
-      - master
+    branches: [master]
   pull_request:
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
-env:
-  GIT_SUBMODULE_STRATEGY: recursive
-
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-desktop:
-    name: ${{ matrix.os }}
+    name: Full application and local tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-24.04, macos-15]
     steps:
-      - name: Fetch sources
-        uses: actions/checkout@v4
-
-      # Cache AUI boot directory
-      - name: Cache AUI.BOOT deps
-        id: cache-aui-boot
-        uses: actions/cache@v3
-        env:
-          cache-name: aui-boot
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Cache AUI.Boot dependencies
+        uses: actions/cache@v4
         with:
           path: ~/.aui
-          key: ${{ runner.os }}-build-${{ env.cache-name }}-${{ hashFiles('**/CMakeLists.txt') }}
-          restore-keys: |
-            ${{ runner.os }}-build-${{ env.cache-name }}-
-            ${{ runner.os }}-build-
-            ${{ runner.os }}-
-
-      - name: Install dependencies (macOS)
-        if: runner.os == 'macOS'
-        run: brew install cmake ninja pkg-config ffmpeg openssl@3
-
-      - name: Setup Clang (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          brew install llvm
-          echo "CC=$(brew --prefix llvm)/bin/clang" >> $GITHUB_ENV
-          echo "CXX=$(brew --prefix llvm)/bin/clang++" >> $GITHUB_ENV
-          echo "LDFLAGS=-L$(brew --prefix llvm)/lib/c++ -Wl,-rpath,$(brew --prefix llvm)/lib/c++" >> $GITHUB_ENV
-          echo "OPENSSL_ROOT_DIR=$(brew --prefix openssl@3)" >> $GITHUB_ENV
-          echo "CMAKE_PREFIX_PATH=$(brew --prefix)" >> $GITHUB_ENV
-
-      - name: Install dependencies (Linux)
+          key: ${{ runner.os }}-${{ runner.arch }}-aui-rc33-desktop-${{ hashFiles('CMakeLists.txt', 'aui.boot.cmake', 'cmake/*.cmake') }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-aui-rc33-desktop-
+      - name: Install Linux build dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install \
-          pkg-config \
-          libglew-dev \
-          zlib1g-dev \
-          libssl-dev \
-          libcrypt-dev \
-          libcurl4-openssl-dev \
-          libgtk-4-dev \
-          libadwaita-1-dev \
-          libdbus-1-dev \
-          libfontconfig-dev \
-          ninja-build \
-          libpulse-dev \
-          gperf
-
-      - name: Install dependencies (Windows)
-        if: runner.os == 'Windows'
-        run: choco install innosetup
-
-      - name: Setup Clang 22 (Linux)
-        if: runner.os == 'Linux'
+          sudo apt-get install -y pkg-config libglew-dev zlib1g-dev libssl-dev libcrypt-dev \
+            libcurl4-openssl-dev libgtk-4-dev libadwaita-1-dev libdbus-1-dev libfontconfig-dev \
+            ninja-build libpulse-dev gperf libavcodec-dev libavformat-dev libavutil-dev \
+            libswscale-dev libswresample-dev
+          wget -q https://apt.llvm.org/llvm.sh -O "$RUNNER_TEMP/llvm.sh"
+          sudo bash "$RUNNER_TEMP/llvm.sh" 22 all
+          echo "CC=clang-22" >> "$GITHUB_ENV"
+          echo "CXX=clang++-22" >> "$GITHUB_ENV"
+      - name: Install macOS build dependencies
+        if: runner.os == 'macOS'
         run: |
-          wget https://apt.llvm.org/llvm.sh
-          chmod +x llvm.sh
-          sudo ./llvm.sh 22 all
-          echo "CC=clang-22" >> $GITHUB_ENV
-          echo "CXX=clang++-22" >> $GITHUB_ENV
-
-      - name: Setup Clang (Windows)
-        if: runner.os == 'Windows'
+          brew install cmake ninja pkg-config ffmpeg openssl@3 llvm
+          echo "CC=$(brew --prefix llvm)/bin/clang" >> "$GITHUB_ENV"
+          echo "CXX=$(brew --prefix llvm)/bin/clang++" >> "$GITHUB_ENV"
+          echo "LDFLAGS=-L$(brew --prefix llvm)/lib/c++ -Wl,-rpath,$(brew --prefix llvm)/lib/c++" >> "$GITHUB_ENV"
+          echo "OPENSSL_ROOT_DIR=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
+          echo "CMAKE_PREFIX_PATH=$(brew --prefix)" >> "$GITHUB_ENV"
+      - name: Configure full application and tests
+        run: >-
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          -DBUILD_TESTING=ON -DKUNI_USE_FFMPEG=ON -DKUNI_BUILD_ALLOCATION_BENCHMARK=ON
+          -DAUI_INSTALL_RUNTIME_DEPENDENCIES=TRUE
+      - name: Build application, tests and decoder probes
+        run: cmake --build build --parallel 2 --target kuni Tests KuniSseAllocation KuniSseTiming
+      - name: Run all safe local tests
+        run: ctest --test-dir build -L local --output-on-failure --no-tests=error
+      - name: Verify native file hot reload and graceful shutdown
+        shell: bash
         run: |
-          choco install llvm -y
-          echo "CC=clang" >> $env:GITHUB_ENV
-          echo "CXX=clang++" >> $env:GITHUB_ENV
-
-      - name: Configure CMake
-        run: cmake -G "Ninja" -B ${{github.workspace}}/build -DCMAKE_BUILD_TYPE=RelWithDebInfo ${{ runner.os == 'Windows' && '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded' || '' }} -DAUI_INSTALL_RUNTIME_DEPENDENCIES=TRUE
-
-      - name: Build Project
-        run: cmake --build ${{github.workspace}}/build --config RelWithDebInfo
-
-      - name: Test Hot-Reloading (macOS & Linux)
-        if: runner.os != 'Windows'
-        working-directory: ${{github.workspace}}/build/bin
-        run: |
-          # 1. Создаем конфиг с отключенным Telegram
-          echo '[general]' > config.toml
-          echo 'telegram_enabled = false' >> config.toml
-          echo 'character_name = "Kuni"' >> config.toml
-          echo 'papik_name = "Alex2772"' >> config.toml
-          echo 'papik_chat_id = 625207005' >> config.toml
-          echo 'telegram_api_id = 12345' >> config.toml
-          echo 'telegram_api_hash = "abc"' >> config.toml
-          
-          # 2. Запускаем через бесконечный пайп ввода tail -f /dev/null, чтобы std::cin не ловил EOF
-          if [ "${{ runner.os }}" = "macOS" ]; then
-            tail -f /dev/null | ./Kuni.app/Contents/MacOS/Kuni &> kuni_run.log &
-          else
-            tail -f /dev/null | ./kuni &> kuni_run.log &
+          executable="$GITHUB_WORKSPACE/build/bin/kuni"
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            executable="$GITHUB_WORKSPACE/build/bin/Kuni.app/Contents/MacOS/Kuni"
           fi
-          KUNI_PID=$!
-          
-          # 3. Даем боту 3 секунды инициализироваться
-          sleep 3
-          
-          # 4. Имитируем изменение файла
-          echo 'misc.remind_use_ask = false' >> config.toml
-          
-          # 5. Даем 3 секунды поймать событие
-          sleep 3
-          
-          # 6. Убиваем фоновый процесс бота
-          kill -9 $KUNI_PID || true
-          
-          # 7. Выводим лог для истории и проверяем релоад
-          cat kuni_run.log
-          if grep -q "reloading" kuni_run.log; then
-            echo "SUCCESS: Hot-reloading works natively on ${{ runner.os }}!"
-          else
-            echo "ERROR: Hot-reloading failed to detect file modification on ${{ runner.os }}!"
-            exit 1
-          fi
-
-      - name: Build Tests
-        run: cmake --build ${{github.workspace}}/build --config RelWithDebInfo --target Tests
-
-      - name: Run Tests (Windows)
-        if: runner.os == 'Windows'
-        working-directory: ${{github.workspace}}/build/bin
-        run: ${{github.workspace}}/build/bin/Tests.exe --gtest_filter=-"*Integration*"
-
-      - name: Run Tests (Linux and macOS)
-        if: runner.os != 'Windows'
-        working-directory: ${{github.workspace}}/build/bin
-        run: ${{github.workspace}}/build/bin/Tests "--gtest_filter=-*Integration*"
-
-      - name: Pack Windows Setup
-        if: runner.os == 'Windows'
-        working-directory: ${{github.workspace}}/build
+          python3 -B tools/validation/hot_reload_smoke.py --executable "$executable" \
+            --artifact-dir build/validation/hot-reload --timeout 30
+      - name: Collect decoder allocation and separate timing evidence
+        run: >-
+          python3 -B tools/validation/collect_sse_evidence.py
+          --allocation build/bin/KuniSseAllocation --timing build/bin/KuniSseTiming
+          --output build/validation/sse-evidence.json
+      - name: Pack portable application
+        shell: bash
         run: |
-          cmake . -DAUI_APP_PACKAGING=INNOSETUP
-          cmake --build . --config RelWithDebInfo
-          cpack . -CRelWithDebInfo -B artifacts
-
-      - name: Pack Portable
-        working-directory: ${{github.workspace}}/build
-        run: |
-          cmake . -DAUI_APP_PACKAGING=${{ runner.os == 'Linux' && 'AUI_PORTABLE_TGZ' || 'AUI_PORTABLE_ZIP' }}
-          cmake --build . --config RelWithDebInfo
-          cpack . -CRelWithDebInfo -B artifacts
-
-      - name: Upload
+          packaging=AUI_PORTABLE_TGZ
+          if [[ "$RUNNER_OS" == macOS ]]; then packaging=AUI_PORTABLE_ZIP; fi
+          cmake -S . -B build -DAUI_APP_PACKAGING="$packaging"
+          cmake --build build --parallel 2 --target kuni
+          cpack --config build/CPackConfig.cmake -C RelWithDebInfo -B build/artifacts
+      - name: Upload application package
         uses: actions/upload-artifact@v4
         with:
-          path: ${{github.workspace}}/build/artifacts/*.*
+          path: build/artifacts/*.*
           name: ${{ runner.os }}
+      - name: Upload exact validation results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: validation-desktop-${{ runner.os }}
+          path: |
+            build/test-work/**/gtest.xml
+            build/Testing/Temporary/*
+            build/validation/*
+            build/compile_commands.json
+            build/CMakeCache.txt
 
+  portable:
+    name: Portable units (${{ matrix.os }}, ${{ matrix.sanitizer }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            sanitizer: none
+          - os: ubuntu-24.04
+            sanitizer: address-undefined
+          - os: ubuntu-24.04
+            sanitizer: thread
+          - os: macos-15
+            sanitizer: address-undefined
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+        with:
+          arch: amd64
+      - name: Cache portable dependencies
+        uses: actions/cache@v4
+        with:
+          path: ~/.aui
+          key: ${{ runner.os }}-${{ runner.arch }}-aui-rc33-portable-${{ hashFiles('CMakeLists.txt', 'aui.boot.cmake', 'cmake/*.cmake') }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-aui-rc33-portable-
+      - name: Install Linux compiler and dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build pkg-config libssl-dev zlib1g-dev libfontconfig-dev
+          wget -q https://apt.llvm.org/llvm.sh -O "$RUNNER_TEMP/llvm.sh"
+          sudo bash "$RUNNER_TEMP/llvm.sh" 22 all
+          echo "CC=clang-22" >> "$GITHUB_ENV"
+          echo "CXX=clang++-22" >> "$GITHUB_ENV"
+      - name: Install macOS compiler and dependencies
+        if: runner.os == 'macOS'
+        run: |
+          brew install cmake ninja pkg-config openssl@3 llvm
+          echo "CC=$(brew --prefix llvm)/bin/clang" >> "$GITHUB_ENV"
+          echo "CXX=$(brew --prefix llvm)/bin/clang++" >> "$GITHUB_ENV"
+          echo "LDFLAGS=-L$(brew --prefix llvm)/lib/c++ -Wl,-rpath,$(brew --prefix llvm)/lib/c++" >> "$GITHUB_ENV"
+          echo "OPENSSL_ROOT_DIR=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
+          echo "CMAKE_PREFIX_PATH=$(brew --prefix)" >> "$GITHUB_ENV"
+      - name: Configure portable application tests
+        run: >-
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          -DBUILD_TESTING=ON -DKUNI_PORTABLE_TESTS_ONLY=ON
+          -DKUNI_SANITIZER=${{ matrix.sanitizer }}
+      - name: Build real unit test target
+        run: cmake --build build --parallel 2 --target KuniPortableTests
+      - name: Run portable units with instrumentation
+        env:
+          ASAN_OPTIONS: halt_on_error=1:abort_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+          TSAN_OPTIONS: halt_on_error=1
+        run: ctest --test-dir build -L local --output-on-failure --no-tests=error
+      - name: Upload portable test and sanitizer evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: validation-portable-${{ runner.os }}-${{ matrix.sanitizer }}
+          path: |
+            build/test-work/**/gtest.xml
+            build/Testing/Temporary/*
+            build/CMakeCache.txt
 
   release-draft:
     runs-on: ubuntu-latest
-    permissions: write-all
-    if: github.event_name != 'pull_request'
-    needs: [ build-desktop ]
-    name: "Release draft"
+    permissions:
+      contents: write
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    needs: [build-desktop, portable]
+    name: Release draft
     steps:
-      - name: Fetch sources
-        uses: actions/checkout@v4
-
+      - uses: actions/checkout@v4
       - name: Extract version
         run: |
           VERSION=$(grep -Po '[0-9\.]+(?= # CI_PROJECT_VERSION)' CMakeLists.txt)
-          echo "VERSION=$VERSION" >> $GITHUB_ENV
-          echo "VERSION = $VERSION"
-
-      # Remove old release drafts
-      - name: Remove Old Release Drafts
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+      - name: Remove old release drafts
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh api repos/{owner}/{repo}/releases \
             --jq '.[] | select(.draft == true) | .id' \
             | xargs -I '{}' gh api -X DELETE repos/{owner}/{repo}/releases/{}
-
-      - name: Download artifacts
-        uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v4
         with:
+          name: macOS
           path: artifacts
-          merge-multiple: 'true'
-
-      - name: Create Release Draft
+      - uses: actions/download-artifact@v4
+        with:
+          name: Linux
+          path: artifacts
+      - name: Create release draft
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "v${{ env.VERSION }}" \
-            --draft \
-            --title "v${{ env.VERSION }}" \
-            --target $GITHUB_SHA \
-            artifacts/*.*
+          gh release create "v${{ env.VERSION }}" --draft --title "v${{ env.VERSION }}" \
+            --target "$GITHUB_SHA" artifacts/*.*

@@ -3,3 +3,27 @@ cmake-build-**
 *uild*
 .DS_Store
 bin
+
+# Local credentials, account sessions and generated data
+.env
+.env.*
+!.env.example
+config.toml
+**/config.toml
+tdlib/
+tdlib-test/
+.telegram-tests/
+*.session
+*.session-journal
+data/
+cache/
+logs/
+logs_proxy/
+prompts/
+kuni_worker*.log
+last_query.json
+*.profraw
+*.profdata
+coverage/
+__pycache__/
+*.py[cod]

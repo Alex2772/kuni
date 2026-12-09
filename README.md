@@ -267,6 +267,44 @@ telegram_api_hash = ""           # get from https://my.telegram.org
 All other sections (`[capabilities]`, `[misc]`) are optional and come with inline comments explaining each field.
 The file is **hot-reloaded** — Kuni picks up changes without a restart.
 
+For CI or a service where secrets must not be written to `config.toml`, set
+`KUNI_ENV_FILE` to a private dotenv-style file. Only `KUNI_*` keys are accepted;
+process environment variables override the file, including an explicitly empty
+value. The parser does not execute shell syntax and bounds line/file sizes.
+Copy `.env.example` as a starting point, then keep the filled file outside Git.
+`KUNI_TELEGRAM_INTERACTIVE_AUTH=0` makes missing phone/code/password values fail
+instead of waiting on stdin.
+
+The following settings control request recovery, image descriptions and edited-message notifications:
+
+```toml
+[misc]
+llm_retry_initial_delay = 2
+llm_retry_max_delay = 32
+llm_retry_max_attempts = 5
+llm_retry_multiplier = 2.0
+file_logs_enabled = true
+proxy_logs_enabled = true
+accept_edited_messages = true
+edited_message_max_age_secs = 1800
+
+[capabilities.vision]
+max_context_messages = 2
+max_output_tokens = 500
+```
+
+Retry delays are in seconds. `llm_retry_max_attempts` counts the initial request; 0 or 1 disables retries.
+HTTP 429, 5xx and transport errors can be retried before any streaming response event has been received.
+A partially delivered response is never replayed. Other HTTP errors retain their status and response body.
+
+Image descriptions include at most `max_context_messages` recent messages (0 omits history), with previous image
+payloads replaced by `[image]`. The new image is still sent to the vision model. Empty descriptions are attempted at most
+three times.
+
+Incoming message edits are combined after two seconds and fetched again from Telegram. The age limit is measured from
+the original message date; 0 removes it. The usual chat filters, muted-chat probability and worker priorities apply.
+Notifications include the previous text when available; the previous-text cache holds at most 2048 messages.
+
 ## Run Instructions
 
 ### 1. Run the Application
@@ -465,8 +503,9 @@ They tend to change UI, but the workflow keeps the same:
 
 ### Logging & debugging
 
-- All intercepted requests and responses are logged to `logs_proxy/` (one file per request, timestamped).
-- The last raw upstream query is saved to `data/proxy/last_query.json` for inspection.
+- `misc.proxy_logs_enabled` controls traces in `logs_proxy/` and the reverse-proxy query in `data/proxy/last_query.json`.
+- `misc.file_logs_enabled` controls direct LLM JSON logs in `logs/` and `last_query.json`.
+- Both default to `true`. These settings are independent of console logging, the diary and the context archive.
 
 ## Notes
 1. The project uses **coroutines** extensively (C++20 feature)
@@ -644,4 +683,3 @@ Yes, Kuni is a userbot. Userbots are prohibited by Telegram's ToS. Buy a Telegra
 
 A: Yes, buy a Telegram Premium for her account or provide transcription endpoint in `config.toml`. The system
 prioritizes Telegram Premium feature because it's not tolled.
-

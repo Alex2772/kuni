@@ -1,0 +1,41 @@
+{
+  "version": 3,
+  "cmakeMinimumRequired": {"major": 3, "minor": 22, "patch": 0},
+  "configurePresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {"BUILD_TESTING": "ON", "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"}
+    },
+    {"name": "release", "inherits": "base", "cacheVariables": {"CMAKE_BUILD_TYPE": "RelWithDebInfo"}},
+    {"name": "asan-ubsan", "inherits": "release", "cacheVariables": {"KUNI_SANITIZER": "address-undefined"}},
+    {"name": "tsan", "inherits": "release", "cacheVariables": {"KUNI_SANITIZER": "thread"}},
+    {"name": "coverage", "inherits": "base", "cacheVariables": {"CMAKE_BUILD_TYPE": "Debug", "KUNI_COVERAGE": "ON"}},
+    {"name": "portable", "inherits": "release", "cacheVariables": {"KUNI_PORTABLE_TESTS_ONLY": "ON"}},
+    {"name": "portable-asan-ubsan", "inherits": "asan-ubsan", "cacheVariables": {"KUNI_PORTABLE_TESTS_ONLY": "ON"}},
+    {"name": "portable-tsan", "inherits": "tsan", "cacheVariables": {"KUNI_PORTABLE_TESTS_ONLY": "ON"}},
+    {"name": "allocation-evidence", "inherits": "portable", "cacheVariables": {"CMAKE_BUILD_TYPE": "Release", "KUNI_BUILD_ALLOCATION_BENCHMARK": "ON"}}
+  ],
+  "buildPresets": [
+    {"name": "release", "configurePreset": "release", "targets": ["kuni", "Tests"]},
+    {"name": "asan-ubsan", "configurePreset": "asan-ubsan", "targets": ["kuni", "Tests"]},
+    {"name": "tsan", "configurePreset": "tsan", "targets": ["kuni", "Tests"]},
+    {"name": "coverage", "configurePreset": "coverage", "targets": ["Tests"]},
+    {"name": "portable", "configurePreset": "portable"},
+    {"name": "portable-asan-ubsan", "configurePreset": "portable-asan-ubsan"},
+    {"name": "portable-tsan", "configurePreset": "portable-tsan"},
+    {"name": "allocation-evidence", "configurePreset": "allocation-evidence"}
+  ],
+  "testPresets": [
+    {"name": "local", "configurePreset": "release", "filter": {"include": {"label": "local"}}, "output": {"outputOnFailure": true}, "execution": {"noTestsAction": "error"}},
+    {"name": "asan-ubsan", "inherits": "local", "configurePreset": "asan-ubsan", "environment": {"ASAN_OPTIONS": "detect_leaks=1:halt_on_error=1:abort_on_error=1", "UBSAN_OPTIONS": "halt_on_error=1:print_stacktrace=1"}},
+    {"name": "tsan", "inherits": "local", "configurePreset": "tsan", "environment": {"TSAN_OPTIONS": "halt_on_error=1"}},
+    {"name": "coverage", "inherits": "local", "configurePreset": "coverage"},
+    {"name": "portable", "inherits": "local", "configurePreset": "portable"},
+    {"name": "portable-asan-ubsan", "inherits": "asan-ubsan", "configurePreset": "portable-asan-ubsan"},
+    {"name": "portable-tsan", "inherits": "tsan", "configurePreset": "portable-tsan"},
+    {"name": "allocation-evidence", "inherits": "local", "configurePreset": "allocation-evidence"}
+  ]
+}
