@@ -92,8 +92,12 @@ Two more kinds of notes live in the same vault, both written outside the diary e
   human reader, not a requirement; a dangling link shaped like a note name is a missing source, the rest are entity
   links). The title carries no link markup (a `# [[Куни]] …` heading is the title `Куни …`), the source names
   resolve the way Obsidian resolves links — case-insensitively, with loose whitespace — and a digest is embedded
-  without the markup. They are a cache, built offline and rebuildable from the entries; the application only reads
-  them.
+  without the markup. The pyramid is built by the binary itself: `kuni pyramid-build` clusters the entries
+  (deterministically, groups of about six) and writes one digest per cluster, level by level, through the diary LLM
+  endpoint — every occurrence of an existing page's name in a digest is linked in code, so the links never depend on
+  the model alone. It is still a cache, rebuildable from the entries: a run keeps the digests already in the output
+  folder and builds what is missing (incremental maintenance during sleep is planned, not implemented yet); the
+  application otherwise only reads it.
 
 The model reaches all of it through tools that hand over the raw notes — `entry_search`, `entry_read`, `entry_grep`,
 `page_find`, `page_read`, `digest_overview`, `digest_read` — next to the summarising `ask`.

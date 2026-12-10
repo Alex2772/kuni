@@ -35,7 +35,7 @@ AString entrySourceLine(const Digests::Source& source) {
 OpenAITools::Tool tools::digestRead(Diary& diary) {
     return {
         .name = "digest_read",
-        .description = "Opens one of YOUR memory digests in full: a short summary the offline indexer built over a "
+        .description = "Opens one of YOUR memory digests in full: a short summary the pyramid builder (kuni pyramid-build) made over a "
                        "group of diary entries (level 1) or over lower-level digests (higher levels). Every "
                        "[[wikilink]] of the note naming an entry or another digest is listed as a source - the one "
                        "link form the diary uses: open an entry source with #entry_read, a digest source with "
@@ -65,7 +65,7 @@ OpenAITools::Tool tools::digestRead(Diary& diary) {
                     }
                 }
                 if (hints.empty()) {
-                    co_return "Digest \"{}\" not found: you have no memory digests yet. They are built offline over "
+                    co_return "Digest \"{}\" not found: you have no memory digests yet. They are built by kuni pyramid-build over "
                               "groups of your diary entries."_format(requestedId);
                 }
                 co_return "Digest \"{}\" not found. Existing digests: {}."_format(requestedId, hints.join(", "));

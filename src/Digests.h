@@ -22,8 +22,8 @@ class Diary;
  * @details
  * A level-1 digest summarises about six raw entries; a level-N digest summarises about six level-(N-1) digests, so a
  * brief overview of the whole memory can be loaded without flooding the context. Digests are a cache over the raw
- * entries: they are produced by the offline indexer (a Python tool) and are rebuildable from scratch; the app never
- * writes them at runtime.
+ * entries: they are built by the binary itself (`kuni pyramid-build`, see PyramidBuild.h) and are rebuildable from
+ * scratch; the app never writes them at runtime.
  *
  * The digest file is a plain Markdown note without frontmatter:
  *
@@ -42,7 +42,7 @@ class Diary;
  * {@link classifySources} against the listings: a link to an entry or a digest is a source, a dangling link that has
  * the shape of a note name is a missing source, anything else is an entity link of the text. The `## Sources`
  * heading is a convention the
- * offline builder writes for the human reader; the reader does not depend on it. `[[name|alias]]` and
+ * builder writes for the human reader; the reader does not depend on it. `[[name|alias]]` and
  * `[[name#heading]]` cite the same `name`. The digest's own id is the file stem up to the first space, e.g.
  * `digest-L1-0003`, and the level rides in the id (`digest-L3-0007` -> 3). A hand-written note whose name carries no
  * level: 1 when it has no source digests among its links, otherwise one more than the lowest level among them
@@ -55,8 +55,8 @@ class Diary;
  * link markup: the vector describes what a reader sees.
  *
  * The digest's embedding lives in the same {@link EmbeddingStore} sidecar as the entry embeddings, under the
- * digest's id (entry ids are digits, so there is no clash). The offline tool does not write sidecars: a digest
- * without a stored embedding is embedded lazily on first use, the same way entries are.
+ * digest's id (entry ids are digits, so there is no clash). The builder writes the sidecars; a digest without one
+ * (built by something else, or the record lost) is embedded lazily on first use, the same way entries are.
  */
 class Digests {
 public:
@@ -264,7 +264,7 @@ public:
      * @brief All digests, sorted by level then id, served from the in-memory cache.
      * @details
      * The folder is re-read only when it may have changed: the cache is keyed on the folder's modification time
-     * (which notices notes added, removed or renamed by the offline indexer right away) with a small TTL
+     * (which notices notes added, removed or renamed by the pyramid builder right away) with a small TTL
      * ({@link CACHE_TTL}) so that an in-place edit of a note (by hand in Obsidian) is picked up eventually without
      * making every call pay a full re-read. The cache is thread-safe (tools come from several threads: the proxy
      * does that).

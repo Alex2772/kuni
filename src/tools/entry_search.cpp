@@ -102,7 +102,7 @@ OpenAITools::Tool tools::entrySearch(Diary& diary) {
                        "you know something about a person, event or topic. Follow up with #entry_read on a "
                        "promising id to open the full entry. For an exact word, name or quote use #entry_grep "
                        "instead. When the query names a person or a chat you have a page about, the page comes "
-                       "first. The memory_digests block lists offline summaries (digests) of whole areas of your "
+                       "first. The memory_digests block lists digest summaries of whole areas of your "
                        "memory that match the query: they are the briefest way in - open one with #digest_read, "
                        "then dig into its sources with #entry_read.",
         .parameters =

@@ -1,5 +1,6 @@
 #include "App.h"
 #include "IPlugin.h"
+#include "PyramidBuild.h"
 
 #include "tools/digest_overview.h"
 #include "tools/digest_read.h"
@@ -168,6 +169,76 @@ static int diaryMigrateCmd(AStringVector args) {
     }
 }
 
+/**
+ * @brief "pyramid-build" mode: the binary builds its own digest pyramid over the diary of the working directory.
+ * @details
+ * Level 1 from clusters of entries, level n+1 from clusters of the level-n digests (see PyramidBuild.h). Resumable:
+ * a digest whose note already exists in the output folder is kept, not rebuilt, so an interrupted run continues.
+ * Never touches entries or pages: it writes only into the digests folder and the embedding sidecar store.
+ * `--digests-dir` redirects the output (a rehearsal builds into a scratch folder), `--hours` caps the summed
+ * request time, `--limit` bounds the digests built this run (a smoke run), `--dry-run` clusters and reports
+ * without calling the model.
+ */
+static int pyramidBuildCmd(AStringVector args) {
+    bool dryRun = false;
+    int limit = 0;
+    double hours = 0.0;
+    AOptional<AString> digestsDir;
+    for (size_t i = 0; i < args.size(); ++i) {
+        if (args[i] == "--dry-run") {
+            dryRun = true;
+        } else if (args[i] == "--limit" && i + 1 < args.size()) {
+            limit = static_cast<int>(args[++i].toUInt().valueOr(0));
+        } else if (args[i] == "--hours" && i + 1 < args.size()) {
+            hours = args[++i].toDouble().valueOr(0.0);
+        } else if (args[i] == "--digests-dir" && i + 1 < args.size()) {
+            digestsDir = args[++i];
+        } else {
+            std::cerr << "unknown option: " << args[i].toStdString() << "\n"
+                      << "usage: kuni pyramid-build [--dry-run] [--limit <n>] [--hours <h>] [--digests-dir <path>]"
+                      << std::endl;
+            return 2;
+        }
+    }
+    IEventLoop::Handle h(&gEventLoop);
+    try {
+        auto openAI = _new<OpenAIChatImpl>();
+        Diary diary(Diary::Init { .diaryDir = "data/diary", .openAI = _<IOpenAIChat>(openAI) });
+        auto future = pyramid::build(pyramid::BuildOptions {
+                                       .diaryDir = "data/diary",
+                                       .digestsDir = digestsDir.valueOr(""),
+                                       .openAI = _<IOpenAIChat>(openAI),
+                                       .limit = limit,
+                                       .budgetSeconds = hours * 3600.0,
+                                       .dryRun = dryRun,
+                                     },
+                                     diary);
+        while (!future.hasResult()) {
+            gEventLoop.iteration();
+        }
+        const auto result = *future;
+        AString summary = "{} digest{} built over {} level{}"_format(
+          result.built, result.built == 1 ? "" : "s", result.levels, result.levels == 1 ? "" : "s");
+        if (result.kept > 0) {
+            summary += ", {} kept"_format(result.kept);
+        }
+        if (result.failed > 0) {
+            summary += ", {} failed"_format(result.failed);
+        }
+        summary += "; entries used {}, skipped {}"_format(result.entriesUsed, result.entriesSkipped);
+        if (result.budgetStopped) {
+            summary += "; stopped: budget exhausted (--hours)";
+        } else if (result.limitReached) {
+            summary += "; stopped: limit reached (--limit)";
+        }
+        std::cout << summary << "\n";
+        return 0;
+    } catch (const AException& e) {
+        std::cerr << "pyramid-build failed: " << e.getMessage().toStdString() << std::endl;
+        return 1;
+    }
+}
+
 AUI_ENTRY {
     config();   // load config
     if (auto it = std::find(args.begin(), args.end(), "database-query"); it != args.end()) {
@@ -179,6 +250,9 @@ AUI_ENTRY {
     }
     if (auto it = std::find(args.begin(), args.end(), "diary-migrate"); it != args.end()) {
         return diaryMigrateCmd({ it + 1, args.end() });
+    }
+    if (auto it = std::find(args.begin(), args.end(), "pyramid-build"); it != args.end()) {
+        return pyramidBuildCmd({ it + 1, args.end() });
     }
     if (args.contains("--debug")) {
         ALogger::info(LOG_TAG) << "--debug mode enabled; service is not running";
