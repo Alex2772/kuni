@@ -121,12 +121,15 @@ public:
      */
     [[nodiscard]] static AString serialize(const Page& page);
 
-private:
-    APath mDiaryDir;
-
     /**
      * @brief Parses a page file read from the vault. Tolerant: a hand-written or Obsidian-rewritten file is still a
      * page (the file stem becomes the title when the note has no heading).
+     * @details
+     * Public for `kuni diary-linkify`, which parses every page note it rewrites in place; {@link list()} uses it
+     * too.
      */
     [[nodiscard]] static Page parseFile(AString fileStem, AStringView text);
+
+private:
+    APath mDiaryDir;
 };

@@ -452,3 +452,107 @@ TEST(PagesUnit, SavedEntryLinksAreNormalized) {
     EXPECT_EQ(entries.front().freeformBody,
               "Запись про соседку: [[Лиса Смирнова]] опять шумит, [[Лиса Смирнова|соседка]] недовольна, довольно длинная запись");
 }
+
+// =====================================================================
+// Save-time linking: every bare occurrence of a page's name becomes a link, in code
+// =====================================================================
+
+TEST(PagesUnit, SavedEntryBodyGetsLinksAndEmbeddingGetsVisibleText) {
+    auto diaryDir = makePagesDiaryDir("pages_linkify_save_diary");
+    auto openAI = _new<OpenAIMock>();
+    Diary diary({ .diaryDir = diaryDir, .openAI = openAI });
+    diary.pages().save(Pages::Page {
+      .title = "Лиса",
+      .id = 123456789,
+      .aliases = {"Пётр Смирнов"},
+      .note = "соседка сверху",
+    });
+
+    // the vector is computed from what a reader sees: the mock must receive the text without the [[…]] markup
+    AVector<AString> embeddedInputs;
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_))
+        .Times(1)
+        .WillOnce([&](auto&&, auto&& input) {
+            embeddedInputs << AString(input);
+            return AFuture<std::valarray<double>>(std::valarray<double>(0.0, 3));
+        });
+
+    auto entries = util::await_synchronously(util::diarySaveEntries(
+        diary,
+        "Пётр Смирнов зашёл сверху; Лиса кормит кота. Длинная запись про вечер и про кота",
+        {}));
+
+    ASSERT_EQ(entries.size(), 1);
+    // the alias and the title, bare in the model's answer, are linked by code, longest candidate first
+    EXPECT_EQ(entries.front().freeformBody,
+              "[[Лиса|Пётр Смирнов]] зашёл сверху; [[Лиса]] кормит кота. Длинная запись про вечер и про кота");
+    ASSERT_EQ(embeddedInputs.size(), 1);
+    EXPECT_EQ(embeddedInputs.front(),
+              "Пётр Смирнов зашёл сверху; Лиса кормит кота. Длинная запись про вечер и про кота");
+    EXPECT_FALSE(embeddedInputs.front().contains("[[")) << embeddedInputs.front();
+}
+
+TEST(PagesUnit, UsersLineIsOffTheLinkifiedBody) {
+    auto diaryDir = makePagesDiaryDir("pages_linkify_users_diary");
+    auto openAI = _new<OpenAIMock>();
+    Diary diary({ .diaryDir = diaryDir, .openAI = openAI });
+    diary.pages().save(Pages::Page {
+      .title = "Лиса",
+      .id = 123456789,
+      .note = "соседка сверху",
+    });
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_))
+        .Times(1)
+        .WillRepeatedly([](auto&&...) { return AFuture<std::valarray<double>>(std::valarray<double>(0.0, 3)); });
+
+    IOpenAIChat::Session context;
+    context << IOpenAIChat::Message {
+      .role = IOpenAIChat::Message::Role::USER,
+      .content = R"(<message message_id="1" chat_id="100" sender_id="200">привет</message>)",
+    };
+
+    // the Users: line is extracted before the linking (it is not prose and never links); the id survives
+    auto entries = util::await_synchronously(util::diarySaveEntries(
+        diary,
+        "Лиса опять шумит сверху, длинная запись про это самое\nUsers: 200, 999",
+        util::collectContextIds(context)));
+
+    ASSERT_EQ(entries.size(), 1);
+    EXPECT_EQ(entries.front().freeformBody, "[[Лиса]] опять шумит сверху, длинная запись про это самое");
+    ASSERT_EQ(entries.front().users.size(), 1);
+    EXPECT_EQ(entries.front().users[0], 200);
+}
+
+TEST(PagesUnit, PagePieceLinksOtherPagesButNotItselfAndKeepsHeaderLines) {
+    auto diaryDir = makePagesDiaryDir("pages_linkify_page_piece_diary");
+    auto openAI = _new<OpenAIMock>();
+    Diary diary({ .diaryDir = diaryDir, .openAI = openAI });
+    diary.pages().save(Pages::Page {
+      .title = "Белка",
+      .note = "старшая сестра, живёт этажом выше",
+    });
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+
+    auto entries = util::await_synchronously(util::diarySaveEntries(
+        diary,
+        "Page: Лиса\n"
+        "ID: 123456789\n"
+        "Aliases: Пётр Смирнов, Лисичка\n"
+        "Соседка сверху, для соседей она же Лисичка. Белка помогает ей с ремонт",
+        {}));
+
+    // a page piece is not an entry
+    EXPECT_TRUE(entries.empty());
+
+    // the alias standing on the Aliases: line is not wrapped, and the page does not link itself: its own title
+    // and aliases in its own note stay bare; another page's name is linked
+    auto page = diary.pages().byId(123456789);
+    ASSERT_TRUE(page.hasValue());
+    EXPECT_EQ(page->note, "Соседка сверху, для соседей она же Лисичка. [[Белка]] помогает ей с ремонт");
+
+    // the header lines on disk are bare: `Aliases:` keeps plain scalars, the `# <title>` heading is untouched
+    const auto fileText = AString::fromUtf8(AByteBuffer::fromStream(
+        AFileInputStream(diaryDir / "pages" / "Лиса.md")));
+    EXPECT_TRUE(fileText.contains("aliases:\n  - Пётр Смирнов\n  - Лисичка\n")) << fileText;
+    EXPECT_TRUE(fileText.contains("# Лиса\n")) << fileText;
+}

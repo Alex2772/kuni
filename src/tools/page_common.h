@@ -137,14 +137,14 @@ inline bool matchesByName(const Pages::Page& page, AStringView chatTitle) {
 }
 
 /**
- * @brief Looks up a page by its exact title, then by an alias, then by file name (case-insensitive, Cyrillic
- * included).
+ * @brief Looks up a page in a listing by its exact title, then by an alias, then by file name (case-insensitive,
+ * Cyrillic included).
  */
-inline AOptional<Pages::Page> findPage(const Pages& pages, AStringView title) {
+inline AOptional<Pages::Page> findPage(const AVector<Pages::Page>& pages, AStringView title) {
     const auto folded = entry_tools::foldCase(title);
     AOptional<Pages::Page> byAlias;
     AOptional<Pages::Page> byFile;
-    for (const auto& page : pages.list()) {
+    for (const auto& page : pages) {
         if (entry_tools::foldCase(page.title) == folded) {
             return page;
         }
@@ -161,6 +161,14 @@ inline AOptional<Pages::Page> findPage(const Pages& pages, AStringView title) {
         return byAlias;
     }
     return byFile;
+}
+
+/**
+ * @brief Looks up a page by its exact title, then by an alias, then by file name (case-insensitive, Cyrillic
+ * included).
+ */
+inline AOptional<Pages::Page> findPage(const Pages& pages, AStringView title) {
+    return findPage(pages.list(), title);
 }
 
 /**
@@ -501,8 +509,11 @@ inline AString linkifyPageTitles(AStringView note, const AVector<Pages::Page>& p
  * `[[<title>|<target as written>]]`, so the link resolves to the main page and the visible word stays as written.
  * A target that names a diary entry or a digest, and anything that names no page at all, is untouched. Idempotent:
  * normalized links normalize to themselves.
+ *
+ * The overload over a pages listing serves callers that list the pages once and process many notes
+ * (`kuni diary-linkify`); the Diary overload reads the pages folder per call, as the save path does.
  */
-inline AString normalizeLinks(Diary& diary, AStringView note) {
+inline AString normalizeLinks(const AVector<Pages::Page>& pages, AStringView note) {
     AString result;
     const auto bytes = note.bytes();
     std::size_t copied = 0;
@@ -521,7 +532,7 @@ inline AString normalizeLinks(Diary& diary, AStringView note) {
             alias.clear();   // [[X|X]] is just [[X]]
         }
         result += AString(bytes.substr(copied, pos - copied));
-        if (auto page = findPage(diary.pages(), target)) {
+        if (auto page = findPage(pages, target)) {
             if (Diary::foldedNoteName(target) == Diary::foldedNoteName(page->title)) {
                 // already the page's title (up to case and spacing): canonicalize the spelling
                 if (alias.empty()) {
@@ -545,6 +556,29 @@ inline AString normalizeLinks(Diary& diary, AStringView note) {
         pos = bytes.find("[[", copied);
     }
     return result + AString(bytes.substr(copied));
+}
+
+inline AString normalizeLinks(Diary& diary, AStringView note) {
+    return normalizeLinks(diary.pages().list(), note);
+}
+
+/**
+ * @brief Linkifies a page's own note: {@link linkifyPageTitles} with the page itself excluded.
+ * @details
+ * A page does not link its own title or aliases inside its own body (an alias standing in the note of the page it
+ * names is already home). The page is recognized the way {@link Pages} replaces pages: by the exact title or by the
+ * numeric id, so a rename (the same id under a new title) leaves no stale candidates behind either.
+ */
+inline AString linkifyPageOwnNote(AStringView note, const AVector<Pages::Page>& pages, const Pages::Page& self) {
+    AVector<Pages::Page> others;
+    others.reserve(pages.size());
+    for (const auto& page : pages) {
+        const bool isSelf = page.title == self.title || (self.id && page.id == *self.id);
+        if (!isSelf) {
+            others << page;
+        }
+    }
+    return linkifyPageTitles(note, others);
 }
 
 /**

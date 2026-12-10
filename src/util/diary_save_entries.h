@@ -7,6 +7,7 @@
 #include <prompts.h>
 #include "tools/page_common.h"
 #include "util/diary_piece.h"
+#include "util/visible_text.h"
 
 namespace util {
 
@@ -160,6 +161,9 @@ diarySaveEntries(Diary& diary, AString llmSummartization, ASet<std::int64_t> con
                 ALogger::info("diarySaveEntries") << "a page piece was rejected and is not stored";
                 continue;
             }
+            // the note links every occurrence of an existing page's name too; the page does not link itself, and
+            // the header lines (Page:, ID:, Aliases:) are parsed away by fromPiece and stay as they are
+            page->note = page_tools::linkifyPageOwnNote(page->note, diary.pages().list(), *page);
             diary.pages().save(*page);
             continue;
         }
@@ -168,14 +172,18 @@ diarySaveEntries(Diary& diary, AString llmSummartization, ASet<std::int64_t> con
         if (usersLine.body.length() < 20) {
             continue;   // random shit
         }
-        auto embedding = co_await diary.openAI()->embedding({ .config = config().embedding }, usersLine.body);
+        // Alex2772 (11 Dec 2026): every occurrence of an existing page's name in the body becomes a link, in code —
+        // the same rule the digest builder applies to its texts. The Users: line is already off the body (it is not
+        // prose and never links), and the embedding is computed from the visible text, so the links never shift it.
+        auto body = page_tools::linkifyPageTitles(usersLine.body, diary.pages().list());
+        auto embedding = co_await diary.openAI()->embedding({ .config = config().embedding }, util::visibleText(body));
         Diary::EntryEx entry{
             .id = "{}"_format(id++),
             .metadata = {
                 .embedding = std::move(embedding),
             },
             .users = std::move(usersLine.users),
-            .freeformBody = std::move(usersLine.body),
+            .freeformBody = std::move(body),
         };
         entry.fileName = Diary::fileNameFor(entry.id, entry.freeformBody);
         if (auto query = co_await diary.query(entry.metadata.embedding, { .confidenceFactor = 0 }); !query.empty()) {
