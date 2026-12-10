@@ -14,6 +14,8 @@ struct Prompts {
     AString antiRepeatPrompt;
     AString diarySave;
     AString sleepConsolidator;
+    AString pyramidBuild;
+    AString pyramidBuildHigher;
     AString recordAudioSpeech;
     AString messagesEpilogue;
     AString imageEngineerSystem;

@@ -323,7 +323,7 @@ public:
 
     /**
      * @brief The digest pyramid: cached digests over groups of entries, `<diaryDir>/digests`. Read-only for the app:
-     *        digests are produced by the offline indexer and never written at runtime.
+     *        digests are built by `kuni pyramid-build` and never written at runtime.
      */
     [[nodiscard]] Digests& digests() noexcept { return mDigests; }
 
@@ -350,7 +350,7 @@ public:
      * @details
      * Used by the digest cache: the digests keep their vectors in the same {@link EmbeddingStore} sidecar as the
      * entries, under the digest's own id (entry ids are digits, so there is no clash). When there is no usable
-     * stored vector (the offline tool does not write sidecars; or it was made by another embedding model), the text
+     * stored vector (the builder did not write a sidecar; or it was made by another embedding model), the text
      * is embedded now and stored: one embedding request per artifact over the whole lifetime of the cache. The
      * relatedness is on the same scale as {@link query} uses, `(cosine + 1) / 2`. When the embedding cannot be
      * generated right now, the relatedness is 0 (with an empty embedding) and it is retried on the next call,

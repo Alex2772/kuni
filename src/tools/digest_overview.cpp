@@ -13,7 +13,7 @@ OpenAITools::Tool tools::digestOverview(Diary& diary) {
     return {
         .name = "digest_overview",
         .description = "Shows the table of contents of YOUR long-term memory: the top-level digests - short "
-                       "summaries the offline indexer builds over groups of your diary entries. One line each: id, "
+                       "summaries kuni pyramid-build makes over groups of your diary entries. One line each: id, "
                        "level, how many sources it covers, the title and the first line of the digest. Use it to "
                        "refresh the big picture of what you remember without reading thousands of raw entries; "
                        "follow up with #digest_read on a promising id, then with #entry_read on its sources.",
@@ -25,7 +25,7 @@ OpenAITools::Tool tools::digestOverview(Diary& diary) {
         .handler = [&diary](OpenAITools::Ctx ctx) -> AFuture<AString> {
             const auto all = diary.digests().list();
             if (all.empty()) {
-                co_return "You have no memory digests yet: they are built offline over groups of your diary entries.";
+                co_return "You have no memory digests yet: they are built by kuni pyramid-build over groups of your diary entries.";
             }
 
             // list() is sorted by level then id, so the highest level is at the end; only it is the table of

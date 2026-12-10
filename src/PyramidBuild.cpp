@@ -1,0 +1,1290 @@
+//
+// PyramidBuild: the binary builds the digest pyramid itself (the former external Python builder). One request to
+// the diary LLM endpoint per cluster, the answer parsed and its [[markup]] guarded, the note written next to its
+// sidecar embedding. See PyramidBuild.h.
+//
+
+#include "PyramidBuild.h"
+
+#include "Digests.h"
+#include "Diary.h"
+#include "EmbeddingStore.h"
+#include "config.h"
+#include "prompts.h"
+#include "tools/page_common.h"
+#include "util/frontmatter.h"
+
+#include <AUI/Common/AByteBuffer.h>
+#include <AUI/IO/AFileInputStream.h>
+#include <AUI/IO/AFileOutputStream.h>
+#include <AUI/Logging/ALogger.h>
+#include <AUI/Util/kAUI.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <mutex>
+#include <string_view>
+
+static constexpr auto LOG_TAG = "PyramidBuild";
+
+namespace pyramid {
+
+namespace {
+
+// the same constants the Python builder used
+constexpr int MAX_ATTEMPTS = 3;         // temperature-0 attempts before a digest is given up on
+constexpr std::size_t PER_SOURCE_CAP = 2500;   // codepoints of one source in the prompt
+constexpr std::size_t PROMPT_CAP = 11000;      // total codepoints of the sources in the prompt
+constexpr std::size_t BODY_CAP = 1200;         // digest body cap: "at most about 1200 characters"
+constexpr std::size_t TITLE_CAP = 80;
+constexpr std::size_t GLOSSARY_CAP = 6000;     // codepoints of the pages block in the prompt
+constexpr std::size_t GLOSSARY_ALIASES_SHOWN = 5;
+
+/**
+ * @brief Codepoints of a UTF-8 string (the unit the Python builder capped its texts in).
+ */
+std::size_t codepointLength(std::string_view s) {
+    std::size_t count = 0;
+    for (const auto c : s) {
+        count += (static_cast<unsigned char>(c) & 0xC0) != 0x80;   // a continuation byte never starts a codepoint
+    }
+    return count;
+}
+
+/**
+ * @brief The first `maxCodepoints` codepoints of a UTF-8 string.
+ */
+AString truncateCodepoints(AStringView s, std::size_t maxCodepoints) {
+    std::size_t count = 0;
+    for (std::size_t i = 0; i < s.size(); ++i) {
+        if ((static_cast<unsigned char>(s[i]) & 0xC0) == 0x80) {
+            continue;
+        }
+        if (count++ == maxCodepoints) {
+            return AString(s.substr(0, i));
+        }
+    }
+    return AString(s);
+}
+
+/**
+ * @brief A "lowercase name" for the loose "is this heading the Sources section" check (digest ids are ASCII).
+ */
+AString foldAscii(AStringView s) {
+    AString result;
+    result.reserve(s.size());
+    for (const auto c : s.bytes()) {
+        const auto uc = static_cast<unsigned char>(c);
+        result += uc >= 'A' && uc <= 'Z' ? static_cast<char>(uc - 'A' + 'a') : c;
+    }
+    return result;
+}
+
+bool isSourcesHeadingLine(AStringView line) {
+    if (line.empty() || line.front() != '#') {
+        return false;
+    }
+    auto heading = line;
+    while (!heading.empty() && (heading.front() == '#' || util::isSpaceAscii(heading.front()))) {
+        heading.remove_prefix(1);
+    }
+    return foldAscii(heading).trim() == "sources";
+}
+
+// ---------------------------------------------------------------- [[wikilink]] markup
+
+struct LinkMatch {
+    std::size_t end = 0;      // one past the closing ]]
+    std::string_view target;  // the part before the vertical bar
+    std::string_view alias;   // the visible part, when the vertical bar is there
+    bool hasAlias = false;
+};
+
+/**
+ * @brief The [[target]] or [[target|alias]] match at exactly `start` (the LINK regex of the Python builder).
+ */
+AOptional<LinkMatch> matchLinkAt(std::string_view line, std::size_t start) {
+    if (start + 2 > line.size() || line.substr(start, 2) != "[[") {
+        return std::nullopt;
+    }
+    std::size_t i = start + 2;
+    while (i < line.size() && line[i] != ']' && line[i] != '|') {
+        ++i;
+    }
+    if (i == start + 2) {   // no target characters at all
+        return std::nullopt;
+    }
+    LinkMatch match;
+    match.target = line.substr(start + 2, i - start - 2);
+    if (i < line.size() && line[i] == '|') {
+        std::size_t j = i + 1;
+        while (j < line.size() && line[j] != ']') {
+            ++j;
+        }
+        if (j + 1 >= line.size() || line[j + 1] != ']') {
+            return std::nullopt;
+        }
+        match.hasAlias = true;
+        match.alias = line.substr(i + 1, j - i - 1);
+        match.end = j + 2;
+    } else {
+        if (i + 1 >= line.size() || line[i + 1] != ']') {
+            return std::nullopt;
+        }
+        match.end = i + 2;
+    }
+    return match;
+}
+
+/**
+ * @brief A matched link is valid: no [[ inside, target and visible part non-blank.
+ */
+bool isValidLink(const LinkMatch& match) {
+    const auto blank = [](std::string_view s) {
+        for (const auto c : s) {
+            if (!util::isSpaceAscii(c)) {
+                return false;
+            }
+        }
+        return true;
+    };
+    return !blank(match.target) && !(match.hasAlias && blank(match.alias)) &&
+           match.target.find("[[") == std::string_view::npos && match.alias.find("[[") == std::string_view::npos;
+}
+
+/**
+ * @brief End (exclusive) of the broken fragment that starts at line[start] == '[[': through the last ']' with no
+ *       '[' between it and the '[[' (the rest of the line when there is no ']' at all).
+ */
+std::size_t brokenEnd(std::string_view line, std::size_t start) {
+    std::size_t end = line.size();
+    std::size_t pos = start + 2;
+    for (;;) {
+        const auto close = line.find(']', pos);
+        if (close == std::string_view::npos) {
+            break;
+        }
+        if (line.substr(start + 2, close - start - 2).find('[') == std::string_view::npos) {
+            end = close + 1;
+        }
+        pos = close + 1;
+    }
+    return end;
+}
+
+/**
+ * @brief The broken fragments of a text's [[…]] markup, empty when every link parses: every [[ must have its ]]
+ *       on the same line, no [[ inside a link, target and visible part non-blank.
+ * @details
+ * The gate every digest answer passes before it is kept: a model that drops the closing brackets ([[Zion],
+ * [[z1fiRka]Anya]) must never reach a note, and temperature 0 would reproduce the breakage, which is why the one
+ * retry heats to 0.1.
+ */
+AVector<AString> brokenLinks(AStringView text) {
+    AVector<AString> problems;
+    for (const auto& line : text.split('\n')) {
+        const auto bytes = AStringView(line).bytes();
+        std::size_t pos = 0;
+        for (;;) {
+            const auto start = bytes.find("[[", pos);
+            if (start == std::string_view::npos) {
+                break;
+            }
+            const auto match = matchLinkAt(bytes, start);
+            if (match && isValidLink(*match)) {
+                pos = match->end;
+            } else {
+                problems << AString(bytes.substr(start, brokenEnd(bytes, start) - start));
+                pos = start + 2;
+            }
+        }
+    }
+    return problems;
+}
+
+bool isOneToken(std::string_view s) {
+    if (s.empty()) {
+        return false;
+    }
+    for (const auto c : s) {
+        if (util::isSpaceAscii(c) || c == '[' || c == ']' || c == '|') {
+            return false;
+        }
+    }
+    return true;
+}
+
+/**
+ * @brief The conservative mechanical repair of broken markup: '[[name]' with a one-token name becomes '[[name]]' —
+ *       unambiguous; anything else broken loses its brackets and pipes and keeps its words in order as plain text
+ *       ('[[z1fiRka]Anya]' -> 'z1fiRka Anya'): a lost link is better than a wrong one. Clean text passes through
+ *       unchanged; the result always validates.
+ */
+AString repairLinks(AStringView text) {
+    if (brokenLinks(text).empty()) {
+        return AString(text);
+    }
+    AStringVector lines;
+    for (const auto& line : text.split('\n')) {
+        const auto bytes = AStringView(line).bytes();
+        AString repaired;
+        std::size_t pos = 0;
+        for (;;) {
+            const auto start = bytes.find("[[", pos);
+            if (start == std::string_view::npos) {
+                repaired += AString(bytes.substr(pos));
+                break;
+            }
+            const auto match = matchLinkAt(bytes, start);
+            if (match && isValidLink(*match)) {
+                repaired += AString(bytes.substr(pos, match->end - pos));
+                pos = match->end;
+                continue;
+            }
+            const auto end = brokenEnd(bytes, start);
+            repaired += AString(bytes.substr(pos, start - pos));
+            auto inner = bytes.substr(start + 2, end - start - 2);
+            while (!inner.empty() && inner.back() == ']') {
+                inner.remove_suffix(1);
+            }
+            if (isOneToken(inner)) {
+                repaired += "[[{}]]"_format(AString(inner));
+            } else {
+                AString plain;
+                bool pendingSpace = false;
+                for (const auto c : inner) {
+                    if (c == '[' || c == ']' || c == '|') {
+                        pendingSpace = true;   // the brackets go, their place collapses into one space
+                        continue;
+                    }
+                    if (util::isSpaceAscii(c)) {
+                        pendingSpace = true;
+                        continue;
+                    }
+                    if (pendingSpace && !plain.empty()) {
+                        plain += ' ';
+                    }
+                    pendingSpace = false;
+                    plain += c;
+                }
+                repaired += plain;
+            }
+            pos = end;
+        }
+        lines << std::move(repaired);
+    }
+    return lines.join("\n");
+}
+
+AString withoutBrackets(AStringView text) {
+    AString result;
+    for (const auto c : text.bytes()) {
+        if (c != '[' && c != ']') {
+            result += c;
+        }
+    }
+    return result;
+}
+
+/**
+ * @brief Text with the [[wikilinks]] replaced by their visible part: [[target|alias]] reads as alias, [[target]]
+ *       as target.
+ * @details
+ * The link target is a page name from the glossary, not a claim about the sources; the title and the embedding
+ * text are the visible text only.
+ */
+AString stripLinks(AStringView text) {
+    AString result;
+    const auto bytes = text.bytes();
+    std::size_t copied = 0;
+    for (auto pos = bytes.find("[["); pos != std::string_view::npos;) {
+        const auto end = bytes.find("]]", pos + 2);
+        if (end == std::string_view::npos) {
+            break;
+        }
+        const auto inner = bytes.substr(pos + 2, end - pos - 2);
+        const auto bar = inner.find('|');
+        const auto target = bar == std::string_view::npos ? inner : inner.substr(0, bar);
+        const auto alias = bar == std::string_view::npos ? inner : inner.substr(bar + 1);
+        result += AString(bytes.substr(copied, pos - copied));
+        result += alias.empty() ? AString(target) : AString(alias);
+        copied = end + 2;
+        pos = bytes.find("[[", copied);
+    }
+    return result + AString(bytes.substr(copied));
+}
+
+// ---------------------------------------------------------------- the answer of one digest
+
+struct DigestAnswer {
+    AString title;
+    AString body;
+};
+
+bool isBulletLine(std::string_view line) {
+    std::size_t i = 0;
+    while (i < line.size() && util::isSpaceAscii(line[i])) {
+        ++i;
+    }
+    if (i >= line.size()) {
+        return false;
+    }
+    if (line[i] == '-' || line[i] == '*') {
+        ++i;
+    } else if (i + 3 <= line.size() && line.substr(i, 3) == "\xE2\x80\xA2") {
+        i += 3;   // the bullet character
+    } else if (line[i] >= '0' && line[i] <= '9') {
+        while (i < line.size() && line[i] >= '0' && line[i] <= '9') {
+            ++i;
+        }
+        if (i >= line.size() || (line[i] != '.' && line[i] != ')')) {
+            return false;
+        }
+        ++i;
+    } else {
+        return false;
+    }
+    return i < line.size() && util::isSpaceAscii(line[i]);
+}
+
+AString collapseWhitespace(AStringView s) {
+    AString result;
+    bool pendingSpace = false;
+    for (const auto c : s.bytes()) {
+        if (util::isSpaceAscii(c)) {
+            pendingSpace = true;
+            continue;
+        }
+        if (pendingSpace && !result.empty()) {
+            result += ' ';
+        }
+        pendingSpace = false;
+        result += c;
+    }
+    return result;
+}
+
+/**
+ * @brief -> (title, body) or nullopt. Title from the first heading (or a short first line), body = bullets.
+ * @details
+ * The links are left as the model wrote them: they are normalized against the pages (and every bare page name is
+ * linked) only after the markup guard has blessed the text.
+ */
+AOptional<DigestAnswer> parseAnswer(AStringView raw) {
+    // a view into `raw` (alive in the caller), copied at once: AStringView::trim() only trims spaces and would
+    // otherwise leave us a view into a temporary
+    auto text = AString(util::trimAscii(AStringView(raw)));
+    if (text.startsWith("```")) {
+        auto rest = AStringView(text).substr(3);
+        for (const auto* language : { "markdown", "md" }) {
+            if (rest.startsWith(language)) {
+                rest.remove_prefix(std::strlen(language));
+                break;
+            }
+        }
+        while (!rest.empty() && util::isSpaceAscii(rest.front())) {
+            rest.remove_prefix(1);
+        }
+        text = AString(rest);
+    }
+    if (text.endsWith("```")) {
+        auto rest = AStringView(text);
+        while (!rest.empty() && util::isSpaceAscii(rest.back())) {
+            rest.remove_suffix(1);
+        }
+        if (rest.endsWith("```")) {
+            rest.remove_suffix(3);
+            while (!rest.empty() && util::isSpaceAscii(rest.back())) {
+                rest.remove_suffix(1);
+            }
+        }
+        text = AString(rest);
+    }
+
+    AStringVector lines;
+    for (const auto& line : text.split('\n')) {
+        if (!util::isBlankLine(line)) {
+            auto stripped = AStringView(line);
+            while (!stripped.empty() && util::isSpaceAscii(stripped.back())) {
+                stripped.remove_suffix(1);
+            }
+            lines << AString(stripped);
+        }
+    }
+    if (lines.empty()) {
+        return std::nullopt;
+    }
+
+    std::size_t current = 0;
+    AString title;
+    if (lines.first().startsWith('#')) {
+        auto heading = AStringView(lines.first());
+        while (!heading.empty() && heading.front() == '#') {
+            heading.remove_prefix(1);
+        }
+        title = AString(util::trimAscii(heading));
+        current = 1;
+    }
+    auto collectBullets = [&](std::size_t from) {
+        AVector<AStringView> bullets;
+        for (std::size_t i = from; i < lines.size(); ++i) {
+            if (isBulletLine(lines[i])) {
+                bullets << AStringView(lines[i]);
+            }
+        }
+        return bullets;
+    };
+    auto bullets = collectBullets(current);
+    if (title.empty() && lines.size() > 1 && bullets.empty() && codepointLength(lines.first()) <= TITLE_CAP) {
+        title = AString(util::trimAscii(AStringView(lines.first())));   // a title without the '#'
+        current = 1;
+        bullets = collectBullets(current);
+    }
+    if (title.empty() || bullets.size() < 2) {
+        return std::nullopt;
+    }
+
+    AStringVector bodyLines;   // keep whole bullets, cap the length
+    std::size_t total = 0;
+    for (const auto& bullet : bullets) {
+        const auto length = codepointLength(bullet) + 1;
+        if (total + length > BODY_CAP) {
+            break;
+        }
+        bodyLines << AString(bullet);
+        total += length;
+    }
+    title = collapseWhitespace(stripLinks(title));
+    title = AString(util::trimAscii(AStringView(truncateCodepoints(title, TITLE_CAP))));
+    return DigestAnswer { .title = std::move(title), .body = bodyLines.join("\n") };
+}
+
+// ---------------------------------------------------------------- the prompts
+
+bool isMentioned(AStringView haystack, const Pages::Page& page) {
+    const auto folded = AString(haystack).lowercase();
+    if (folded.contains(AString(page.title).lowercase())) {
+        return true;
+    }
+    for (const auto& alias : page.aliases) {
+        if (folded.contains(AString(alias).lowercase())) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * @brief The glossary block of a prompt: one line per page, up to a few aliases. Pages named in the sources come
+ *       first; the block is capped, the rest is dropped (the model falls back to the ordinary name, which the
+ *       link rules allow).
+ */
+AString pagesBlock(const AVector<Pages::Page>& pages, AStringView sourcesText) {
+    if (pages.empty()) {
+        return {};
+    }
+    AVector<const Pages::Page*> ordered;
+    ordered.reserve(pages.size());
+    for (const auto& page : pages) {
+        ordered << &page;
+    }
+    std::stable_sort(ordered.begin(), ordered.end(),
+                     [&](const Pages::Page* a, const Pages::Page* b) {
+                         return isMentioned(sourcesText, *a) > isMentioned(sourcesText, *b);
+                     });
+    AString block =
+      "Страницы, которые уже есть (название страницы — другие имена). Для них ставь в ссылке точно название страницы:";
+    std::size_t total = codepointLength(block);
+    for (const auto* page : ordered) {
+        AString line = "- {}"_format(page->title);
+        if (!page->aliases.empty()) {
+            const auto shown =
+              std::min(page->aliases.size(), GLOSSARY_ALIASES_SHOWN);
+            const AStringVector aliases(page->aliases.begin(),
+                                        page->aliases.begin() + static_cast<std::ptrdiff_t>(shown));
+            line = "- {} — {}"_format(page->title, aliases.join(", "));
+        }
+        const auto length = codepointLength(line);
+        if (total + length + 1 > GLOSSARY_CAP) {
+            break;
+        }
+        block += '\n';
+        block += line;
+        total += length + 1;
+    }
+    return block;
+}
+
+/**
+ * @brief The system prompt of a digest: the level picks the prompt file, the glossary of pages is inserted before
+ *       the answer format (the link rules send the model to that list for exact titles).
+ */
+AString systemPromptFor(int level, const AVector<Pages::Page>& pages, AStringView sourcesText) {
+    const auto& base = level <= 1 ? prompts().pyramidBuild : prompts().pyramidBuildHigher;
+    const auto block = pagesBlock(pages, sourcesText);
+    if (block.empty()) {
+        return base;
+    }
+    constexpr std::string_view ANCHOR = "\n\nФормат ответа:";
+    const auto anchorPos = base.bytes().find(ANCHOR);
+    if (anchorPos == std::string_view::npos) {
+        return base;   // the prompt file lost the anchor: no glossary, the same as in the Python builder
+    }
+    AString result = base.substr(0, anchorPos);
+    result += "\n\n";
+    result += block;
+    result += base.substr(anchorPos);
+    return result;
+}
+
+/**
+ * @brief Date of an entry id (unix seconds, UTC) for the "### источник" header; empty for a digest id.
+ */
+AString sourceDate(AStringView id) {
+    if (!Digests::isAllDigits(id)) {
+        return {};
+    }
+    const auto seconds = AString(id).toLong();
+    if (!seconds.hasValue()) {
+        return {};
+    }
+    const std::chrono::sys_seconds moment { std::chrono::seconds { *seconds } };
+    const auto day = std::chrono::year_month_day { std::chrono::floor<std::chrono::days>(moment) };
+    return "{}-{:02d}-{:02d}"_format(int(day.year()), unsigned(day.month()), unsigned(day.day()));
+}
+
+AString digestIdFor(int level, int n) { return "digest-L{}-{:04}"_format(level, n); }
+
+// ---------------------------------------------------------------- the sources of one digest
+
+struct Item {
+    /**
+     * @brief Identity the level below is tracked by: an entry id (level 1) or a digest id (higher levels).
+     */
+    AString id;
+
+    /**
+     * @brief The note name the digest's `## Sources` section cites this source by.
+     */
+    AString noteName;
+
+    /**
+     * @brief The text fed to the model: an entry body, or a digest text without its Sources section.
+     */
+    AString body;
+};
+
+/**
+ * @brief The user message: one "### источник <id> (<date>)" header per source, bodies capped per source and in
+ *       total so a 12-member cluster still fits the context. A source that does not fit is truncated, never
+ *       dropped: every source of the cluster walks into the prompt and into the note's `## Sources` section.
+ */
+AString buildPrompt(const AVector<Item>& sources) {
+    const auto per = std::min<std::size_t>(
+      PER_SOURCE_CAP, std::max<std::size_t>(1200, PROMPT_CAP / std::max<std::size_t>(sources.size(), 1)));
+    AString prompt;
+    std::size_t total = 0;
+    for (const auto& source : sources) {
+        auto body = truncateCodepoints(util::trimAscii(AStringView(source.body)), per);
+        if (total + codepointLength(body) > PROMPT_CAP) {
+            body = truncateCodepoints(body, std::max<std::size_t>(400, PROMPT_CAP - total));
+        }
+        total += codepointLength(body);
+        if (!prompt.empty()) {
+            prompt += "\n\n";
+        }
+        const auto date = sourceDate(source.id);
+        prompt += "### источник {}{}\n{}"_format(source.id, date.empty() ? "" : " ({})"_format(date), body);
+    }
+    return prompt;
+}
+
+bool isForbiddenInName(char c) {
+    constexpr std::string_view FORBIDDEN = "#/\\:*?\"<>|#^[]\n\r\t";
+    return FORBIDDEN.find(c) != std::string_view::npos;
+}
+
+/**
+ * @brief The visible part of a digest file name: the title with the file-name-hostile characters collapsed into
+ *       spaces ("без названия" when nothing survives).
+ */
+AString cleanFilename(AStringView title) {
+    AString name;
+    bool pendingSpace = false;
+    for (const auto c : title.bytes()) {
+        if (isForbiddenInName(c) || util::isSpaceAscii(c)) {
+            pendingSpace = true;
+            continue;
+        }
+        if (pendingSpace && !name.empty()) {
+            name += ' ';
+        }
+        pendingSpace = false;
+        name += c;
+    }
+    name = AString(util::trimAscii(AStringView(truncateCodepoints(name, TITLE_CAP))));
+    return name.empty() ? "без названия" : name;
+}
+
+/**
+ * @brief The note in the format the reader expects (src/Digests.h): `# <title>`, the text, then `## Sources` with
+ *       one `[[<note name>]]` per source; a source without a note becomes a plain line, because a dangling
+ *       wikilink in Obsidian creates a note when clicked.
+ */
+AString digestMarkdown(AStringView title, AStringView body, const AVector<Item>& sources,
+                       const AMap<AString, AString>& noteNames) {
+    AString out = "# {}\n\n{}\n\n## Sources\n"_format(title, body);
+    for (const auto& source : sources) {
+        if (auto it = noteNames.find(source.id); it != noteNames.end()) {
+            out += "- [[{}]]\n"_format(it->second);
+        } else {
+            out += "- записи {} больше нет\n"_format(source.id);
+        }
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------- the shared state of a run
+
+class Budget {
+public:
+    explicit Budget(double limitSeconds) : mLimit(limitSeconds) {}
+
+    /**
+     * @brief True when the summed request time reached the budget (an unlimited budget is never exhausted).
+     */
+    [[nodiscard]]
+    bool exhausted() const {
+        std::unique_lock lock(mMutex);
+        return mLimit > 0 && mSpent >= mLimit;
+    }
+
+    void add(double seconds) {
+        std::unique_lock lock(mMutex);
+        mSpent += seconds;
+    }
+
+private:
+    mutable std::mutex mMutex;
+    double mLimit;
+    double mSpent = 0.0;
+};
+
+/**
+ * @brief A digest note left in the output folder by a previous run.
+ */
+struct ResumedNote {
+    AString id;
+    AString fileName;
+    int level = 0;
+    int n = 0;
+    AString title;
+    AString text;
+    AStringVector sources;   // the wikilink targets of the `## Sources` section, as written
+};
+
+struct DigestRow {
+    AString id;
+    AString fileName;
+    AString title;
+    AString text;
+};
+
+struct Ctx {
+    Diary& diary;
+    IOpenAIChat& openAI;
+    APath digestsDir;
+    EmbeddingStore& store;
+    const AVector<Pages::Page>& pages;
+    Budget& budget;
+    AMap<AString, AString>& noteNames;   // id -> note name of what a digest's Sources section can cite
+};
+
+// ---------------------------------------------------------------- model access
+
+struct ChatResult {
+    AString content;
+    double seconds = 0.0;
+};
+
+/**
+ * @brief One request to the diary endpoint. A first attempt keeps temperature 0 (reproducible builds); the one
+ *       retry after a broken answer heats to 0.1, which the same model answers differently. A failed or timed out
+ *       request is retried like an unparseable answer, and its time counts toward the budget all the same.
+ */
+AFuture<ChatResult> chatOnce(Ctx& ctx, AString systemPrompt, AString userPrompt, float temperature) {
+    const auto started = std::chrono::steady_clock::now();
+    ChatResult result;
+    try {
+        IOpenAIChat::Params params {
+          .systemPrompt = std::move(systemPrompt),
+          .maxOutputTokens = 800,
+          .config = config().llmDiary,
+          .reasoningEffort = "off",   // serialized as reasoning_effort: none, the value the Python builder sent
+          .temperature = temperature,
+        };
+        IOpenAIChat::Session messages;
+        messages << IOpenAIChat::Message { .role = IOpenAIChat::Message::Role::USER,
+                                           .content = std::move(userPrompt) };
+        auto response = co_await ctx.openAI.chat(std::move(params), std::move(messages));
+        result.content = response.choices.at(0).message.content;
+    } catch (const AException& e) {
+        ALogger::warn(LOG_TAG) << "chat request failed: " << e.getMessage();
+    }
+    result.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+    ctx.budget.add(result.seconds);
+    co_return result;
+}
+
+AFuture<std::valarray<double>> embedText(Ctx& ctx, AString text) {
+    try {
+        co_return co_await ctx.openAI.embedding(IOpenAIChat::Params { .config = config().embedding },
+                                                std::move(text));
+    } catch (const AException& e) {
+        ALogger::warn(LOG_TAG) << "embedding failed: " << e.getMessage();
+        co_return std::valarray<double> {};
+    }
+}
+
+std::valarray<double> normalized(std::valarray<double> vector) {
+    const auto norm = std::sqrt((vector * vector).sum());
+    if (norm > 0) {
+        vector /= norm;
+    }
+    return vector;
+}
+
+// ---------------------------------------------------------------- one digest
+
+struct DigestOutcome {
+    bool ok = false;
+    bool budgetStopped = false;
+    bool linksRetried = false;
+    bool linksRepaired = false;
+    double seconds = 0.0;
+    AString id;
+    AString fileName;
+    AString title;
+    AString body;
+};
+
+/**
+ * @brief Builds one digest over one cluster: the prompt, the request(s), the link guard, the embedding, the note.
+ */
+AFuture<DigestOutcome> buildOne(Ctx& ctx, int level, int n, const AVector<Item>& sources) {
+    DigestOutcome outcome;
+    outcome.id = digestIdFor(level, n);
+
+    const auto userPrompt = buildPrompt(sources);
+    const auto systemPrompt = systemPromptFor(level, ctx.pages, userPrompt);
+
+    AOptional<DigestAnswer> kept;
+    int attempts = 0;
+    for (;;) {
+        if (ctx.budget.exhausted()) {
+            if (attempts == 0) {
+                outcome.budgetStopped = true;   // nothing spent: the budget stop lands before this digest
+                co_return outcome;
+            }
+            break;
+        }
+        auto raw = co_await chatOnce(ctx, systemPrompt, userPrompt, 0.f);
+        outcome.seconds += raw.seconds;
+        ++attempts;
+        auto parsed = parseAnswer(raw.content);
+        if (!parsed.hasValue()) {
+            if (attempts < MAX_ATTEMPTS) {
+                continue;
+            }
+            break;
+        }
+        if (brokenLinks(raw.content).empty()) {
+            kept = std::move(*parsed);
+            break;
+        }
+        // Broken markup: temperature 0 would reproduce it, so the one retry heats to 0.1. Still broken, or no
+        // budget for the retry: the mechanical repair — a lost link is better than a wrong one.
+        kept = std::move(*parsed);
+        if (!ctx.budget.exhausted()) {
+            auto retry = co_await chatOnce(ctx, systemPrompt, userPrompt, 0.1f);
+            outcome.seconds += retry.seconds;
+            ++attempts;
+            auto retried = parseAnswer(retry.content);
+            if (retried.hasValue()) {
+                kept = std::move(*retried);
+                if (brokenLinks(retry.content).empty()) {
+                    outcome.linksRetried = true;
+                    break;
+                }
+            }
+        }
+        break;
+    }
+
+    if (!kept.hasValue()) {
+        ALogger::warn(LOG_TAG)
+          << "L{} {:04} failed after {} attempts ({:.1f}s)"_format(level, n, attempts, outcome.seconds);
+        co_return outcome;
+    }
+
+    AString title = std::move(kept->title);
+    AString body = std::move(kept->body);
+    AString markedUp = title;
+    markedUp += "\n";
+    markedUp += body;
+    if (!brokenLinks(markedUp).empty()) {
+        auto repairedTitle = repairLinks(title);
+        auto repairedBody = repairLinks(body);
+        AString repaired = repairedTitle;
+        repaired += "\n";
+        repaired += repairedBody;
+        if (!brokenLinks(repaired).empty()) {   // repair_links output validates by construction; belt and braces
+            repairedTitle = withoutBrackets(repairedTitle);
+            repairedBody = withoutBrackets(repairedBody);
+        }
+        title = std::move(repairedTitle);
+        body = std::move(repairedBody);
+        outcome.linksRepaired = true;
+    }
+
+    // the links of the text: what the model wrote is normalized against the pages, and then code links every
+    // occurrence of an existing page's name the model left bare — the links must not depend on the model alone.
+    // The text is applied to the body only: the title line and the `## Sources` section stay as they are.
+    body = page_tools::normalizeLinks(ctx.diary, body);
+    body = page_tools::linkifyPageTitles(body, ctx.pages);
+
+    // the vector is computed from what a reader sees: the [[…]] markup stripped
+    AString embeddingText = stripLinks(title);
+    embeddingText += "\n";
+    embeddingText += stripLinks(body);
+    auto embedding = co_await embedText(ctx, std::move(embeddingText));
+    if (embedding.size() > 0) {
+        ctx.store.store(outcome.id, normalized(std::move(embedding)));
+    } else {
+        ALogger::warn(LOG_TAG) << "{}: embedding failed; will retry at the level transition"_format(outcome.id);
+    }
+
+    outcome.fileName = "{} {}"_format(outcome.id, cleanFilename(title));
+    ctx.digestsDir.makeDirs();
+    AFileOutputStream(ctx.digestsDir / (outcome.fileName + ".md"))
+      << digestMarkdown(title, body, sources, ctx.noteNames);
+    outcome.title = std::move(title);
+    outcome.body = std::move(body);
+    outcome.ok = true;
+    co_return outcome;
+}
+
+// ---------------------------------------------------------------- notes left by previous runs
+
+AOptional<int> digestNumberFromId(AStringView id) {
+    constexpr std::string_view PREFIX = "digest-L";
+    if (!id.starts_with(PREFIX)) {
+        return std::nullopt;
+    }
+    const auto dash = id.find('-', PREFIX.size());
+    if (dash == std::string_view::npos || dash + 1 >= id.size()) {
+        return std::nullopt;
+    }
+    return AString(id.substr(dash + 1)).toUInt().map([](auto v) { return static_cast<int>(v); });
+}
+
+/**
+ * @brief Parses a digest note the way this builder (and the reader) wrote it: `# <title>`, the text, `## Sources`
+ *       with one wikilink per source; a frontmatter added by hand is skipped.
+ */
+ResumedNote parseOwnNote(AString id, AStringView content) {
+    ResumedNote note;
+    note.id = std::move(id);
+    auto body = AStringView(content);
+    if (auto frontmatter = util::findFrontmatter(content)) {
+        body = frontmatter->body;
+    }
+    bool headingSeen = false;
+    bool inSources = false;
+    AStringVector textLines;
+    std::size_t pos = 0;
+    for (;;) {
+        const auto eol = body.find('\n', pos);
+        const auto line = util::stripCarriageReturn(body.substr(pos, std::min(eol, body.size()) - pos));
+        if (!headingSeen) {
+            if (!line.empty() && line.front() == '#') {
+                auto heading = line;
+                while (!heading.empty() && (heading.front() == '#' || util::isSpaceAscii(heading.front()))) {
+                    heading.remove_prefix(1);
+                }
+                note.title = AString(util::trimAscii(heading));
+                headingSeen = true;
+            }
+        } else if (isSourcesHeadingLine(line)) {
+            inSources = true;
+        } else if (inSources) {
+            for (auto p = line.find("[["); p != std::string_view::npos; p = line.find("[[", p + 2)) {
+                const auto end = line.find("]]", p + 2);
+                if (end == std::string_view::npos) {
+                    break;
+                }
+                auto target = line.substr(p + 2, end - p - 2);
+                if (auto bar = target.find('|'); bar != std::string_view::npos) {
+                    target = target.substr(0, bar);
+                }
+                if (auto anchor = target.find('#'); anchor != std::string_view::npos) {
+                    target = target.substr(0, anchor);
+                }
+                const auto trimmed = util::trimAscii(target);
+                if (!trimmed.empty()) {
+                    note.sources << AString(trimmed);
+                }
+            }
+        } else {
+            textLines << AString(line);
+        }
+        if (eol == std::string_view::npos) {
+            break;
+        }
+        pos = eol + 1;
+    }
+    note.text = AString(util::trimAscii(textLines.join("\n")));
+    return note;
+}
+
+/**
+ * @brief Digest notes already in the output folder: an interrupted run continues with them (kept, not rebuilt).
+ */
+AVector<ResumedNote> scanResumedNotes(const APath& digestsDir) {
+    AVector<ResumedNote> result;
+    if (!digestsDir.isDirectoryExists()) {
+        return result;
+    }
+    for (const auto& path : digestsDir.listDir()) {
+        if (!path.isRegularFileExists() || path.extension() != "md") {
+            continue;
+        }
+        const AString stem = path.filenameWithoutExtension();
+        const auto space = stem.find(' ');
+        const auto id =
+          AString(space == AString::NPOS ? std::string_view(stem) : std::string_view(stem).substr(0, space));
+        const auto level = Digests::levelFromId(id);
+        const auto n = digestNumberFromId(id);
+        if (level <= 0 || !n.hasValue()) {
+            continue;   // not a note of this pyramid
+        }
+        auto text = AString::fromUtf8(AByteBuffer::fromStream(AFileInputStream(path)));
+        auto note = parseOwnNote(id, text);
+        note.fileName = stem;
+        note.level = level;
+        note.n = *n;
+        result << std::move(note);
+    }
+    std::sort(result.begin(), result.end(), [](const ResumedNote& a, const ResumedNote& b) {
+        if (a.level != b.level) {
+            return a.level < b.level;
+        }
+        return a.n < b.n;
+    });
+    return result;
+}
+
+/**
+ * @brief The id a source link of a resumed note names: an entry by note name, a digest by its name prefix;
+ *       an unresolved link stays itself (the comparison then fails, as it should).
+ */
+AString resolveSourceId(Diary& diary, AStringView link) {
+    if (Digests::shapedLikeDigest(link)) {
+        const auto space = link.find(' ');
+        return AString(space == std::string_view::npos ? link : link.substr(0, space));
+    }
+    if (const auto* entry = diary.entryByNoteName(link)) {
+        return entry->id;
+    }
+    return AString(link);
+}
+
+/**
+ * @brief The resumed notes of one level must name exactly the members the fresh clustering gives them.
+ * @details
+ * The guard the Python builder had with the ids_hash of its clusters cache: clustering is deterministic, so an
+ * existing note matches its cluster when and only when the diary has not changed since the note was written. A
+ * mismatch means the entry set moved under a half-built pyramid, and a rebuild would silently duplicate ids with
+ * different content.
+ */
+void verifyResumedLevel(Diary& diary, int level, const AVector<AVector<std::size_t>>& clusters,
+                        const AVector<Item>& items, const AVector<ResumedNote>& resumed) {
+    for (const auto& note : resumed) {
+        if (note.level != level) {
+            continue;
+        }
+        if (note.n <= 0 || static_cast<std::size_t>(note.n) > clusters.size()) {
+            throw AException(
+              "{}: the fresh clustering made {} clusters, the note does not fit anymore (the diary changed since "
+              "the previous run) — use a fresh output folder (--digests-dir)"_format(note.id, clusters.size()));
+        }
+        AVector<AString> actual;
+        for (const auto& link : note.sources) {
+            actual << resolveSourceId(diary, link);
+        }
+        AVector<AString> expected;
+        for (const auto i : clusters[static_cast<std::size_t>(note.n) - 1]) {
+            expected << items[i].id;
+        }
+        std::sort(actual.begin(), actual.end());
+        std::sort(expected.begin(), expected.end());
+        if (actual != expected) {
+            throw AException("{}: its sources do not match the fresh clustering (the diary changed since the "
+                             "previous run) — use a fresh output folder (--digests-dir)"_format(note.id));
+        }
+    }
+}
+
+// ---------------------------------------------------------------- the build loop
+
+void appendNormalizedVector(pyramid_cluster::VectorMatrix& matrix, const std::valarray<double>& vector) {
+    const auto base = matrix.cells.size();
+    matrix.cells.resize(base + vector.size(), 0.0f);
+    const auto norm = std::sqrt((vector * vector).sum());
+    for (std::size_t i = 0; i < vector.size(); ++i) {
+        matrix.cells[base + i] = static_cast<float>(norm > 0 ? vector[i] / norm : vector[i]);
+    }
+}
+
+}   // namespace
+
+AFuture<BuildResult> build(BuildOptions options, Diary& diary) {
+    BuildResult result;
+    const auto startedAt = std::chrono::steady_clock::now();
+    APath digestsDir = options.digestsDir.empty() ? options.diaryDir / "digests" : APath(options.digestsDir);
+    EmbeddingStore store(options.diaryDir / ".kuni" / "embeddings");
+    const auto pages = diary.pages().list();
+
+    // the entries: only those with a stored embedding take part (the builder never embeds entries)
+    struct EntryRow {
+        AString id;
+        AString noteName;
+        AString body;
+        std::valarray<double> vector;
+    };
+    AVector<EntryRow> entries;
+    for (const auto& entry : diary.list()) {
+        auto stored = store.load(entry.id);
+        if (!stored || stored->wholeText.size() == 0) {
+            ++result.entriesSkipped;
+            continue;
+        }
+        entries << EntryRow { .id = entry.id,
+                              .noteName = entry.fileStemOrId(),
+                              .body = AString(util::trimAscii(AStringView(entry.freeformBody))),
+                              .vector = std::move(stored->wholeText) };
+    }
+    std::sort(entries.begin(), entries.end(), [](const EntryRow& a, const EntryRow& b) {
+        if (Digests::isAllDigits(a.id) && Digests::isAllDigits(b.id)) {
+            const auto left = AString(a.id).toLong().valueOr(0);
+            const auto right = AString(b.id).toLong().valueOr(0);
+            if (left != right) {
+                return left < right;
+            }
+        }
+        return a.id < b.id;
+    });
+    result.entriesUsed = static_cast<int>(entries.size());
+    // every entry of the vault is a name a digest can cite, not only the ones this run clustered
+    AMap<AString, AString> noteNames;
+    for (const auto& entry : diary.list()) {
+        noteNames[entry.id] = entry.fileStemOrId();
+    }
+
+    auto resumed = scanResumedNotes(digestsDir);
+    AMap<AString, DigestRow> allDigests;
+    for (auto& note : resumed) {
+        allDigests[note.id] = DigestRow { .id = note.id,
+                                          .fileName = note.fileName,
+                                          .title = note.title,
+                                          .text = note.text };
+        noteNames[note.id] = note.fileName;
+    }
+
+    Budget budget(options.budgetSeconds);
+    Ctx ctx { .diary = diary,
+              .openAI = *options.openAI,
+              .digestsDir = digestsDir,
+              .store = store,
+              .pages = pages,
+              .budget = budget,
+              .noteNames = noteNames };
+
+    ALogger::info(LOG_TAG)
+      << "entries {} (skipped {} without a stored embedding); digests kept from previous runs: {}; pages {}"_format(
+        result.entriesUsed, result.entriesSkipped, resumed.size(), pages.size());
+
+    if (options.dryRun) {
+        // clustering only: higher levels need the digests' own embeddings, which only a real run produces
+        pyramid_cluster::VectorMatrix vectors { .dimension = entries.empty() ? 0 : entries.first().vector.size() };
+        for (const auto& entry : entries) {
+            appendNormalizedVector(vectors, entry.vector);
+        }
+        const auto clusters = pyramid_cluster::clusterVectors(vectors, options.seed, options.target);
+        result.levels = 1;
+        ALogger::info(LOG_TAG) << "dry run, level 1: {} entries -> {} clusters | {}"_format(
+          entries.size(), clusters.size(), pyramid_cluster::sizeReport(clusters));
+        co_return result;
+    }
+
+    AVector<Item> items;
+    pyramid_cluster::VectorMatrix vectors;
+    bool levelInputsReady = false;
+
+    int level = 1;
+    int builtThisRun = 0;
+    for (;;) {
+        if (!levelInputsReady) {
+            vectors = pyramid_cluster::VectorMatrix {
+              .dimension = entries.empty() ? 0 : entries.first().vector.size() };
+            for (const auto& entry : entries) {
+                items << Item { .id = entry.id, .noteName = entry.noteName, .body = entry.body };
+                appendNormalizedVector(vectors, entry.vector);
+            }
+            levelInputsReady = true;
+        }
+        const auto clusters = pyramid_cluster::clusterVectors(vectors, options.seed, options.target);
+        result.levels = level;
+        ALogger::info(LOG_TAG) << "level {}: {} items -> {} clusters | {}"_format(
+          level, items.size(), clusters.size(), pyramid_cluster::sizeReport(clusters));
+
+        verifyResumedLevel(diary, level, clusters, items, resumed);
+
+        int keptHere = 0;
+        struct Todo {
+            int n;
+            AVector<Item> resolved;
+        };
+        AVector<Todo> todo;
+        for (std::size_t idx = 0; idx < clusters.size(); ++idx) {
+            const auto id = digestIdFor(level, static_cast<int>(idx) + 1);
+            if (allDigests.contains(id)) {
+                ++keptHere;
+                continue;
+            }
+            // the sources of this digest, in cluster order
+            AVector<Item> members;
+            for (const auto i : clusters[idx]) {
+                members << items[i];
+            }
+            todo << Todo { .n = static_cast<int>(idx) + 1, .resolved = std::move(members) };
+        }
+        result.kept += keptHere;
+        if (options.limit > 0) {
+            const auto allowed = std::max(0, options.limit - builtThisRun);
+            if (static_cast<int>(todo.size()) > allowed) {
+                todo.erase(todo.begin() + allowed, todo.end());
+            }
+        }
+        const auto total = static_cast<int>(todo.size());
+        int done = 0;
+
+        // one request at a time by default (misc.pyramid_build_streams): launch while slots are free, wait on
+        // the oldest
+        const auto streams =
+          std::clamp<std::size_t>(config().pyramidBuildStreams, 1, 16);
+        struct InFlight {
+            AFuture<DigestOutcome> future;
+            int n;
+        };
+        AVector<InFlight> inFlight;
+        std::size_t next = 0;
+        while (next < todo.size() || !inFlight.empty()) {
+            while (inFlight.size() < streams && next < todo.size() && !budget.exhausted()) {
+                inFlight << InFlight { .future = buildOne(ctx, level, todo[next].n, todo[next].resolved),
+                                       .n = todo[next].n };
+                ++next;
+            }
+            if (inFlight.empty()) {
+                break;   // the budget ran dry with nothing in flight
+            }
+            auto outcome = co_await inFlight.first().future;
+            const auto n = inFlight.first().n;
+            inFlight.erase(inFlight.begin());
+            ++done;
+            AString flags;
+            if (outcome.linksRetried) {
+                flags += " links-retried";
+            }
+            if (outcome.linksRepaired) {
+                flags += " links-repaired";
+            }
+            if (outcome.ok) {
+                ++builtThisRun;
+                ++result.built;
+                allDigests[outcome.id] = DigestRow { .id = outcome.id,
+                                                     .fileName = outcome.fileName,
+                                                     .title = outcome.title,
+                                                     .text = outcome.body };
+                noteNames[outcome.id] = outcome.fileName;
+                ALogger::info(LOG_TAG) << "L{} {}/{} done {} ({:.1f}s, {}cp){}"_format(
+                  level, done, total, outcome.id, outcome.seconds,
+                  codepointLength(outcome.title) + codepointLength(outcome.body), flags);
+            } else if (!outcome.budgetStopped) {
+                ++result.failed;
+                ALogger::warn(LOG_TAG) << "L{} {}/{} failed {}"_format(level, done, total, outcome.id);
+            }
+        }
+        if (next < todo.size() && budget.exhausted()) {
+            result.budgetStopped = true;
+        }
+
+        // the rows of this level, in number order: what a higher level summarises
+        AVector<DigestRow> levelRows;
+        for (std::size_t idx = 0; idx < clusters.size(); ++idx) {
+            if (auto it = allDigests.find(digestIdFor(level, static_cast<int>(idx) + 1)); it != allDigests.end()) {
+                levelRows << it->second;
+            }
+        }
+
+        if (result.budgetStopped || (options.limit > 0 && builtThisRun >= options.limit)) {
+            result.limitReached = !result.budgetStopped;
+            ALogger::info(LOG_TAG) << "STOP at level {}: {}/{} digests done | {}"_format(
+              level, levelRows.size(), clusters.size(),
+              result.budgetStopped ? "budget exhausted" : "limit reached");
+            break;
+        }
+        if (static_cast<int>(levelRows.size()) <= options.topNotes) {
+            ALogger::info(LOG_TAG) << "TOP level {}: {} digests <= {}; pyramid complete ({} digests in the "
+                                   "folder)"_format(level, levelRows.size(), options.topNotes, allDigests.size());
+            break;
+        }
+
+        // the next level is built over this one's digests: their text goes into the prompts, their sidecar
+        // embeddings into the clustering
+        AVector<std::valarray<double>> nextVectors;
+        for (const auto& row : levelRows) {
+            std::valarray<double> vector;
+            if (auto stored = ctx.store.load(row.id); stored && stored->wholeText.size() > 0) {
+                vector = std::move(stored->wholeText);
+            } else {
+                AString text = stripLinks(row.title);
+                text += "\n";
+                text += stripLinks(row.text);
+                ALogger::info(LOG_TAG) << "{}: no sidecar from the previous run, embedding now"_format(row.id);
+                vector = co_await embedText(ctx, std::move(text));
+                if (vector.size() == 0) {
+                    throw AException("{}: no embedding; cannot cluster the next level"_format(row.id));
+                }
+                ctx.store.store(row.id, normalized(vector));
+            }
+            nextVectors << std::move(vector);
+        }
+        vectors = pyramid_cluster::VectorMatrix { .dimension = nextVectors.empty() ? 0 : nextVectors.first().size() };
+        items.clear();
+        for (std::size_t i = 0; i < levelRows.size(); ++i) {
+            items << Item { .id = levelRows[i].id, .noteName = levelRows[i].fileName, .body = levelRows[i].text };
+            appendNormalizedVector(vectors, nextVectors[i]);
+        }
+        level += 1;
+    }
+
+    ALogger::info(LOG_TAG) << "pyramid build finished in {:.1f}s: {} built, {} kept, {} failed"_format(
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - startedAt).count(), result.built,
+      result.kept, result.failed);
+    co_return result;
+}
+
+}   // namespace pyramid
