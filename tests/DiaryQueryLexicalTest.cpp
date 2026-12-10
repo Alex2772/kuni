@@ -9,6 +9,7 @@
 #include "OpenAIMock.h"
 #include "config.h"
 #include "util/await_synchronously.h"
+#include "util/tokenize.h"
 
 // no `using namespace testing` here: its `_` placeholder would clash with AUI's `_<>`
 
@@ -107,4 +108,18 @@ TEST(DiaryQueryLexicalTest, TextWithEmbeddingOverloadKeepsTheKeywordBoost) {
         util::await_synchronously(f.diary.query("лиса", std::valarray<double> { 1.0, 0.9, 0.0 }, {}));
     ASSERT_FALSE(found.empty());
     EXPECT_EQ(found.first().entry->id, "1738000002");
+}
+
+// The bodies carry `[[…]]` links now (the save path adds them in code): the brackets and the pipe are separators
+// like any others, so a name inside a link — target or alias — still feeds the keyword boost.
+TEST(DiaryQueryLexicalTest, TokenizeSeesTheWordsInsideLinks) {
+    const auto tokens = util::tokenize("[[Лиса|Пётр Смирнов]] сидела на шпаке и очень громко мурчала");
+    EXPECT_TRUE(tokens.contains("Лиса"));
+    EXPECT_TRUE(tokens.contains("Пётр"));
+    EXPECT_TRUE(tokens.contains("Смирнов"));
+    EXPECT_TRUE(tokens.contains("сидела"));
+    // ASCII folds as usual
+    const auto ascii = util::tokenize("[[Anna moved to Prague|няша]] встретила Goofy");
+    EXPECT_TRUE(ascii.contains("anna"));
+    EXPECT_TRUE(ascii.contains("goofy"));
 }
