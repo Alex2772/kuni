@@ -1,0 +1,229 @@
+//
+// Tests for the page_find and page_read tools.
+//
+
+#include "tools/page_find.h"
+#include "tools/page_read.h"
+
+#include "OpenAIMock.h"
+#include "../common.h"
+#include "util/await_synchronously.h"
+
+#include <gmock/gmock.h>
+
+namespace {
+
+APath makePageToolsDiaryDir(AStringView name) {
+    auto dir = APath("test_data") / AString(name);
+    if (dir.isDirectoryExists()) {
+        dir.removeDirContentsRecursive();
+    } else {
+        dir.makeDirs();
+    }
+    return dir;
+}
+
+OpenAITools::Ctx ctxFor(OpenAITools& tools, AJson args) {
+    return OpenAITools::Ctx {
+      .tools = tools,
+      .args = std::move(args),
+      .temporaryContext = {},
+      .allToolCalls = {},
+    };
+}
+
+struct Fixture {
+    APath diaryDir = makePageToolsDiaryDir("page_tools_diary");
+    _<OpenAIMock> openAI = _new<OpenAIMock>();
+    Diary diary { Diary::Init { .diaryDir = diaryDir, .openAI = openAI } };
+    OpenAITools tools {};
+
+    void savePage(const Pages::Page& page) { diary.pages().save(page); }
+
+    void saveEntry(AString id, AString body, AVector<std::int64_t> users = {}) {
+        diary.save(Diary::EntryEx {
+          .id = std::move(id),
+          .users = std::move(users),
+          .freeformBody = std::move(body),
+        });
+    }
+
+    AString run(const OpenAITools::Tool& tool, AJson args) {
+        return util::await_synchronously(tool.handler(ctxFor(tools, std::move(args))));
+    }
+};
+
+}   // namespace
+
+TEST(PageFindTest, ToolMetadata) {
+    Fixture f;
+    auto tool = tools::pageFind(f.diary);
+    EXPECT_EQ(tool.name, "page_find");
+    EXPECT_FALSE(tool.description.empty());
+    EXPECT_TRUE(tool.parameters.required.contains("query"));
+    EXPECT_TRUE(tool.parameters.properties.contains("query"));
+}
+
+TEST(PageFindTest, SubstringOverTitlesAndAliasesCaseInsensitive) {
+    Fixture f;
+    f.savePage({ .title = "Лиса", .id = 123456789, .aliases = AStringVector { "Пётр Смирнов", "FoxRunner" },
+                 .note = "Соседка сверху, любит кошек." });
+    f.savePage({ .title = "Курсы английского", .note = "Ходить по вторникам после работы." });
+
+    auto tool = tools::pageFind(f.diary);
+
+    // Cyrillic case-insensitive substring over the title
+    auto byTitle = f.run(tool, AJson::Object { { "query", "лиса" } });
+    EXPECT_TRUE(byTitle.contains("Соседка сверху")) << byTitle;
+
+    // over an alias
+    auto byAlias = f.run(tool, AJson::Object { { "query", "смирнов" } });
+    EXPECT_TRUE(byAlias.contains("Соседка сверху")) << byAlias;
+
+    // no match
+    auto none = f.run(tool, AJson::Object { { "query", "барсик" } });
+    EXPECT_TRUE(none.contains("No page found")) << none;
+}
+
+TEST(PageFindTest, WordsOfTheTitleAndAnAliasInsideAQuestion) {
+    Fixture f;
+    f.savePage({ .title = "Лиса Хитрюга", .id = 200, .aliases = AStringVector { "LISA-HITRYUGA", "@lisa_hit" },
+                 .note = "Жена, кризисы." });
+    f.savePage({ .title = "Белка", .aliases = AStringVector { "сестра Белки" }, .note = "Старшая сестра." });
+    f.savePage({ .title = "Курсы английского", .note = "Ходить по вторникам." });
+    auto tool = tools::pageFind(f.diary);
+
+    // the words of the title, spelled with a dash instead of a space
+    auto dashed = f.run(tool, AJson::Object { { "query", "лиса-хитрюга" } });
+    EXPECT_TRUE(dashed.contains("Жена, кризисы.")) << dashed;
+
+    // an alias inside a whole question
+    auto question = f.run(tool, AJson::Object { { "query", "кто такая сестра Белки?" } });
+    EXPECT_TRUE(question.contains("Старшая сестра.")) << question;
+}
+
+TEST(PageFindTest, NumericQueryMatchesIds) {
+    Fixture f;
+    f.savePage({ .title = "Лиса", .id = 123456789, .note = "Соседка сверху, любит кошек." });
+
+    auto tool = tools::pageFind(f.diary);
+    auto result = f.run(tool, AJson::Object { { "query", "345678" } });
+    EXPECT_TRUE(result.contains("Лиса")) << result;
+
+    auto wholeId = f.run(tool, AJson::Object { { "query", "123456789" } });
+    EXPECT_TRUE(wholeId.contains("Соседка сверху")) << wholeId;
+}
+
+TEST(PageFindTest, SingleMatchReturnsPageInFull) {
+    Fixture f;
+    f.savePage({ .title = "Лиса", .id = 123456789, .aliases = AStringVector { "Пётр Смирнов" },
+                 .note = "Соседка сверху. См. [[Курсы английского]]." });
+    f.savePage({ .title = "Курсы английского", .note = "Ходить по вторникам после работы." });
+    f.saveEntry("1739000001", "Лиса опять кормит хорька соседей");
+
+    auto tool = tools::pageFind(f.diary);
+    auto result = f.run(tool, AJson::Object { { "query", "лиса" } });
+
+    // the same output as page_read: page block, links and attached entries
+    EXPECT_TRUE(result.contains("<page title=\"Лиса\" id=\"123456789\"")) << result;
+    EXPECT_TRUE(result.contains("Соседка сверху. См. [[Курсы английского]].")) << result;
+    EXPECT_TRUE(result.contains("page \"Курсы английского\"")) << result;
+    EXPECT_TRUE(result.contains("id=1739000001")) << result;
+}
+
+TEST(PageFindTest, MultipleMatchesListedAsCards) {
+    Fixture f;
+    f.savePage({ .title = "Лиса", .id = 111, .note = "Соседка сверху." });
+    f.savePage({ .title = "Лисичка-норушка", .note = "Героиня сказок." });
+
+    auto tool = tools::pageFind(f.diary);
+    auto result = f.run(tool, AJson::Object { { "query", "лис" } });
+
+    EXPECT_TRUE(result.contains("<pages found=\"2\" shown=\"2\">")) << result;
+    EXPECT_TRUE(result.contains("title=\"Лиса\" id=111")) << result;
+    EXPECT_TRUE(result.contains("title=\"Лисичка-норушка\"")) << result;
+}
+
+TEST(PageReadTest, ToolMetadata) {
+    Fixture f;
+    auto tool = tools::pageRead(f.diary);
+    EXPECT_EQ(tool.name, "page_read");
+    EXPECT_FALSE(tool.description.empty());
+    EXPECT_TRUE(tool.parameters.required.contains("title"));
+    EXPECT_TRUE(tool.parameters.properties.contains("title"));
+}
+
+TEST(PageReadTest, OpensPageInFullWithLinksAndAttachedEntries) {
+    Fixture f;
+    f.savePage({ .title = "Лиса", .id = 123456789, .aliases = AStringVector { "Пётр Смирнов" },
+                 .note = "Соседка сверху. См. [[Курсы английского]] и [[Барсик]]." });
+    f.savePage({ .title = "Курсы английского", .note = "Ходить по вторникам после работы." });
+
+    // attached by id (users), by mention, and not attached at all; the ids are ordered newest first
+    f.saveEntry("1739000001", "Запись не про ту компанию вовсе", { 999 });
+    f.saveEntry("1739000003", "Пётр Смирнов попросил передать ключи", { 123456789 });
+    f.saveEntry("1739000002", "ЛИСА опять кормила хорька соседей");
+    f.saveEntry("1739000000", "Совершенно посторонняя запись про погоду");
+
+    auto tool = tools::pageRead(f.diary);
+    auto result = f.run(tool, AJson::Object { { "title", "Лиса" } });
+
+    EXPECT_TRUE(result.contains("<page title=\"Лиса\" id=\"123456789\" aliases=\"Пётр Смирнов\">")) << result;
+    EXPECT_TRUE(result.contains("Соседка сверху. См. [[Курсы английского]] и [[Барсик]].")) << result;
+
+    // links: one resolved to the existing page, one marked as a stub
+    EXPECT_TRUE(result.contains("[[Курсы английского]] -> page \"Курсы английского\"")) << result;
+    EXPECT_TRUE(result.contains("[[Барсик]] -> stub")) << result;
+
+    // attached entries: by id first (users), then by mention; newest first inside each group
+    EXPECT_TRUE(result.contains("<entries_attached total=\"2\" shown=\"2\"")) << result;
+    auto idLinePos = result.find("id=1739000003 users");
+    auto mentionLinePos = result.find("id=1739000002 mention");
+    ASSERT_NE(idLinePos, AString::NPOS) << result;
+    ASSERT_NE(mentionLinePos, AString::NPOS) << result;
+    EXPECT_LT(idLinePos, mentionLinePos) << result;
+
+    // the unattached entries are not shown
+    EXPECT_FALSE(result.contains("id=1739000001")) << result;
+    EXPECT_FALSE(result.contains("id=1739000000")) << result;
+    EXPECT_FALSE(result.contains("more: use entry_search")) << result;
+}
+
+TEST(PageReadTest, MoreThanThirtyAttachedEntriesGetOverflowLine) {
+    Fixture f;
+    f.savePage({ .title = "Лиса", .id = 123456789, .note = "Соседка сверху." });
+    for (int i = 0; i < 35; ++i) {
+        f.saveEntry("{}"_format(1739000000 + i), "Запись номер {} про соседку сверху и её хорька"_format(i), { 123456789 });
+    }
+
+    auto tool = tools::pageRead(f.diary);
+    auto result = f.run(tool, AJson::Object { { "title", "Лиса" } });
+
+    EXPECT_TRUE(result.contains("<entries_attached total=\"35\" shown=\"30\"")) << result;
+    EXPECT_TRUE(result.contains("5 more: use entry_search / entry_grep")) << result;
+}
+
+TEST(PageReadTest, UnknownTitleSuggestsExistingPages) {
+    Fixture f;
+    f.savePage({ .title = "Лиса", .note = "Соседка сверху." });
+
+    auto tool = tools::pageRead(f.diary);
+    auto result = f.run(tool, AJson::Object { { "title", "Незнакомец" } });
+
+    EXPECT_TRUE(result.contains("not found")) << result;
+    EXPECT_TRUE(result.contains("Лиса")) << result;
+}
+
+TEST(PageReadTest, OpensByAliasAndFileName) {
+    Fixture f;
+    f.savePage({ .title = "Лиса", .id = 123456789, .aliases = AStringVector { "Пётр Смирнов" },
+                 .note = "Соседка сверху, любит кошек." });
+
+    auto tool = tools::pageRead(f.diary);
+
+    auto byAlias = f.run(tool, AJson::Object { { "title", "пётр смирнов" } });
+    EXPECT_TRUE(byAlias.contains("<page title=\"Лиса\"")) << byAlias;
+
+    auto byFileName = f.run(tool, AJson::Object { { "title", "Лиса.md" } });
+    EXPECT_FALSE(byFileName.contains("not found")) << byFileName;
+}

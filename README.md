@@ -49,6 +49,55 @@ diary entries.
 Kuni requires some RLHF to adopt for its human collaborators. Just chat with it, and it will learn what is acceptable
 and what is not.
 
+### Diary entry format
+
+The diary (`data/diary/`) is a directory of Markdown notes, meant to be opened as an Obsidian vault and readable by
+hand. Each entry is a note named `YYYY-MM-DD HH-MM-SS <title>.md` (the timestamp is the entry id in UTC) with a
+block-YAML frontmatter:
+
+```yaml
+---
+id: 1792838400
+score: 4.03
+lastUsed: "2026-11-02 10:11:12"
+usageCount: 5
+---
+<entry text>
+```
+
+Properties that Kuni does not understand (the user's `tags`, `aliases`, ...) are preserved verbatim when Kuni rewrites
+the entry. Embedding vectors are not stored in the notes: they live in a rebuildable sidecar cache
+(`data/diary/.kuni/embeddings/<id>.bin`), so a note stays human-sized. An entry without a sidecar record simply has no
+embedding until one is generated on demand during a query.
+
+Old-style notes (`<unix-seconds>.md` with a one-line JSON header carrying the embedding) are still readable and get the
+new header on their next save, keeping their old file name. `kuni diary-migrate [--titles <json> | --titles-file
+<path>] [--dry-run]` converts the whole directory at once: new headers, embeddings moved into the sidecar, readable
+names (titles from `--titles` — a flat `{"<id>": "<title>"}` object, or the same object as a file, for a diary too
+large for one command-line argument — else from the first line of the body). Idempotent and safe to re-run.
+
+### Pages and digests
+
+Two more kinds of notes live in the same vault, both written outside the diary entries:
+
+- **Pages** (`data/diary/pages/<title>.md`) are Kuni's working notes about a person, a chat or a topic: who they are,
+  how she knows them, what is going on. The frontmatter carries the numeric Telegram `id` and `aliases`; names are
+  aliases, the id is the identity. A page is written by the model itself at the end of a context (a `Page:` piece of
+  the dump) and replaces the previous page about the same person; a diary piece may name the people it is about with a
+  `Users:` line of ids, and is then listed on their pages. When a chat opens, its page is shown to the model.
+- **Digests** (`data/diary/digests/digest-L<level>-<n> <title>.md`) are the digest pyramid: a level-1 digest
+  summarises a handful of entries, a higher level summarises digests, up to a table of contents of the whole memory.
+  A digest note has no frontmatter; its text may wrap entities in `[[wikilinks]]`, and every link of the note that
+  names an entry or another digest is a source (the `## Sources` heading the builder writes is a convention for the
+  human reader, not a requirement; a dangling link shaped like a note name is a missing source, the rest are entity
+  links). The title carries no link markup (a `# [[Куни]] …` heading is the title `Куни …`), the source names
+  resolve the way Obsidian resolves links — case-insensitively, with loose whitespace — and a digest is embedded
+  without the markup. They are a cache, built offline and rebuildable from the entries; the application only reads
+  them.
+
+The model reaches all of it through tools that hand over the raw notes — `entry_search`, `entry_read`, `entry_grep`,
+`page_find`, `page_read`, `digest_overview`, `digest_read` — next to the summarising `ask`.
+
 ## Sleeping
 
 Kuni requires sleep, as a human does. It restructures received information, compresses it, finds contradictions and
@@ -382,9 +431,9 @@ If `web_search` is enabled, the proxied session benefits from Kuni's web search 
 
 - **Injects system prompt & hidden context** — prepends the system prompt, hidden tool call history, and Kuni-specific
   tool definitions before forwarding the request to the upstream LLM.
-- **Handles tool calls transparently** — when the LLM returns tool calls (e.g. `#ask`, diary writes), the proxy
-  executes them locally and feeds the results back in follow-up requests. The client never sees the raw tool call
-  round-trips — it just receives the final response.
+- **Handles tool calls transparently** — when the LLM returns tool calls (e.g. `#ask`, `#entry_search`,
+  `#entry_read`), the proxy executes them locally and feeds the results back in follow-up requests. The client never
+  sees the raw tool call round-trips — it just receives the final response.
 - **Streams via SSE** — responses are streamed back to the client using Server-Sent Events. The `StreamingFilter`
   strips out tool-call artefacts and synthesises a clean `data: [DONE]` terminator.
 - **Passes through other API routes** — `/v1/embeddings`, `/v1/images/generations`, `/v1/audio/*`, `/v1/models`, etc.
@@ -397,6 +446,9 @@ Client  ──POST /v1/chat/completions──►  Proxy
                                           │
                                           ├─ inject system prompt
                                           ├─ merge hidden messages (MessageInjector)
+                                          ├─ prepend diary cards to the last message
+                                          │    (mandatory injection, misc.diary_injection_*:
+                                          │     on by default, 2 cards; a card lives one request)
                                           ├─ append Kuni tools (OpenAITools)
                                           │
                                           └──► Upstream LLM
