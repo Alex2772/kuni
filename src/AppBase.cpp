@@ -20,6 +20,13 @@
 #include "WebSearch.h"
 #include "AUI/IO/AFileInputStream.h"
 #include "tools/ask.h"
+#include "tools/digest_overview.h"
+#include "tools/digest_read.h"
+#include "tools/entry_grep.h"
+#include "tools/entry_read.h"
+#include "tools/entry_search.h"
+#include "tools/page_find.h"
+#include "tools/page_read.h"
 #include "util/diary_save_entries.h"
 #include "util/important_things_to_remember.h"
 
@@ -209,6 +216,13 @@ void AppBase::reportPhaseTiming(AString phase, std::chrono::milliseconds duratio
 void AppBase::updateTools(OpenAITools& actions, const IOpenAIChat::Session& temporaryContext) {
     ALOG_TRACE(LOG_TAG) << "updateTools";
     actions.insertIfNotContains(toolAsk(temporaryContext));
+    actions.insert(tools::entrySearch(mDiary));
+    actions.insert(tools::entryRead(mDiary));
+    actions.insert(tools::entryGrep(mDiary));
+    actions.insert(tools::pageFind(mDiary));
+    actions.insert(tools::pageRead(mDiary));
+    actions.insert(tools::digestOverview(mDiary));
+    actions.insert(tools::digestRead(mDiary));
     mStickyNotes.updateTools(actions);
     actions.onAfterToolCall << [this](const AString& toolName, std::chrono::milliseconds duration) {
         if (toolName == "wait") {

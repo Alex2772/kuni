@@ -22,7 +22,11 @@
   X(float, randomlyGoSleepChance, 0.05f, "misc.randomly_go_sleep_chance") \
   X(float, toolReminderProbability, 0.02f, "misc.tool_reminder_probability") \
   X(size_t, diaryTokenCountTrigger, 40000, "misc.diary_token_count_trigger") \
-  X(size_t, diaryInjectionMaxLength, 0, "misc.diary_injection_max_length") \
+  X(size_t, diaryInjectionMaxEntries, 2, "misc.diary_injection_max_entries") \
+  X(float, diaryInjectionMinRelatedness, 0.7f, "misc.diary_injection_min_relatedness") \
+  X(size_t, diaryInjectionCooldown, 20, "misc.diary_injection_cooldown") \
+  X(size_t, diaryInjectionMaxChars, 500, "misc.diary_injection_max_chars") \
+  X(int, pageInjectionMaxChars, 2000, "misc.page_injection_max_chars") \
   X(float, diaryPlagiarismThreshold, 0.97, "misc.diary_plagiarism_threshold") \
   X(float, diaryMinRelatedness, 0.80, "misc.diary_min_relatedness") \
   X(float, diaryLexicalWeight, 0.5f, "misc.diary_lexical_weight") \
@@ -74,6 +78,9 @@
   X(AString, recordVoiceOpenAIFormat, "mp3", "capabilities.record_voice.openai.response_format") \
   X(int, recordVoiceOpenAIPcmSampleRate, 24000, "capabilities.record_voice.openai.pcm_sample_rate") \
   X(bool, proxyEnabled, false, "capabilities.proxy.enabled") \
+  X(int, proxyPort, 10'434, "capabilities.proxy.port") \
+  X(AString, proxyHost, "0.0.0.0", "capabilities.proxy.host") \
+  X(AString, prometheusListen, "0.0.0.0:9464", "capabilities.prometheus.listen") \
 
 // clang-format on
 
@@ -100,3 +107,14 @@ struct Config {
 extern emits<> gConfigUpdated;
 
 const Config& config();
+
+#ifdef AUI_TESTS_MODULE
+/**
+ * @brief Runs the production config loading path (defaults population, value reading, unknown-key
+ * scan) over the given TOML text, without touching config.toml on disk.
+ * @details
+ * Exists to prove that keys the current model does not know about (e.g. keys removed from the model
+ * but still present in a live config.toml) are tolerated on load and hot reload.
+ */
+Config configLoadFromString(AStringView tomlText);
+#endif

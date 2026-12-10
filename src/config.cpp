@@ -3,6 +3,7 @@
 #include <toml.hpp>
 #include <fstream>
 #include <iterator>
+#include <sstream>
 #include <stdexcept>
 
 #include "AUI/IO/APath.h"
@@ -234,9 +235,38 @@ static const std::unordered_map<AStringView, AStringView> CONFIG_COMMENTS = {
       "Requires context window >= this value + some headroom.",
     },
     {
-      "misc.diary_injection_max_length",
-      "Maximum number of tokens injected from diary into the context per message.\n"
-      "0 means unlimited. Tune this if diary recall is too verbose.",
+      "misc.diary_injection_max_entries",
+      "How many diary entry cards are injected into the context when a new message arrives\n"
+      "(\"what she suddenly remembers\"). Default is 2; 0 disables the injection.\n"
+      "Each card is prepended to the last message of the context (never to the system prompt) and\n"
+      "carries the entry id, the relatedness, the entry's first line, up to\n"
+      "diary_injection_max_chars of the body and an entry_read pointer. A card lives exactly one\n"
+      "turn: the worker removes it from the context before the next injection and before the\n"
+      "context is dumped to the diary.",
+    },
+    {
+      "misc.diary_injection_min_relatedness",
+      "Minimum relatedness for a diary entry to be injected by the mandatory diary injection. Unlike\n"
+      "diary_min_relatedness this is the embedding similarity alone (0.5 = unrelated, 1.0 = the same text),\n"
+      "without the keyword boost. Measured 2026-12-10 with qwen3-embedding:0.6b: the entries that answer a\n"
+      "short question sit at 0.70-0.75, so 0.8 leaves such a question without a single card, while a bare\n"
+      "\"привет\" scores 0.835. The value does not tell a relevant memory from an irrelevant one; it only keeps\n"
+      "out the cards for messages far away from the diary's topics. The same bar decides which digests\n"
+      "entry_search lists: they are ranked by the embedding alone.",
+    },
+    {
+      "misc.diary_injection_cooldown",
+      "The same diary entry is not injected again within this many injections.",
+    },
+    {
+      "misc.diary_injection_max_chars",
+      "Body excerpt length (in UTF-8 bytes) per injected diary card.",
+    },
+    {
+      "misc.page_injection_max_chars",
+      "Budget (in characters) for the pages injected when a chat is opened: the page of the chat itself, the pages\n"
+      "of up to 3 distinct senders (in groups), and pages matched by name. Each note is truncated to the remaining\n"
+      "budget. 0 disables the injection (the spoofing warning is still shown).",
     },
     {
       "misc.diary_plagiarism_threshold",
@@ -394,6 +424,19 @@ static const std::unordered_map<AStringView, AStringView> CONFIG_COMMENTS = {
       "Whether to enable the built-in OpenAI-compatible proxy server.\n"
       "When enabled, Kuni exposes an API endpoint that forwards requests through her LLM,\n"
       "allowing external tools (e.g. VS Code Copilot) to use Kuni as a model backend.",
+    },
+    {
+      "capabilities.proxy.port",
+      "TCP port of the built-in proxy server.",
+    },
+    {
+      "capabilities.proxy.host",
+      "Address the built-in proxy server listens on. \"0.0.0.0\" exposes it to the network,\n"
+      "\"127.0.0.1\" keeps it local.",
+    },
+    {
+      "capabilities.prometheus.listen",
+      "Address and port of the Prometheus metrics endpoint.",
     },
     { "misc.remind_use_ask",
       "Remind to use #ask tool (main RAG fetch) more proactively.\n"
@@ -561,23 +604,11 @@ static void scanUnaccessedValues(const toml::ordered_table& table) {
     }
 }
 
-static Config load(bool saveBack = false) {
-    // if (!APath(CONFIG_TOML).isRegularFileExists()) {
-    //     // config.toml does not exist - so we create one.
-    //     save(toml::value(Config {}));
-    //     ALogger::info(LOG_TAG) << "Created fresh config file";
-    // }
-    bool aNewFile = false;
-    if (auto file = APath(CONFIG_TOML); !file.isRegularFileExists()) {
-        if (!saveBack) {
-            // hot reload: the file is being replaced/removed by someone; keep the current config.
-            throw ConfigError("{} does not exist"_format(CONFIG_TOML).toStdString());
-        }
-        file.touch();
-        ALogger::info(LOG_TAG) << "Created fresh config file";
-        aNewFile = true;
-    }
-    toml::ordered_value toml = toml::parse<toml::ordered_type_config>(CONFIG_TOML);
+/**
+ * @brief Populates defaults and comments into the parsed TOML tree, reads the values out of it and
+ * warns about unknown keys. Shared by the file loader and the test hook.
+ */
+static Config parseConfig(toml::ordered_value& toml) {
 #define X(cppType, cppName, cppDefaultValue, tomlPath) \
     populate<cppType>(findOrEmplaceEmpty(toml, tomlPath), cppDefaultValue);
     CONFIG_MODEL
@@ -609,6 +640,48 @@ static Config load(bool saveBack = false) {
     toml.at("capabilities").comments() = std::vector<std::string> { " Optional builtin modules" };
     toml.at("misc").comments() = std::vector<std::string> { " Technical stuff you probably don't want to adjust" };
 
+    Config out;
+#define X(cppType, cppName, cppDefaultValue, tomlPath)    \
+    {                                                     \
+        auto keys = AString(tomlPath).split('.');         \
+        toml::ordered_value* v = &toml;                   \
+        for (auto& k : keys) v = &v->at(k.toStdString()); \
+        out.cppName = toml::get<cppType>(*v);             \
+    }
+    CONFIG_MODEL
+#undef X
+
+    scanUnaccessedValues(toml.as_table());
+    return out;
+}
+
+#ifdef AUI_TESTS_MODULE
+Config configLoadFromString(AStringView tomlText) {
+    auto stream = std::istringstream(AString(tomlText).toStdString());
+    toml::ordered_value toml = toml::parse<toml::ordered_type_config>(stream);
+    return parseConfig(toml);
+}
+#endif
+
+static Config load(bool saveBack = false) {
+    // if (!APath(CONFIG_TOML).isRegularFileExists()) {
+    //     // config.toml does not exist - so we create one.
+    //     save(toml::value(Config {}));
+    //     ALogger::info(LOG_TAG) << "Created fresh config file";
+    // }
+    bool aNewFile = false;
+    if (auto file = APath(CONFIG_TOML); !file.isRegularFileExists()) {
+        if (!saveBack) {
+            // hot reload: the file is being replaced/removed by someone; keep the current config.
+            throw ConfigError("{} does not exist"_format(CONFIG_TOML).toStdString());
+        }
+        file.touch();
+        ALogger::info(LOG_TAG) << "Created fresh config file";
+        aNewFile = true;
+    }
+    toml::ordered_value toml = toml::parse<toml::ordered_type_config>(CONFIG_TOML);
+    Config out = parseConfig(toml);
+
 #ifndef AUI_TESTS_MODULE
     if (aNewFile) {
         save(toml);
@@ -622,19 +695,6 @@ static Config load(bool saveBack = false) {
         throw ConfigError("fresh config file created, please populate it");
     }
 #endif
-
-    Config out;
-#define X(cppType, cppName, cppDefaultValue, tomlPath)    \
-    {                                                     \
-        auto keys = AString(tomlPath).split('.');         \
-        toml::ordered_value* v = &toml;                   \
-        for (auto& k : keys) v = &v->at(k.toStdString()); \
-        out.cppName = toml::get<cppType>(*v);             \
-    }
-    CONFIG_MODEL
-#undef X
-
-    scanUnaccessedValues(toml.as_table());
 
     // save back: if an instance owner updates kuni kernel, new fields will be added here
     if (saveBack) {

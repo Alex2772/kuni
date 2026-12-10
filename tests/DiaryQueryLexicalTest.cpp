@@ -1,0 +1,110 @@
+//
+// Offline tests of the text query of the diary: the keyword boost and the query words that must not feed it.
+//
+
+#include <gtest/gtest.h>
+#include <gmock/gmock.h>
+
+#include "Diary.h"
+#include "OpenAIMock.h"
+#include "config.h"
+#include "util/await_synchronously.h"
+
+// no `using namespace testing` here: its `_` placeholder would clash with AUI's `_<>`
+
+namespace {
+
+/**
+ * @brief Knobs of the keyword boost, restored when the object dies: config() is shared by all suites.
+ */
+struct LexicalKnobs {
+    LexicalKnobs() {
+        const auto& cfg = config();
+        savedWeight = cfg.diaryLexicalWeight;
+        savedMinRelatedness = cfg.diaryMinRelatedness;
+        set(0.5f, 0.0f);
+    }
+
+    ~LexicalKnobs() { set(savedWeight, savedMinRelatedness); }
+
+    static void set(float weight, float minRelatedness) {
+        auto& cfg = const_cast<Config&>(config());
+        cfg.diaryLexicalWeight = weight;
+        cfg.diaryMinRelatedness = minRelatedness;
+    }
+
+    float savedWeight = 0;
+    float savedMinRelatedness = 0;
+};
+
+/**
+ * @brief Two entries and a query whose embedding sits closer to the first one: the keyword boost is what can put
+ *        the second entry first.
+ * @details
+ * The diary must outlive the query results: they refer to the diary's cached entries.
+ */
+struct Fixture {
+    APath dir = APath("test_data") / "diary_query_lexical";
+    _<OpenAIMock> openAI = _new<OpenAIMock>();
+    Diary diary { Diary::Init { .diaryDir = dir, .openAI = openAI } };
+
+    Fixture() {
+        if (dir.isDirectoryExists()) {
+            dir.removeDirContentsRecursive();
+        } else {
+            dir.makeDirs();
+        }
+        save("1738000001", "кто такая? да так, никто особенный.", { 1.0, 0.0, 0.0 });
+        save("1738000002", "лиса любит зеркалку.", { 0.0, 1.0, 0.0 });
+        ON_CALL(*openAI, embedding(testing::_, testing::_)).WillByDefault([](auto&&...) {
+            return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.9, 0.0 });
+        });
+    }
+
+    void save(AString id, AString body, std::valarray<double> embedding) {
+        diary.save(Diary::EntryEx {
+          .id = std::move(id),
+          .metadata = {
+            .embedding = std::move(embedding),
+          },
+          .freeformBody = std::move(body),
+        });
+    }
+
+    AString firstIdOf(AStringView query) {
+        const auto found = util::await_synchronously(diary.query(AString(query), {}));
+        return found.empty() ? AString {} : found.first().entry->id;
+    }
+};
+}   // namespace
+
+// By the embedding the first entry is the closer one; the keyword boost on the subject turns it around.
+TEST(DiaryQueryLexicalTest, KeywordBoostRanksTheEntryNamingTheSubjectFirst) {
+    LexicalKnobs knobs;
+    EXPECT_EQ(Fixture().firstIdOf("лиса"), "1738000002");
+}
+
+// The stop words of a question must not boost an entry that merely contains them.
+TEST(DiaryQueryLexicalTest, StopWordsOfTheQuestionGiveNoBoost) {
+    LexicalKnobs knobs;
+    EXPECT_EQ(Fixture().firstIdOf("Кто такая лиса?"), "1738000002");
+}
+
+// Without the boost the embedding alone decides: the first entry is the closer one.
+TEST(DiaryQueryLexicalTest, ZeroWeightLeavesTheEmbeddingOrder) {
+    LexicalKnobs knobs;
+    LexicalKnobs::set(0.0f, 0.0f);
+    EXPECT_EQ(Fixture().firstIdOf("лиса"), "1738000001");
+}
+
+// The caller may have the query embedding already (entry_search embeds the query once for the entries and the
+// digests): the (text, embedding) overload must give the same keyword boost, with no embedding request of its own.
+TEST(DiaryQueryLexicalTest, TextWithEmbeddingOverloadKeepsTheKeywordBoost) {
+    LexicalKnobs knobs;
+    Fixture f;
+    EXPECT_CALL(*f.openAI, embedding(testing::_, testing::_)).Times(0);
+    const auto found =
+        util::await_synchronously(f.diary.query("лиса", std::valarray<double> { 1.0, 0.9, 0.0 }, {}));
+    ASSERT_FALSE(found.empty());
+    EXPECT_EQ(found.first().entry->id, "1738000002");
+}

@@ -1,6 +1,17 @@
 #include "App.h"
 #include "IPlugin.h"
 
+#include "tools/digest_overview.h"
+#include "tools/digest_read.h"
+#include "tools/entry_grep.h"
+#include "tools/entry_read.h"
+#include "tools/entry_search.h"
+#include "tools/page_find.h"
+#include "tools/page_read.h"
+
+#include <AUI/Common/AByteBuffer.h>
+#include <AUI/IO/AFileInputStream.h>
+
 using namespace std::chrono_literals;
 
 namespace {
@@ -63,12 +74,96 @@ static int databaseQuery(const AString& query) {
             return 0;
         }
         for (const auto& e : entries) {
-            std::cout << "===== " << e.entry->id.toStdString() << ".md (relatedness=" << e.relatedness << ") =====\n"
+            std::cout << "===== " << Diary::displayName(*e.entry) << " (relatedness=" << e.relatedness << ") =====\n"
                       << e.entry->freeformBody.toStdString() << "\n\n";
         }
         return 0;
     } catch (const AException& e) {
         std::cerr << "database-query failed: " << e.getMessage().toStdString() << std::endl;
+        return 1;
+    }
+}
+
+/**
+ * @brief Re-embeds the entries whose legacy embeddings the migration dropped (the cleaned ones), so the diary is
+ *        query-ready when the command ends.
+ * @details
+ * Without this step the first query after the migration embeds such entries one by one through the lazy path
+ * (measured on a rehearsal: 1,352 entries took 365 seconds). Runs the event loop while the requests are in flight,
+ * as databaseQuery does. A per-entry failure is not fatal: the entry is retried by the first query, as the lazy
+ * path does.
+ */
+static Diary::EmbedMissingResult embedCleanedEntries(const AVector<AString>& ids) {
+    IEventLoop::Handle h(&gEventLoop);
+    auto openAI = _new<OpenAIChatImpl>();
+    Diary diary(Diary::Init { .diaryDir = "data/diary", .openAI = _<IOpenAIChat>(openAI) });
+    auto future = diary.embedMissing(ids);
+    while (!future.hasResult()) {
+        gEventLoop.iteration();
+    }
+    return *future;
+}
+
+/**
+ * @brief "diary-migrate" mode: converts a legacy diary directory (<unix-seconds>.md, one-line JSON headers) in place.
+ * @details
+ * Each legacy entry gets the block-YAML header, its embedding moved into the sidecar store and a new
+ * `YYYY-MM-DD HH-MM-SS <title>.md` name built from `--titles <json>` (a flat `{"<id>": "<title>"}` object; the same
+ * object as a file with `--titles-file <path>`, for a diary too large for one command-line argument), else from the
+ * first line of its body. Leaked tool-call markup is cleaned from the body; a cleaned entry loses its legacy
+ * embedding (it was computed over the dirty text), and the entries that lost theirs this way are re-embedded right
+ * away, so the diary is query-ready when the command ends. `--no-embed` skips that step (for a machine without the
+ * embedding endpoint): the cleaned entries are then re-embedded lazily by the first query, as before. Idempotent and
+ * safe to re-run.
+ */
+static int diaryMigrateCmd(AStringVector args) {
+    AOptional<AString> titlesJson;
+    bool dryRun = false;
+    bool noEmbed = false;
+    for (size_t i = 0; i < args.size(); ++i) {
+        if (args[i] == "--titles" && i + 1 < args.size()) {
+            titlesJson = args[++i];
+        } else if (args[i] == "--titles-file" && i + 1 < args.size()) {
+            titlesJson = AString::fromUtf8(AByteBuffer::fromStream(AFileInputStream(args[++i])));
+        } else if (args[i] == "--dry-run") {
+            dryRun = true;
+        } else if (args[i] == "--no-embed") {
+            noEmbed = true;
+        } else {
+            std::cerr << "unknown option: " << args[i].toStdString() << "\n"
+                      << "usage: kuni diary-migrate [--titles <json> | --titles-file <path>] [--dry-run] [--no-embed]"
+                      << std::endl;
+            return 2;
+        }
+    }
+    try {
+        const auto result = Diary::diaryMigrate("data/diary", titlesJson, dryRun);
+        Diary::EmbedMissingResult embeddings;
+        if (!dryRun && !noEmbed && !result.cleanedEntryIds.empty()) {
+            try {
+                embeddings = embedCleanedEntries(result.cleanedEntryIds);
+            } catch (const AException& e) {
+                // the migration itself is done; the cleaned entries stay for the first query, as they would with
+                // --no-embed
+                std::cerr << "re-embedding failed: " << e.getMessage().toStdString() << std::endl;
+                embeddings.failed = result.cleanedEntryIds.size();
+            }
+        }
+        AString summary = "{}{} entr{}"_format(dryRun ? "would migrate " : "migrated ", result.migrated,
+                                               result.migrated == 1 ? "y" : "ies");
+        if (!dryRun && !result.cleanedEntryIds.empty()) {
+            summary += ", cleaned {}"_format(result.cleanedEntryIds.size());
+            if (!noEmbed) {
+                summary += ", re-embedded {}"_format(embeddings.embedded);
+                if (embeddings.failed > 0) {
+                    summary += " ({} left for the first query)"_format(embeddings.failed);
+                }
+            }
+        }
+        std::cout << summary << "\n";
+        return 0;
+    } catch (const AException& e) {
+        std::cerr << "diary-migrate failed: " << e.getMessage().toStdString() << std::endl;
         return 1;
     }
 }
@@ -81,6 +176,9 @@ AUI_ENTRY {
             return 2;
         }
         return databaseQuery(*it);
+    }
+    if (auto it = std::find(args.begin(), args.end(), "diary-migrate"); it != args.end()) {
+        return diaryMigrateCmd({ it + 1, args.end() });
     }
     if (args.contains("--debug")) {
         ALogger::info(LOG_TAG) << "--debug mode enabled; service is not running";
@@ -122,16 +220,28 @@ AUI_ENTRY {
                 auto diary = std::make_shared<Diary>(Diary::Init { .diaryDir = "data/diary", .openAI = openAI });
                 proxyServer = proxy_server::init({
                   .upstreamEndpoint = config().llm.endpoint,
-                  .port = 10434,
+                  .port = config().proxyPort,
+                  .host = config().proxyHost,
                   .toolsFactory = [openAI, diary](IOpenAIChat::Session ctx) {
-                      return OpenAITools { tools::ask([ctx = std::move(ctx)] { return ctx.empty() ? AString {} : AString(ctx.last().content); }, openAI, *diary) };
+                      return OpenAITools {
+                          tools::ask([ctx = std::move(ctx)] { return ctx.empty() ? AString {} : AString(ctx.last().content); }, openAI, *diary),
+                          tools::entrySearch(*diary),
+                          tools::entryRead(*diary),
+                          tools::entryGrep(*diary),
+                          tools::pageFind(*diary),
+                          tools::pageRead(*diary),
+                          tools::digestOverview(*diary),
+                          tools::digestRead(*diary),
+                      };
                   },
+                  .diary = diary,
+                  .openAI = openAI,
                 });
                 contextBridge = _new<proxy_server::ContextBridge>(proxy_server::ContextBridge::Config { .endpoint = config().llm.endpoint, .diary = diary });
                 AObject::connect(proxyServer->sentRequestToLLM, AUI_SLOT(contextBridge)::collectRequestToLLM);
                 app->chatHistoryMessageProcessors << contextBridge;
             }
-            prometheus = prometheus::setup(app->metricBreadcumbs());
+            prometheus = prometheus::setup(app->metricBreadcumbs(), config().prometheusListen);
             prometheus->registerOpenAI(*openAI);
             prometheus->registerAppBase(*app);
             _new<AThread>([] {
@@ -147,10 +257,22 @@ AUI_ENTRY {
             auto diary = std::make_shared<Diary>(Diary::Init { .diaryDir = "data/diary", .openAI = openAI });
             proxyServer = proxy_server::init({
               .upstreamEndpoint = config().llm.endpoint,
-              .port = 10434,
+              .port = config().proxyPort,
+              .host = config().proxyHost,
               .toolsFactory = [openAI, diary](IOpenAIChat::Session ctx) {
-                  return OpenAITools { tools::ask([ctx = std::move(ctx)] { return ctx.empty() ? AString {} : AString(ctx.last().content); }, openAI, *diary) };
+                  return OpenAITools {
+                      tools::ask([ctx = std::move(ctx)] { return ctx.empty() ? AString {} : AString(ctx.last().content); }, openAI, *diary),
+                      tools::entrySearch(*diary),
+                      tools::entryRead(*diary),
+                      tools::entryGrep(*diary),
+                      tools::pageFind(*diary),
+                      tools::pageRead(*diary),
+                      tools::digestOverview(*diary),
+                      tools::digestRead(*diary),
+                  };
               },
+              .diary = diary,
+              .openAI = openAI,
             });
             contextBridge = _new<proxy_server::ContextBridge>(proxy_server::ContextBridge::Config { .endpoint = config().llm.endpoint, .diary = diary });
             AObject::connect(proxyServer->sentRequestToLLM, AUI_SLOT(contextBridge)::collectRequestToLLM);
@@ -158,7 +280,7 @@ AUI_ENTRY {
         }
         
         auto dummyBreadcrumbs = _new<MetricsBreadcumbs>();
-        prometheus = prometheus::setup(dummyBreadcrumbs);
+        prometheus = prometheus::setup(dummyBreadcrumbs, config().prometheusListen);
         prometheus->registerOpenAI(*openAI);
         _new<AThread>([] {
             ALogger::info(LOG_TAG) << "Bot is up and running. Press enter to shutdown gracefully.";

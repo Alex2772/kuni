@@ -41,11 +41,12 @@ static auto civetCallbacks() {
 
 struct PrometheusImpl: AObject, prometheus::IExporter {
     CivetCallbacks civetCallbacks = ::civetCallbacks();
-    prometheus::Exposer exposer{"0.0.0.0:9464", 1, &civetCallbacks};
+    prometheus::Exposer exposer;
     _<prometheus::Registry> registry = _new<prometheus::Registry>();
     _<MetricsBreadcumbs> metricBreadcumbs;
 
-    PrometheusImpl(_<MetricsBreadcumbs> metricBreadcumbs): metricBreadcumbs(std::move(metricBreadcumbs)) {
+    PrometheusImpl(_<MetricsBreadcumbs> metricBreadcumbs, AString listenAddress)
+      : exposer(std::move(listenAddress), 1, &civetCallbacks), metricBreadcumbs(std::move(metricBreadcumbs)) {
         exposer.RegisterCollectable(registry);
     }
 
@@ -206,6 +207,6 @@ struct PrometheusImpl: AObject, prometheus::IExporter {
 
 }
 
-_<prometheus::IExporter> prometheus::setup(_<MetricsBreadcumbs> metricBreadcumbs) {
-    return _new<PrometheusImpl>(metricBreadcumbs);
+_<prometheus::IExporter> prometheus::setup(_<MetricsBreadcumbs> metricBreadcumbs, AString listenAddress) {
+    return _new<PrometheusImpl>(std::move(metricBreadcumbs), std::move(listenAddress));
 }

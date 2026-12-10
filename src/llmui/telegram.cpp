@@ -12,11 +12,15 @@
 #include "telegram_video_messages.h"
 #include "telegram_voice_messages.h"
 #include "AUI/Util/kAUI.h"
+#include "tools/page_common.h"
 #include "tools/stickers.h"
 #include "util/is_accessible_from_lockdown.h"
 #include "util/time_ago.h"
 
+#include <algorithm>
 #include <range/v3/algorithm/max_element.hpp>
+
+#include "AUI/Common/ASet.h"
 
 static constexpr auto LOG_TAG = "llmui::telegram";
 
@@ -136,6 +140,132 @@ llmui::formatChatList(ITelegramClient& telegram, AString& result, std::span<_<td
         }
         co_await formatChatSingle(telegram, result, *chat);
     }
+}
+
+AString llmui::formatOpenChatLine(const td::td_api::chat& chat, int64_t chatId, int64_t myId) {
+    // Alex2772 (10 Dec 2026): numeric ids are shown to the model because names can change and be spoofed; memory
+    // about a person or a chat is keyed by these ids, not by the title.
+    AString out = "You switched to the chat \"{}\" in Telegram"_format(chat.title_);
+    out += ". chat_id = {}"_format(chatId);
+    if (auto privateChat = ITelegramClient::tryCastTo<const td::td_api::chatTypePrivate>(*chat.type_)) {
+        out += ", user_id = {}"_format(privateChat->user_id_);
+    }
+    out += ". Your own user_id = {}."_format(myId);
+    return out;
+}
+
+AString llmui::formatOpenChatPages(
+    const Pages& pages,
+    int64_t chatId,
+    const td::td_api::chat& chat,
+    std::span<td::td_api::object_ptr<td::td_api::message>> messages,
+    std::size_t maxChars) {
+    // Alex2772 (10 Dec 2026): the injection of the chat's page is mandatory when the chat opens, and the identity
+    // is the numeric id: people, chats and topics all use the same page mechanism, there are no fixed entity types.
+    const auto all = pages.list();
+    AString out;
+    if (maxChars == 0 && all.empty()) {
+        return out;
+    }
+
+    // the id of the account the chat is with: in a private chat it is the peer's user id, otherwise the chat id
+    std::int64_t peerId = chatId;
+    if (auto privateChat = ITelegramClient::tryCastTo<const td::td_api::chatTypePrivate>(*chat.type_)) {
+        peerId = privateChat->user_id_;
+    }
+
+    AVector<AString> injectedTitles;
+    auto alreadyInjected = [&](const Pages::Page& page) {
+        return std::find(injectedTitles.begin(), injectedTitles.end(), page.title) != injectedTitles.end();
+    };
+
+    constexpr std::size_t MIN_NOTE_FOR_NEXT_PAGE = 40;
+    std::size_t remaining = maxChars;
+    auto pushPage = [&](const Pages::Page& page) {
+        if (!injectedTitles.empty() && remaining < MIN_NOTE_FOR_NEXT_PAGE) {
+            return;
+        }
+        injectedTitles << page.title;
+        const auto note = entry_tools::excerpt(page.note, remaining);
+        remaining -= entry_tools::codepointLength(note);
+        out += "<page title=\"{}\""_format(page.title);
+        if (page.id) {
+            out += " id=\"{}\""_format(*page.id);
+        }
+        if (!page.aliases.empty()) {
+            out += " aliases=\"{}\""_format(page.aliases.join(", "));
+        }
+        out += ">\n{}\nUse #page_read to open this page in full.\n</page>\n"_format(note);
+    };
+
+    const AString chatTitle = chat.title_;
+
+    if (maxChars > 0) {
+        // 1. the page of the chat itself
+        for (const auto& page : all) {
+            if (page.id == peerId) {
+                pushPage(page);
+                break;
+            }
+        }
+
+        // 2. in groups and supergroups: pages of up to 3 distinct senders of the messages being shown
+        if (chat.type_->get_id() != td::td_api::chatTypePrivate::ID &&
+            chat.type_->get_id() != td::td_api::chatTypeSecret::ID) {
+            ASet<std::int64_t> senders;
+            for (auto& msg : messages) {
+                if (senders.size() >= 3) {
+                    break;
+                }
+                if (!msg->sender_id_) {
+                    continue;
+                }
+                std::int64_t senderId = 0;
+                td::td_api::downcast_call(
+                    *msg->sender_id_,
+                    aui::lambda_overloaded {
+                      [&](const td::td_api::messageSenderUser& user) { senderId = user.user_id_; },
+                      [&](const td::td_api::messageSenderChat& senderChat) { senderId = senderChat.chat_id_; },
+                    });
+                if (senderId == 0 || senderId == peerId || senders.contains(senderId)) {
+                    continue;
+                }
+                senders << senderId;
+                for (const auto& page : all) {
+                    if (page.id == senderId && !alreadyInjected(page)) {
+                        pushPage(page);
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 3. when no page has this id, a page matched by name (for pages without an id)
+        for (const auto& page : all) {
+            if (page.id || alreadyInjected(page)) {
+                continue;
+            }
+            if (page_tools::matchesByName(page, chatTitle)) {
+                pushPage(page);
+            }
+        }
+    }
+
+    // Alex2772 (10 Dec 2026): the spoofing guard lives in code, not in prompts. Names are aliases and can be
+    // spoofed: when this chat's title matches an alias of a page that belongs to a different numeric id, it is a
+    // different account, and the model must be told so explicitly.
+    for (const auto& page : all) {
+        if (!page.id || *page.id == peerId) {
+            continue;
+        }
+        if (!page_tools::matchesByName(page, chatTitle)) {
+            continue;
+        }
+        out += "<spoof_warning>The title of this chat (\"{}\") matches your page \"{}\", but that page belongs to "
+               "id {} while this chat's id is {}: it is a different account, not the one the page is about. Names "
+               "are aliases; only ids are identity.</spoof_warning>\n"_format(chat.title_, page.title, *page.id, peerId);
+    }
+    return out;
 }
 
 AString llmui::extractMessageTypeAndText(td::td_api::message& msg, bool includeMediaMarker) {
@@ -381,8 +511,10 @@ AFuture<AString> llmui::formatChatHistoryMessage(
                            << " content_id=" << msg.content_->get_id() << " extractSenderName (awaiting)";
     AString senderName = co_await extractSenderName(telegram, *msg.sender_id_);
     ALOG_TRACE(LOG_TAG) << "formatChatHistoryMessage: message_id=" << msg.id_ << " extractSenderName done";
-    AString formattedXmlTag = "{} message_id=\"{}\" date=\"{}\""_format(
-        xmlTag, msg.id_, std::chrono::time_point<std::chrono::system_clock, std::chrono::seconds>(std::chrono::seconds(msg.date_)));
+    const auto date =
+        std::chrono::time_point<std::chrono::system_clock, std::chrono::seconds>(std::chrono::seconds(msg.date_));
+    AString formattedXmlTag =
+        "{} message_id=\"{}\" date=\"{}\" chat_id=\"{}\""_format(xmlTag, msg.id_, date, msg.chat_id_);
     int64_t senderId {};
     td::td_api::downcast_call(
         *msg.sender_id_,
@@ -446,10 +578,9 @@ AFuture<AString> llmui::formatChatHistoryMessage(
         if (!senderName.empty()) {
             formattedXmlTag += " sender=\"{}\""_format(senderName);
         }
-        if (chat.type_->get_id() == td::td_api::chatTypeBasicGroup::ID || chat.type_->get_id() == td::td_api::chatTypeSupergroup::ID) {
-            // for bans.
-            formattedXmlTag += " sender_id=\"{}\""_format(senderId);
-        }
+        // sender_id is attached in every chat type, not only in groups: names can change
+        // and be spoofed, so memories about a person must be keyed by the numeric id. In groups it also serves bans.
+        formattedXmlTag += " sender_id=\"{}\""_format(senderId);
     }
     if (msg.interaction_info_) {
         if (msg.interaction_info_->reactions_) {

@@ -29,7 +29,7 @@ queryDiary(Diary& diary, ASet<AString> includedIds, const AString& cue, const Di
     ALOG_DEBUG(LOG_TAG)
         << "queryDiary cue=\"" << cue << "\" found="
         << (diaryResponse | ranges::view::transform([&](const Diary::EntryExAndRelatedness& e) -> AString {
-                return "({}.md,relatedness={})"_format(e.entry->id, e.relatedness);
+                return "({},relatedness={})"_format(Diary::displayName(*e.entry), e.relatedness);
             }));
     AString formattedResponse;
     for (const auto& i : diaryResponse) {
@@ -203,20 +203,14 @@ OpenAITools::Tool
 tools::ask(std::function<AString()> additionalDetails, _<IOpenAIChat> openAI, Diary diary) {
     return {
         .name = "ask",
-        .description = "Consult with Kuni's main knowledge database and the internet (subagent). Use this to "
-            "retrieve pages from diary and search web. USE THIS PROACTIVELY — especially when someone shares personal "
-            "news, asks about past events, or mentions people/activities you might know about.\n\n"
-            "Examples of when to call:\n"
-            "- User says \"I wrote a song today\" → query: \"[sender name] said they wrote a song today. What do I "
-            "  know about them and songs? Do they participate in a band? Which songs do they write? What music do they "
-            "  listen to?\"\n"
-            "- User asks \"what songs am I writing?\" → query: \"What songs does [sender name] write? What do I know "
-            "  about their musical activities?\"\n- User says \"I'm going to the gym\" → query: \"Does [sender name] go "
-            "  to the gym? Any related habits or routines?\"\n"
-            "- You want to ask them a question - check yourself with #ask first\n"
-            "- You would like to consult with public information: \"weather moscow today\", \"what happened in 2008\"\n"
-            "- Generic web search (aka google)\n"
-            "- Generic url opening\n"
+        .description = "A helper subagent that consults your memory and the internet: it runs several diary lookups "
+            "and answers with a summary - the raw notes are not returned; it can also search the web and open URLs. "
+            "When you need the notes themselves - your own words, exact dates, links to follow - browse the diary "
+            "directly: #entry_search / #entry_read / #entry_grep for entries, #page_find / #page_read for pages, "
+            "#digest_overview / #digest_read for digests. #ask fits for public information (\"weather moscow "
+            "today\", \"what happened in 2008\"), a generic web search, opening a URL, or a broad \"what do I know "
+            "about ...\" where a summary is enough and browsing the raw notes yourself would take long. It is never "
+            "a gate before a reply: answer from the context you already have unless more is actually needed."
         ,
         .parameters = {
             .properties =

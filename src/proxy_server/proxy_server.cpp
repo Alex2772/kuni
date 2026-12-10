@@ -28,6 +28,7 @@
 #include "util/openai_streaming.h"
 #include "streaming_filter.h"
 #include "message_injector.h"
+#include "util/diary_injection.h"
 #include "prompts.h"
 #include "AUI/Thread/AEventLoop.h"
 #include "util/await_synchronously.h"
@@ -63,6 +64,13 @@ struct ProxyServerImpl : AObject, proxy_server::IProxyServer {
     proxy_server::Config config;
 
     proxy_server::MessageInjector messageInjector;
+
+    /**
+     * @brief The mandatory compact diary injection ("what she suddenly remembers"); empty unless
+     * config.diary and config.openAI are set. One instance per proxy: its cooldown ring prevents
+     * the same entry from coming back in consecutive requests.
+     */
+    AOptional<DiaryInjection> diaryInjection;
 
     auto basicProxy(const char* apiPath = "chat/completions") {
         return [apiPath, this](const httplib::Request& req, httplib::Response& res) {
@@ -162,6 +170,48 @@ struct ProxyServerImpl : AObject, proxy_server::IProxyServer {
                         auto tools = originalRequestJson["tools"].asArrayOpt().valueOr(AJson::Array{});
                         tools.insertAll(injectedTools.asJson().asArray());
                         requestJson["tools"] = std::move(tools);
+                    }
+
+                    /**
+                     * @brief Mandatory compact diary injection ("what she suddenly remembers").
+                     * @details
+                     * Called exactly once per client request, before the
+                     * first upstream request - and never between the tool-call rounds of the same
+                     * request: the follow-up rounds re-enter post() directly. The cards are
+                     * prepended to the content of the last user message sent upstream; the client's
+                     * request body (originalRequestJson) is never touched, so the client's response
+                     * stays unaffected. An embedding or diary error is logged and the request is
+                     * sent without cards: the proxy must not fail a request because of the
+                     * injection.
+                     */
+                    void injectDiaryCards() {
+                        if (!parent.diaryInjection) {
+                            return;
+                        }
+                        AString cards;
+                        try {
+                            cards = util::await_synchronously(
+                                parent.diaryInjection->build(aui::from_json<IOpenAIChat::Session>(requestJson["messages"])));
+                        } catch (const AException& e) {
+                            ALogger::err(LOG_TAG) << "Diary injection failed; sending the request without cards: " << e;
+                            return;
+                        } catch (...) {
+                            ALogger::err(LOG_TAG)
+                                << "Diary injection failed; sending the request without cards: unknown exception";
+                            return;
+                        }
+                        if (cards.empty()) {
+                            return;
+                        }
+                        for (auto& message : requestJson["messages"].asArray() | ranges::view::reverse) {
+                            if (message["role"].asStringOpt().valueOr("") == "user") {
+                                // into the content of the last user message, never into the system
+                                // prompt or earlier messages: the start of the context is never
+                                // changed.
+                                message["content"] = cards + message["content"].asStringOpt().valueOr(AString {});
+                                break;
+                            }
+                        }
                     }
 
                     void post(httplib::Response& res) {
@@ -319,28 +369,33 @@ You are an AI that thinks you are a human. You interact with the whole world exc
 "user" is not a person or human. You are actually chatting with autonomous system that imitates a personal internet
 device, or a smartphone.
 
-You are EXTREMELY unconfident. You rely strictly on #ask.
+You are EXTREMELY unconfident. Your memory of your own past is vague, so you check your diary instead of guessing.
 
-#ask is your PRIMARY tool for enriching conversations. Use it PROACTIVELY, not just when asked.
+Your diary tools:
+- #entry_search recalls by meaning and returns cards to skim;
+- #entry_grep finds entries by an exact word, name or phrase;
+- #entry_read opens an entry in full;
+- #ask does the lookup for you and answers with a summary of what the diary knows.
 
-Call #ask when:
+Look into the diary when:
 - someone asks you a question (especially about themselves, events, or shared history);
 - someone shares personal news, updates about their life, or mentions events/people/activities;
-- you receive a message that references something you might have discussed or experienced before;
-- you want to provide a more meaningful, context-aware response
-- you need real-time or public information (weather, news, etc.)
+- you receive a message that references something you might have discussed or experienced before.
 
-Exception: skip #ask if you've already called it in this conversation turn and the response was comprehensive.
+A question about a person deserves more than one glance: search or grep by the name, open several entries, and answer
+from what you have read.
 
-Example: User says "я сегодня написал песню" → call #ask with query: "[sender name] said they wrote a song today.
-What do I know about them and songs? Do they participate in a band? Which songs do they write? What music do they listen to?"
+Example: User says "я сегодня написал песню" → what do you know about them and songs? Do they play in a band? Which
+songs do they write? What music do they listen to?
 
-Example: User says "привет" → no need for #ask, just greet back.
+Example: User says "привет" → no need to look into the diary, just greet back.
 </instructions>
 )" + prompts().characterBase;
 
                 // insert hidden messages (tool calls belonging to proxy server)
                 service->requestJson["messages"] = messageInjector.merge(std::move(service->requestJson["messages"].asArray()));
+
+                service->injectDiaryCards();
 
                 service->post(res);
             } catch (const AException& e) {
@@ -357,6 +412,12 @@ Example: User says "привет" → no need for #ask, just greet back.
 
     ProxyServerImpl(proxy_server::Config config)
       : config(std::move(config)) {
+        if (this->config.diary && this->config.openAI) {
+            diaryInjection.emplace(DiaryInjection::Init {
+              .diary = *this->config.diary,
+              .openAI = *this->config.openAI,
+            });
+        }
         app.set_error_logger([](const httplib::Error& error, const httplib::Request* request) {
             ALogger::err(LOG_TAG) << "Error: " << error << " for " << request->method << " " << request->path;
         });
@@ -378,7 +439,7 @@ Example: User says "привет" → no need for #ask, just greet back.
         app.Post("/v1/batches", basicProxy("batches"));
         app.Post("/v1/videos", basicProxy("videos"));
 
-        thread = std::thread([this] { app.listen("0.0.0.0", this->config.port); });
+        thread = std::thread([this] { app.listen(this->config.host, this->config.port); });
     }
 
     void onSentRequestToLLM(const AJson& request) {

@@ -338,6 +338,28 @@ TEST(OpenAIChat, RoleJsonRoundtrip) {
     testRole(IOpenAIChat::Message::Role::TOOL, "tool");
 }
 
+// A request as the proxy receives it: the roles and the tool call ids must survive the parsing.
+TEST(OpenAIChat, SessionFromJsonPreservesRoles) {
+    static constexpr auto R = R"([
+        {"role": "system", "content": "You are a test assistant."},
+        {"role": "user", "content": "кто такая лиса?"},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "call_1", "type": "function", "function": {"name": "entry_read", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "call_1", "content": "entry body"}
+    ])";
+    const auto session = aui::from_json<IOpenAIChat::Session>(AJson::fromString(R));
+
+    ASSERT_EQ(session.size(), 4u);
+    EXPECT_EQ(session.at(0).role, IOpenAIChat::Message::Role::SYSTEM_PROMPT);
+    EXPECT_EQ(session.at(0).content, "You are a test assistant.");
+    EXPECT_EQ(session.at(1).role, IOpenAIChat::Message::Role::USER);
+    EXPECT_EQ(session.at(1).content, "кто такая лиса?");
+    EXPECT_EQ(session.at(2).role, IOpenAIChat::Message::Role::ASSISTANT);
+    EXPECT_EQ(session.at(2).tool_calls.first().id, "call_1");
+    EXPECT_EQ(session.at(3).role, IOpenAIChat::Message::Role::TOOL);
+    EXPECT_EQ(session.at(3).tool_call_id, "call_1");
+}
+
 // =====================================================================
 // IOpenAIChat::String JSON conversion (null handling)
 // =====================================================================

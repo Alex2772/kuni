@@ -1,0 +1,141 @@
+//
+// Tests for the entry_read tool: verbatim entry output plus the usage counter bump.
+//
+
+#include "tools/entry_read.h"
+#include "../OpenAIMock.h"
+#include "../common.h"
+#include "AUI/Thread/AAsyncHolder.h"
+#include "AUI/Thread/AEventLoop.h"
+#include "util/await_synchronously.h"
+
+#include <gmock/gmock.h>
+
+using namespace testing;
+
+namespace {
+
+APath makeDiaryDir(AStringView name) {
+    auto dir = APath("test_data") / AString(name);
+    if (dir.isDirectoryExists()) {
+        dir.removeDirContentsRecursive();
+    } else {
+        dir.makeDirs();
+    }
+    return dir;
+}
+
+void saveEntry(Diary& diary, AString id, AString body, std::valarray<double> embedding = {}) {
+    diary.save(Diary::EntryEx {
+      .id = std::move(id),
+      .metadata = {
+        .embedding = std::move(embedding),
+      },
+      .freeformBody = std::move(body),
+    });
+}
+
+OpenAITools::Ctx ctxFor(OpenAITools& tools, AJson args) {
+    return OpenAITools::Ctx {
+      .tools = tools,
+      .args = std::move(args),
+      .temporaryContext = {},
+      .allToolCalls = {},
+    };
+}
+
+const Diary::EntryEx* findEntry(const Diary& diary, AStringView id) {
+    for (const auto& entry : diary.list()) {
+        if (entry.id == id) {
+            return &entry;
+        }
+    }
+    return nullptr;
+}
+}   // namespace
+
+TEST(EntryReadTest, ToolMetadata) {
+    auto openAI = _new<OpenAIMock>();
+    Diary diary({.diaryDir = makeDiaryDir("entry_read_diary"), .openAI = openAI});
+    auto tool = tools::entryRead(diary);
+
+    EXPECT_EQ(tool.name, "entry_read");
+    EXPECT_FALSE(tool.description.empty());
+    EXPECT_TRUE(tool.parameters.required.contains("id"));
+    EXPECT_TRUE(tool.parameters.properties.contains("id"));
+}
+
+TEST(EntryReadTest, ReturnsVerbatimBodyAndBumpsUsage) {
+    auto openAI = _new<OpenAIMock>();
+    auto diaryDir = makeDiaryDir("entry_read_diary");
+    Diary diary({.diaryDir = diaryDir, .openAI = openAI});
+
+    const AString kBody = "First entry about the river trip.\nSecond line with details.";
+    saveEntry(diary, "1739000001", kBody, std::valarray<double> { 1.0, 0.0, 0.0 });
+    saveEntry(diary, "1739000002", "Another entry about cats.", std::valarray<double> { 0.0, 1.0, 0.0 });
+
+    // reading must not consult the embedding model.
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+
+    auto tool = tools::entryRead(diary);
+    OpenAITools tools {};
+
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"id", "1739000001"} })));
+
+    EXPECT_TRUE(result.contains("<diary_entry id=\"1739000001\">")) << "result = " << result;
+    EXPECT_TRUE(result.contains("</diary_entry>")) << "result = " << result;
+    EXPECT_TRUE(result.contains(kBody)) << "result = " << result;
+    EXPECT_FALSE(result.contains("Another entry about cats")) << "result = " << result;
+
+    // the bump must be persisted.
+    Diary verify({.diaryDir = diaryDir, .openAI = openAI});
+    const auto* readEntry = findEntry(verify, "1739000001");
+    ASSERT_NE(readEntry, nullptr);
+    EXPECT_EQ(readEntry->metadata.usageCount, 1);
+    EXPECT_NE(readEntry->metadata.lastUsed, "never");
+
+    const auto* untouchedEntry = findEntry(verify, "1739000002");
+    ASSERT_NE(untouchedEntry, nullptr);
+    EXPECT_EQ(untouchedEntry->metadata.usageCount, 0);
+}
+
+TEST(EntryReadTest, FindsByFileStemSuffix) {
+    auto openAI = _new<OpenAIMock>();
+    auto diaryDir = makeDiaryDir("entry_read_diary");
+    Diary diary({.diaryDir = diaryDir, .openAI = openAI});
+
+    saveEntry(diary, "1739000001", "Body of the entry.", std::valarray<double> { 1.0, 0.0, 0.0 });
+
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+
+    auto tool = tools::entryRead(diary);
+    OpenAITools tools {};
+
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"id", "1739000001.md"} })));
+
+    EXPECT_TRUE(result.contains("<diary_entry id=\"1739000001\">")) << "result = " << result;
+}
+
+TEST(EntryReadTest, UnknownIdSuggestsClosestEntries) {
+    auto openAI = _new<OpenAIMock>();
+    auto diaryDir = makeDiaryDir("entry_read_diary");
+    Diary diary({.diaryDir = diaryDir, .openAI = openAI});
+
+    saveEntry(diary, "1739000001", "Entry about the river trip.", std::valarray<double> { 1.0, 0.0, 0.0 });
+    saveEntry(diary, "1739000002", "Entry about cats.", std::valarray<double> { 0.0, 1.0, 0.0 });
+
+    // the lookup string is embedded once to rank the nearest entries.
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).WillOnce([](auto&&...) {
+        return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0, 0.0 });
+    });
+
+    auto tool = tools::entryRead(diary);
+    OpenAITools tools {};
+
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"id", "9999999"} })));
+
+    EXPECT_TRUE(result.contains("not found")) << "result = " << result;
+    // hints: both entries are among the closest few.
+    EXPECT_TRUE(result.contains("1739000001")) << "result = " << result;
+    EXPECT_TRUE(result.contains("1739000002")) << "result = " << result;
+}
