@@ -13,6 +13,7 @@
 #include "prompts.h"
 #include "tools/page_common.h"
 #include "util/frontmatter.h"
+#include "util/visible_text.h"
 
 #include <AUI/Common/AByteBuffer.h>
 #include <AUI/IO/AFileInputStream.h>
@@ -288,34 +289,6 @@ AString withoutBrackets(AStringView text) {
     return result;
 }
 
-/**
- * @brief Text with the [[wikilinks]] replaced by their visible part: [[target|alias]] reads as alias, [[target]]
- *       as target.
- * @details
- * The link target is a page name from the glossary, not a claim about the sources; the title and the embedding
- * text are the visible text only.
- */
-AString stripLinks(AStringView text) {
-    AString result;
-    const auto bytes = text.bytes();
-    std::size_t copied = 0;
-    for (auto pos = bytes.find("[["); pos != std::string_view::npos;) {
-        const auto end = bytes.find("]]", pos + 2);
-        if (end == std::string_view::npos) {
-            break;
-        }
-        const auto inner = bytes.substr(pos + 2, end - pos - 2);
-        const auto bar = inner.find('|');
-        const auto target = bar == std::string_view::npos ? inner : inner.substr(0, bar);
-        const auto alias = bar == std::string_view::npos ? inner : inner.substr(bar + 1);
-        result += AString(bytes.substr(copied, pos - copied));
-        result += alias.empty() ? AString(target) : AString(alias);
-        copied = end + 2;
-        pos = bytes.find("[[", copied);
-    }
-    return result + AString(bytes.substr(copied));
-}
-
 // ---------------------------------------------------------------- the answer of one digest
 
 struct DigestAnswer {
@@ -456,7 +429,7 @@ AOptional<DigestAnswer> parseAnswer(AStringView raw) {
         bodyLines << AString(bullet);
         total += length;
     }
-    title = collapseWhitespace(stripLinks(title));
+    title = collapseWhitespace(util::visibleText(title));
     title = AString(util::trimAscii(AStringView(truncateCodepoints(title, TITLE_CAP))));
     return DigestAnswer { .title = std::move(title), .body = bodyLines.join("\n") };
 }
@@ -856,9 +829,9 @@ AFuture<DigestOutcome> buildOne(Ctx& ctx, int level, int n, const AVector<Item>&
     body = page_tools::linkifyPageTitles(body, ctx.pages);
 
     // the vector is computed from what a reader sees: the [[…]] markup stripped
-    AString embeddingText = stripLinks(title);
+    AString embeddingText = util::visibleText(title);
     embeddingText += "\n";
-    embeddingText += stripLinks(body);
+    embeddingText += util::visibleText(body);
     auto embedding = co_await embedText(ctx, std::move(embeddingText));
     if (embedding.size() > 0) {
         ctx.store.store(outcome.id, normalized(std::move(embedding)));
@@ -1260,9 +1233,9 @@ AFuture<BuildResult> build(BuildOptions options, Diary& diary) {
             if (auto stored = ctx.store.load(row.id); stored && stored->wholeText.size() > 0) {
                 vector = std::move(stored->wholeText);
             } else {
-                AString text = stripLinks(row.title);
+                AString text = util::visibleText(row.title);
                 text += "\n";
-                text += stripLinks(row.text);
+                text += util::visibleText(row.text);
                 ALogger::info(LOG_TAG) << "{}: no sidecar from the previous run, embedding now"_format(row.id);
                 vector = co_await embedText(ctx, std::move(text));
                 if (vector.size() == 0) {

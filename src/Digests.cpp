@@ -16,6 +16,7 @@
 #include "AUI/Util/kAUI.h"
 #include "util/cosine_similarity.h"
 #include "util/frontmatter.h"
+#include "util/visible_text.h"
 
 static constexpr auto LOG_TAG = "Digests";
 
@@ -76,48 +77,6 @@ AVector<AString> wikilinkTargets(AStringView text) {
         result << std::move(target);
     }
     return result;
-}
-
-/**
- * @brief Text with the `[[wikilinks]]` replaced by their visible part: `[[target|alias]]` reads as `alias`,
- *        `[[target]]` as `target`; everything else stays verbatim.
- * @details
- * The Python builder titles and embeds its digests by the same rule (`pyramid_build.strip_links`): a link is a
- * reference to a page, not part of what a reader sees.
- */
-AString visibleText(AStringView text) {
-    AString result;
-    const auto bytes = text.bytes();
-    std::size_t copied = 0;
-    for (auto pos = bytes.find("[["); pos != std::string_view::npos;) {
-        const auto end = bytes.find("]]", pos + 2);
-        if (end == std::string_view::npos) {
-            break;
-        }
-        const auto inner = bytes.substr(pos + 2, end - pos - 2);
-        const auto bar = inner.find('|');
-        const auto target = bar == std::string_view::npos ? inner : inner.substr(0, bar);
-        const auto alias = bar == std::string_view::npos ? inner : inner.substr(bar + 1);
-        result += AString(bytes.substr(copied, pos - copied));
-        result += AString(alias.empty() ? target : alias);
-        copied = end + 2;
-        pos = bytes.find("[[", copied);
-    }
-    return result + AString(bytes.substr(copied));
-}
-
-/**
- * @brief True when the line is a heading naming the Sources section (`## Sources`).
- */
-bool isSourcesHeading(AStringView line) {
-    if (line.empty() || line.front() != '#') {
-        return false;
-    }
-    auto heading = line;
-    while (!heading.empty() && (heading.front() == '#' || util::isSpaceAscii(heading.front()))) {
-        heading.remove_prefix(1);
-    }
-    return foldAscii(heading).trim() == "sources";
 }
 
 /**
@@ -189,6 +148,17 @@ const Diary::EntryEx* entryForLink(const Diary& diary, AStringView link) {
 }
 
 }   // namespace
+
+bool Digests::isSourcesHeading(AStringView line) {
+    if (line.empty() || line.front() != '#') {
+        return false;
+    }
+    auto heading = line;
+    while (!heading.empty() && (heading.front() == '#' || util::isSpaceAscii(heading.front()))) {
+        heading.remove_prefix(1);
+    }
+    return foldAscii(heading).trim() == "sources";
+}
 
 AVector<Digests::Source> Digests::classifySources(const Diary& diary, const AVector<Digest>& digests,
                                                   const Digest& digest) {
@@ -296,7 +266,7 @@ AFuture<AVector<Digests::DigestAndRelatedness>> Digests::related(Diary& diary, c
         // same rule the Python builder embeds by), the heading line followed by the digest text; the future is
         // created before the digest is moved into Scored, so its eager start reads the intact digest
         auto relatedness =
-            relatednessOf(diary, digest.id, visibleText(digest.title + "\n" + digest.text), queryVector);
+            relatednessOf(diary, digest.id, util::visibleText(digest.title + "\n" + digest.text), queryVector);
         scored << Scored { .digest = std::move(digest), .relatedness = std::move(relatedness) };
     }
     AVector<DigestAndRelatedness> result;
@@ -427,7 +397,7 @@ AOptional<Digests::Digest> Digests::parseFile(AString fileStem, AStringView text
                 }
                 // the title is the visible text: the builder may write the heading as `# [[Куни]] …`, the link
                 // markup is not part of the title (the same rule as pyramid_build.strip_links)
-                digest.title = visibleText(util::trimAscii(heading));
+                digest.title = util::visibleText(util::trimAscii(heading));
                 const auto textBegin = eol == std::string_view::npos ? textPart.size() : eol + 1;
                 digest.text = AString(util::trimAscii(textPart.substr(textBegin)));
             } else {
@@ -442,7 +412,7 @@ AOptional<Digests::Digest> Digests::parseFile(AString fileStem, AStringView text
         bodyPos = eol + 1;
     }
     if (digest.title.empty()) {
-        digest.title = visibleText(stemTitle);
+        digest.title = util::visibleText(stemTitle);
     }
     if (digest.title.empty()) {
         digest.title = digest.id;

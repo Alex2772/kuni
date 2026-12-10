@@ -19,6 +19,8 @@
 #include "util/diary_piece.h"
 #include "util/fold_case.h"
 #include "util/frontmatter.h"
+#include "util/tokenize.h"
+#include "util/visible_text.h"
 
 #include <range/v3/all.hpp>
 
@@ -31,44 +33,6 @@ using namespace std::chrono_literals;
 static constexpr auto LOG_TAG = "Diary";
 
 namespace {
-
-/**
- * @brief Splits text into a set of lowercase word tokens for lexical matching.
- * @details
- * A "word" is a maximal run of alphanumeric bytes (ASCII letters/digits, or any UTF-8
- * continuation/multi-byte sequence, which covers Cyrillic and other non-ASCII alphabets since
- * those bytes are always > 0x7F and thus not touched as delimiters). Everything else (spaces,
- * punctuation, quotes, etc.) is treated as a separator. Tokens shorter than 2 bytes are dropped
- * as they carry little discriminative power (and are noisy for CJK-less languages).
- */
-ASet<AString> tokenize(AStringView text) {
-    ASet<AString> tokens;
-    const auto lower = text.lowercase();
-    const auto& bytes = lower.bytes();
-    size_t tokenStart = AString::NPOS;
-    auto flush = [&](size_t end) {
-        if (tokenStart == AString::NPOS) {
-            return;
-        }
-        if (end - tokenStart >= 2) {
-            tokens << AString(bytes.substr(tokenStart, end - tokenStart));
-        }
-        tokenStart = AString::NPOS;
-    };
-    for (size_t i = 0; i < bytes.size(); ++i) {
-        const auto c = static_cast<unsigned char>(bytes[i]);
-        const bool isWordByte = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c >= 0x80;
-        if (isWordByte) {
-            if (tokenStart == AString::NPOS) {
-                tokenStart = i;
-            }
-        } else {
-            flush(i);
-        }
-    }
-    flush(bytes.size());
-    return tokens;
-}
 
 /**
  * @brief Computes a normalized lexical overlap score in [0, 1] between query and entry tokens.
@@ -110,7 +74,7 @@ const ASet<AString> QUERY_STOP_WORDS = {
  * @brief The words of a query that name something: its tokens without the stop words.
  */
 ASet<AString> subjectTokens(AStringView query) {
-    const auto all = tokenize(query);
+    const auto all = util::tokenize(query);
     ASet<AString> subjects;
     for (const auto& token : all) {
         if (!QUERY_STOP_WORDS.contains(util::foldCase(token))) {
@@ -489,7 +453,7 @@ AFuture<AVector<Diary::EntryExAndRelatedness>> Diary::query(const AString& query
     auto candidates = co_await this->query(queryEmbedding, overFetchOpts);
 
     for (auto& candidate : candidates) {
-        const auto overlap = lexicalOverlap(queryTokens, tokenize(candidate.entry->freeformBody));
+        const auto overlap = lexicalOverlap(queryTokens, util::tokenize(candidate.entry->freeformBody));
         // blend: embedding similarity stays the dominant signal, lexical overlap boosts entries
         // that literally mention the query's keywords/names (e.g., "Kiriko"), and penalizes (by
         // omission of the boost) those that merely happen to be nearby in embedding space.
@@ -526,8 +490,10 @@ AFuture<double> Diary::entryIsRelated(const std::valarray<double>& context, Entr
         // (exceptions and cancelled coroutines included) by the slot's destructor
         auto slot = co_await mEmbeddingGate->acquire();
         try {
+            // the vector describes what a reader sees: the [[…]] markup stripped (util::visibleText), the same rule
+            // the save path and the digests follow — adding links never invalidates a stored vector
             entry.metadata.embedding = co_await openAI()->embedding({ .config = config().embedding },
-                entry.freeformBody.replaceAll("\t", "  "));
+                util::visibleText(entry.freeformBody).replaceAll("\t", "  "));
             save(entry);
         } catch (const AException& e) {
             // the entry stays without an embedding and is retried on the next query; never fail the whole query.
@@ -583,8 +549,10 @@ AFuture<Diary::EmbedMissingResult> Diary::embedMissing(AVector<AString> ids) {
         // (exceptions and cancelled coroutines included) by the slot's destructor
         auto slot = co_await mEmbeddingGate->acquire();
         try {
+            // the vector describes what a reader sees: the [[…]] markup stripped (util::visibleText), the same rule
+            // the save path and the digests follow — adding links never invalidates a stored vector
             it->metadata.embedding = co_await openAI()->embedding({ .config = config().embedding },
-                it->freeformBody.replaceAll("\t", "  "));
+                util::visibleText(it->freeformBody).replaceAll("\t", "  "));
             save(*it);
             co_return true;
         } catch (const AException& e) {
@@ -913,7 +881,8 @@ AFuture<> Diary::sleepingConsolidation() {
                 return asValue;
             }();
             if (target.metadata.embedding.size() == 0) {
-                target.metadata.embedding = co_await openAI()->embedding({ .config = config().embedding }, target.freeformBody);
+                target.metadata.embedding = co_await openAI()->embedding({ .config = config().embedding },
+                    util::visibleText(target.freeformBody));
             }
             tryAgain:
             AVector<EntryExAndRelatedness> results;
