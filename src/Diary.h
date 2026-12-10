@@ -1,5 +1,6 @@
 #pragma once
 
+#include "AUI/Common/AMap.h"
 #include "AUI/Common/AObject.h"
 #include "AUI/Common/AOptional.h"
 #include "AUI/IO/APath.h"
@@ -466,22 +467,19 @@ public:
      * Digests cite their sources as note names (see {@link Digests}); the digest tools resolve a name over the
      * already parsed cache, without a second scan of the folder. An entry with no file name yet is matched by
      * its id. Exact match first; when none, the lookup repeats case- and whitespace-tolerantly
-     * ({@link foldedNoteName}), the way Obsidian would resolve the link.
+     * ({@link foldedNoteName}), the way Obsidian would resolve the link. Both passes answer from the name index
+     * ({@link NameIndex}) instead of scanning the listing per link.
      * @return pointer into the cached listing, valid while this Diary is alive; null when no entry carries
      *         this name.
      */
     [[nodiscard]]
     const EntryEx* entryByNoteName(AStringView noteName) const {
-        for (const auto& entry : list()) {
-            if (entry.fileStemOrId() == noteName) {
-                return &entry;
-            }
+        const auto& index = *mNameIndex;
+        if (auto it = index.byExactName.find(AString(noteName)); it != index.byExactName.end()) {
+            return it->second;
         }
-        const auto folded = foldedNoteName(noteName);
-        for (const auto& entry : list()) {
-            if (foldedNoteName(entry.fileStemOrId()) == folded) {
-                return &entry;
-            }
+        if (auto it = index.byFoldedName.find(foldedNoteName(noteName)); it != index.byFoldedName.end()) {
+            return it->second;
         }
         return nullptr;
     }
@@ -489,7 +487,12 @@ public:
     /**
      * @brief Invalidate the cached diary so that it will be reloaded on next access.
      */
-    void reload() { ALOG_TRACE("Diary") << "reload"; mCachedDiary.reset(); }
+    void reload() {
+        ALOG_TRACE("Diary") << "reload";
+        mCachedDiary.reset();
+        // the index held pointers into the old listing
+        mNameIndex.reset();
+    }
 
 
     /**
@@ -631,6 +634,31 @@ private:
      * @brief Lazily cached list of parsed diary entries.
      */
     aui::lazy<std::list<EntryEx>> mCachedDiary = [this] { return parseAndRead(); };
+
+    /**
+     * @brief An index of the cached listing by note name: exact note names in {@link NameIndex::byExactName}, the
+     *       folded forms ({@link foldedNoteName}) in {@link NameIndex::byFoldedName}.
+     * @details
+     * The digest tools resolve every [[wikilink]] of a note against the listing; a linear scan per link over tens
+     * of thousands of entries (two scans when the exact match fails) made an overview over 50 digests pay seconds
+     * (see DiaryNameIndexPerf). {@link entryByNoteName} answers from here; the first entry wins on a duplicated
+     * name, the way the linear scan answered. The index lives exactly as long as {@link mCachedDiary}: it is
+     * built lazily on the first use and reset wherever the cached listing is reset or mutated.
+     */
+    struct NameIndex {
+        AMap<AString, const EntryEx*> byExactName;
+        AMap<AString, const EntryEx*> byFoldedName;
+    };
+
+    /**
+     * @brief The name index of the cached listing, built lazily on the first use (see {@link NameIndex}).
+     */
+    aui::lazy<NameIndex> mNameIndex = [this] { return buildNameIndex(*mCachedDiary); };
+
+    /**
+     * @brief Builds a name index over the given listing (see {@link NameIndex}).
+     */
+    static NameIndex buildNameIndex(const std::list<EntryEx>& listing);
 
 
     /**

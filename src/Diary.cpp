@@ -381,6 +381,17 @@ AVector<Diary::Entry> Diary::read(const APath& diaryDir) {
         | ranges::to_vector;
 }
 
+Diary::NameIndex Diary::buildNameIndex(const std::list<EntryEx>& listing) {
+    NameIndex index;
+    for (const auto& entry : listing) {
+        const auto name = entry.fileStemOrId();
+        // first wins on a duplicated name, the way the linear scan answered
+        index.byExactName.emplace(name, &entry);
+        index.byFoldedName.emplace(foldedNoteName(name), &entry);
+    }
+    return index;
+}
+
 std::list<Diary::EntryEx> Diary::parseAndRead() {
     const auto startTime = std::chrono::high_resolution_clock::now();
 
@@ -640,6 +651,8 @@ std::list<Diary::EntryEx> Diary::parse(AVector<Entry> diary) {
 void Diary::unload(std::list<EntryEx>::const_iterator it) {
     ALOG_TRACE(LOG_TAG) << "Diary::unload: " << it->id;
     save(*it);
+    // the index holds pointers into the cached listing: the erasure invalidates it
+    mNameIndex.reset();
     mCachedDiary->erase(it);
 }
 
@@ -847,6 +860,8 @@ AFuture<> Diary::sleepingConsolidation() {
                 return a.id > b.id; // recent first, old last
             })
             | ranges::to<std::list<EntryEx>>;
+        // the index held pointers into the old listing
+        mNameIndex.reset();
 
         auto id = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
         const auto count = mCachedDiary->size();
@@ -878,6 +893,7 @@ AFuture<> Diary::sleepingConsolidation() {
                     // and mix them together.
                     auto entry = mCachedDiary->begin();
                     auto asValue = std::move(*entry);
+                    mNameIndex.reset();   // the index held pointers into the cached listing
                     mCachedDiary->erase(entry);
                     return asValue;
                 }
@@ -892,6 +908,7 @@ AFuture<> Diary::sleepingConsolidation() {
                     entry++;
                 }
                 auto asValue = std::move(*entry);
+                mNameIndex.reset();   // the index held pointers into the cached listing
                 mCachedDiary->erase(entry);
                 return asValue;
             }();
@@ -931,6 +948,7 @@ AFuture<> Diary::sleepingConsolidation() {
                     if (entry.entry->metadata.confidence < 0.9999999f) {
                         fileNamesToRemove << entry.entry->fileStemOrId();
                     }
+                    mNameIndex.reset();   // the index held pointers into the cached listing
                     mCachedDiary->erase(entry.entry);
                 }
                 return body;
