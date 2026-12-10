@@ -435,12 +435,12 @@ inline AVector<LinkifyCandidate> linkifyCandidates(const AVector<Pages::Page>& p
  * @details
  * The candidates are the pages' titles and aliases (an alias that more than one page claims is skipped: ambiguous).
  * A candidate matches where it stands as whole words — the neighbours are not letters, digits, `_` or `@` (Cyrillic
- * included; `@` is part of a word, so `@MrLargha` does not match an alias `MrLargha`) — and exactly as the page
+ * included; `@` is part of a word, so `@FoxRunner` does not match an alias `FoxRunner`) — and exactly as the page
  * spells it, longest candidates first, so a multi-word title wins over a word of it. Nothing inside an existing
  * `[[…]]` is touched, so the links the model wrote itself (including those to notes that have no page yet) stay as
  * they are, and a second run changes nothing: idempotent. A title becomes `[[Title]]`, an alias
  * `[[Title|alias]]`. Declension is deliberately not handled here (a later step, decided by a measurement):
- * `Степан` matches, `Степана` does not.
+ * `Пётр` matches, `Петра` does not.
  */
 inline AString linkifyPageTitles(AStringView note, const AVector<Pages::Page>& pages) {
     if (pages.empty()) {

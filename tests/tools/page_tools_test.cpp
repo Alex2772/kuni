@@ -266,10 +266,10 @@ TEST(LinkifyPageTitlesTest, LongestCandidateWins) {
 }
 
 TEST(LinkifyPageTitlesTest, AtSignIsPartOfAWord) {
-    AVector<Pages::Page> pages { Pages::Page { .title = "Незнакомец", .aliases = AStringVector { "MrLargha" } } };
+    AVector<Pages::Page> pages { Pages::Page { .title = "Незнакомец", .aliases = AStringVector { "FoxRunner" } } };
     // an @handle is not a mention of the alias behind it
-    auto text = page_tools::linkifyPageTitles("писал @MrLargha и MrLargha лично", pages);
-    EXPECT_EQ(text, "писал @MrLargha и [[Незнакомец|MrLargha]] лично") << text;
+    auto text = page_tools::linkifyPageTitles("писал @FoxRunner и FoxRunner лично", pages);
+    EXPECT_EQ(text, "писал @FoxRunner и [[Незнакомец|FoxRunner]] лично") << text;
 }
 
 TEST(LinkifyPageTitlesTest, AmbiguousAliasSkipped) {
