@@ -4,6 +4,7 @@
 
 #include "tools/page_find.h"
 #include "tools/page_read.h"
+#include "tools/page_common.h"
 
 #include "OpenAIMock.h"
 #include "../common.h"
@@ -226,4 +227,79 @@ TEST(PageReadTest, OpensByAliasAndFileName) {
 
     auto byFileName = f.run(tool, AJson::Object { { "title", "Лиса.md" } });
     EXPECT_FALSE(byFileName.contains("not found")) << byFileName;
+}
+
+// =====================================================================
+// linkifyPageTitles: every occurrence of an existing page's name becomes a link, in code
+// =====================================================================
+
+namespace {
+
+AVector<Pages::Page> castOfPages() {
+    // the tree's fictional cast
+    return {
+      Pages::Page { .title = "Лиса", .id = 123456789, .aliases = AStringVector { "Пётр Смирнов", "FoxRunner" } },
+      Pages::Page { .title = "Белка Хитрюга", .aliases = AStringVector { "белка" } },
+      Pages::Page { .title = "Проект Куни", .aliases = AStringVector { "куня-проект", "KP" } },
+    };
+}
+
+}   // namespace
+
+TEST(LinkifyPageTitlesTest, TitleAndAliasWrapped) {
+    auto text = page_tools::linkifyPageTitles(
+      "Лиса гуляла, а Пётр Смирнов заходил в чат и FoxRunner писал в личку.", castOfPages());
+    EXPECT_EQ(text, "[[Лиса]] гуляла, а [[Лиса|Пётр Смирнов]] заходил в чат и [[Лиса|FoxRunner]] писал в личку.")
+      << text;
+}
+
+TEST(LinkifyPageTitlesTest, WordBoundaries) {
+    // a title inside a longer word is not a mention: neither Cyrillic inflection nor Latin compounds
+    auto text = page_tools::linkifyPageTitles("Лисаведение изучает лису; FoxRunner2024 — ник.", castOfPages());
+    EXPECT_EQ(text, "Лисаведение изучает лису; FoxRunner2024 — ник.") << text;
+}
+
+TEST(LinkifyPageTitlesTest, LongestCandidateWins) {
+    // "Белка" alone is no candidate, but even if it were one, the multi-word title would win
+    auto text = page_tools::linkifyPageTitles("Белка Хитрюга опять утащила корм.", castOfPages());
+    EXPECT_EQ(text, "[[Белка Хитрюга]] опять утащила корм.") << text;
+}
+
+TEST(LinkifyPageTitlesTest, AtSignIsPartOfAWord) {
+    AVector<Pages::Page> pages { Pages::Page { .title = "Незнакомец", .aliases = AStringVector { "MrLargha" } } };
+    // an @handle is not a mention of the alias behind it
+    auto text = page_tools::linkifyPageTitles("писал @MrLargha и MrLargha лично", pages);
+    EXPECT_EQ(text, "писал @MrLargha и [[Незнакомец|MrLargha]] лично") << text;
+}
+
+TEST(LinkifyPageTitlesTest, AmbiguousAliasSkipped) {
+    AVector<Pages::Page> pages {
+      Pages::Page { .title = "Лиса", .aliases = AStringVector { "Хитрюга" } },
+      Pages::Page { .title = "Белка", .aliases = AStringVector { "Хитрюга" } },
+    };
+    // two pages claim the alias: linking it would choose for the reader
+    auto text = page_tools::linkifyPageTitles("Хитрюга опять без обеда.", pages);
+    EXPECT_EQ(text, "Хитрюга опять без обеда.") << text;
+}
+
+TEST(LinkifyPageTitlesTest, ExistingLinksUntouched) {
+    // bare and pipe form, plus a link to a note that names no page at all
+    auto text = page_tools::linkifyPageTitles("[[Лиса]] и [[Лиса|Пётр Смирнов]] и [[2026-04-16 12-00-00 Старая запись]]",
+                                              castOfPages());
+    EXPECT_EQ(text, "[[Лиса]] и [[Лиса|Пётр Смирнов]] и [[2026-04-16 12-00-00 Старая запись]]") << text;
+}
+
+TEST(LinkifyPageTitlesTest, Idempotent) {
+    const AString once =
+      page_tools::linkifyPageTitles("Лиса и Белка Хитрюга снова вместе.", castOfPages());
+    const AString twice = page_tools::linkifyPageTitles(once, castOfPages());
+    EXPECT_EQ(once, "[[Лиса]] и [[Белка Хитрюга]] снова вместе.") << once;
+    EXPECT_EQ(twice, once) << twice;
+}
+
+TEST(LinkifyPageTitlesTest, ShortTitleSkipped) {
+    AVector<Pages::Page> pages { Pages::Page { .title = "Ян" } };
+    // a title shorter than 3 codepoints would link half of the dictionary
+    auto text = page_tools::linkifyPageTitles("Ян и Январь провели вместе.", pages);
+    EXPECT_EQ(text, "Ян и Январь провели вместе.") << text;
 }

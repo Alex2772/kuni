@@ -3,12 +3,14 @@
 #include <Diary.h>
 #include <Pages.h>
 
+#include <AUI/Common/AMap.h>
 #include <AUI/Common/ASet.h>
 
 #include <algorithm>
 #include <range/v3/range/conversion.hpp>
 #include <range/v3/view/filter.hpp>
 #include <range/v3/view/take.hpp>
+#include <string_view>
 
 #include "entry_common.h"
 #include "util/frontmatter.h"
@@ -270,6 +272,222 @@ inline AVector<PageLink> outgoingLinks(const Pages& pages, AStringView note) {
         }
     }
     return result;
+}
+
+/**
+ * @brief A UTF-8 codepoint decoded at byte offset `i`; zero when `i` is past the end or mid-sequence (the callers
+ *       always position on a lead byte).
+ */
+inline char32_t decodeCodepoint(std::string_view s, std::size_t i) {
+    if (i >= s.size()) {
+        return 0;
+    }
+    const auto lead = static_cast<unsigned char>(s[i]);
+    char32_t codepoint;
+    std::size_t extra;
+    if (lead < 0x80) {
+        return lead;
+    } else if ((lead & 0xE0) == 0xC0) {
+        codepoint = lead & 0x1F;
+        extra = 1;
+    } else if ((lead & 0xF0) == 0xE0) {
+        codepoint = lead & 0x0F;
+        extra = 2;
+    } else if ((lead & 0xF8) == 0xF0) {
+        codepoint = lead & 0x07;
+        extra = 3;
+    } else {
+        return 0;
+    }
+    if (i + extra >= s.size()) {
+        return 0;
+    }
+    for (std::size_t j = 1; j <= extra; ++j) {
+        const auto cont = static_cast<unsigned char>(s[i + j]);
+        if ((cont & 0xC0) != 0x80) {
+            return 0;
+        }
+        codepoint = (codepoint << 6) | (cont & 0x3F);
+    }
+    return codepoint;
+}
+
+/**
+ * @brief The codepoint that ends right before byte offset `i`; zero when `i` is 0 or the bytes before are broken.
+ */
+inline char32_t codepointBefore(std::string_view s, std::size_t i) {
+    if (i == 0) {
+        return 0;
+    }
+    auto start = i - 1;
+    while (start > 0 && (static_cast<unsigned char>(s[start]) & 0xC0) == 0x80) {
+        --start;
+    }
+    return decodeCodepoint(s, start);
+}
+
+/**
+ * @brief True when the codepoint continues a word for whole-word name matching: a letter or a digit, `_` or `@`.
+ * @details
+ * ASCII is checked by class; every Cyrillic codepoint counts as a letter (that is the alphabet the vault speaks);
+ * other non-ASCII characters (dashes, quotes, emoji) break the word.
+ */
+inline bool isWordCodepoint(char32_t codepoint) {
+    if (codepoint >= 0x400 && codepoint <= 0x4FF) {   // А-я, Ё, ё and the rest of the Cyrillic block
+        return true;
+    }
+    return (codepoint >= 'a' && codepoint <= 'z') || (codepoint >= 'A' && codepoint <= 'Z') ||
+           (codepoint >= '0' && codepoint <= '9') || codepoint == '_' || codepoint == '@';
+}
+
+/**
+ * @brief Codepoints of a UTF-8 string.
+ */
+inline std::size_t lengthInCodepoints(std::string_view s) {
+    std::size_t count = 0;
+    for (const auto c : s) {
+        count += (static_cast<unsigned char>(c) & 0xC0) != 0x80;
+    }
+    return count;
+}
+
+/**
+ * @brief One candidate of {@link linkifyPageTitles}: a name that may stand in a text and the link it becomes.
+ */
+struct LinkifyCandidate {
+    /**
+     * @brief The name exactly as it must stand in the text (case-sensitive).
+     */
+    AString name;
+
+    /**
+     * @brief The replacement: `[[Title]]` for a title, `[[Title|alias]]` for an alias.
+     */
+    AString link;
+
+    /**
+     * @brief Codepoints of {@link name}; the candidates are tried longest first.
+     */
+    std::size_t length = 0;
+
+    /**
+     * @brief False for a page title, true for an alias (titles win among candidates of the same length).
+     */
+    bool isAlias = false;
+};
+
+/**
+ * @brief The linkify candidates of a pages listing: every title and every unambiguous alias, longest first.
+ */
+inline AVector<LinkifyCandidate> linkifyCandidates(const AVector<Pages::Page>& pages) {
+    AMap<AString, int> aliasClaims;   // folded alias -> how many pages claim it
+    for (const auto& page : pages) {
+        ASet<AString> seen;
+        for (const auto& alias : page.aliases) {
+            const auto folded = foldName(alias);
+            if (folded.empty() || !seen.insert(folded).second) {
+                continue;
+            }
+            ++aliasClaims[folded];
+        }
+    }
+    AVector<LinkifyCandidate> candidates;
+    const auto push = [&](AStringView name, AString&& link, bool isAlias) {
+        if (lengthInCodepoints(name) < 3) {
+            return;   // a name this short would link half of the dictionary
+        }
+        candidates << LinkifyCandidate { .name = AString(name),
+                                         .link = std::move(link),
+                                         .length = lengthInCodepoints(name),
+                                         .isAlias = isAlias };
+    };
+    for (const auto& page : pages) {
+        if (!page.title.empty()) {
+            push(page.title, "[[{}]]"_format(page.title), false);
+        }
+        ASet<AString> seen;
+        for (const auto& alias : page.aliases) {
+            if (alias.trim() == page.title.trim()) {
+                continue;   // [[T|T]] is just [[T]]; the title candidate covers it
+            }
+            const auto folded = foldName(alias);
+            if (folded.empty() || !seen.insert(folded).second) {
+                continue;
+            }
+            if (aliasClaims[folded] > 1) {
+                continue;   // two pages claim this alias: linking it would choose for the reader
+            }
+            push(alias, "[[{}|{}]]"_format(page.title, alias), true);
+        }
+    }
+    std::stable_sort(candidates.begin(), candidates.end(), [](const LinkifyCandidate& a, const LinkifyCandidate& b) {
+        if (a.length != b.length) {
+            return a.length > b.length;   // a multi-word title wins over a word of it
+        }
+        return a.isAlias < b.isAlias;
+    });
+    return candidates;
+}
+
+/**
+ * @brief Every occurrence of an existing page's name in the note becomes a `[[wikilink]]` — in code, so the links
+ *       of a saved note never depend on the model alone.
+ * @details
+ * The candidates are the pages' titles and aliases (an alias that more than one page claims is skipped: ambiguous).
+ * A candidate matches where it stands as whole words — the neighbours are not letters, digits, `_` or `@` (Cyrillic
+ * included; `@` is part of a word, so `@MrLargha` does not match an alias `MrLargha`) — and exactly as the page
+ * spells it, longest candidates first, so a multi-word title wins over a word of it. Nothing inside an existing
+ * `[[…]]` is touched, so the links the model wrote itself (including those to notes that have no page yet) stay as
+ * they are, and a second run changes nothing: idempotent. A title becomes `[[Title]]`, an alias
+ * `[[Title|alias]]`. Declension is deliberately not handled here (a later step, decided by a measurement):
+ * `Степан` matches, `Степана` does not.
+ */
+inline AString linkifyPageTitles(AStringView note, const AVector<Pages::Page>& pages) {
+    if (pages.empty()) {
+        return AString(note);
+    }
+    const auto candidates = linkifyCandidates(pages);
+    AString result;
+    const auto bytes = AStringView(note).bytes();
+    std::size_t copied = 0;
+    std::size_t pos = 0;
+    bool inLink = false;
+    while (pos < bytes.size()) {
+        if (!inLink && pos + 2 <= bytes.size() && bytes.substr(pos, 2) == "[[") {
+            inLink = true;   // the model's own links stay as they are
+            pos += 2;
+            continue;
+        }
+        if (inLink && pos + 2 <= bytes.size() && bytes.substr(pos, 2) == "]]") {
+            inLink = false;
+            pos += 2;
+            continue;
+        }
+        bool matched = false;
+        if (!inLink) {
+            for (const auto& candidate : candidates) {
+                const auto end = pos + candidate.name.size();
+                if (end > bytes.size() || bytes.compare(pos, candidate.name.size(), candidate.name) != 0) {
+                    continue;
+                }
+                if (pos > 0 && isWordCodepoint(codepointBefore(bytes, pos))) {
+                    continue;
+                }
+                if (end < bytes.size() && isWordCodepoint(decodeCodepoint(bytes, end))) {
+                    continue;
+                }
+                result += AString(bytes.substr(copied, pos - copied));
+                result += candidate.link;
+                copied = pos = end;
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) {
+            pos += 1;
+        }
+    }
+    return result + AString(bytes.substr(copied));
 }
 
 /**
