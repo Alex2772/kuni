@@ -1,4 +1,5 @@
 #include "App.h"
+#include "DiaryLinkify.h"
 #include "IPlugin.h"
 #include "PyramidBuild.h"
 
@@ -239,6 +240,90 @@ static int pyramidBuildCmd(AStringVector args) {
     }
 }
 
+/**
+ * @brief "diary-linkify" mode: the save-time linking applied to the notes that already exist, in place.
+ * @details
+ * Entries are the default scope; `--digests` adds the text part of the digest notes and `--pages` the page bodies
+ * below their header lines (the flags combine). Dry run by default: the run reports and writes nothing until
+ * `--apply` is given. The report also carries the declension measurement — per page, the words that start with the
+ * page's title or an alias minus its last one or two letters and are not the name itself: what the exact matching
+ * the linking performs misses, to decide on stem matching by numbers first.
+ */
+static int diaryLinkifyCmd(AStringVector args) {
+    diary_linkify::Options options { .diaryDir = "data/diary" };
+    for (size_t i = 0; i < args.size(); ++i) {
+        if (args[i] == "--digests") {
+            options.digests = true;
+        } else if (args[i] == "--pages") {
+            options.pages = true;
+        } else if (args[i] == "--apply") {
+            options.apply = true;
+        } else {
+            std::cerr << "unknown option: " << args[i].toStdString() << "\n"
+                      << "usage: kuni diary-linkify [--digests] [--pages] [--apply]" << std::endl;
+            return 2;
+        }
+    }
+    try {
+        const auto report = diary_linkify::run(options);
+        std::cout << (options.apply ? "applied" : "dry run: nothing written; pass --apply to write") << "\n";
+        const auto verb = options.apply ? "changed" : "would change";
+        std::cout << "entries: {} scanned, {} {}"_format(report.scanned, report.changed, verb) << "\n";
+        if (options.digests) {
+            std::cout << "digests: {} scanned, {} {}"_format(report.scannedDigests, report.changedDigests, verb)
+                      << "\n";
+        }
+        if (options.pages) {
+            std::cout << "pages: {} scanned, {} {}"_format(report.scannedPages, report.changedPages, verb) << "\n";
+        }
+        std::cout << "links to add: {}\n"_format(report.links);
+
+        auto byLinks = report.pageStats;
+        std::stable_sort(byLinks.begin(), byLinks.end(),
+                         [](const auto& a, const auto& b) { return a.links > b.links; });
+        std::cout << "top pages:\n";
+        std::size_t shown = 0;
+        for (const auto& stat : byLinks) {
+            if (stat.links == 0 || shown >= 30) {
+                break;
+            }
+            const auto aliases =
+              stat.aliases.empty() ? AString {} : " ({})"_format(stat.aliases.join(", "));
+            std::cout << "  {}. [[{}]]{}: {}\n"_format(++shown, stat.title, aliases, stat.links);
+        }
+        if (shown == 0) {
+            std::cout << "  none\n";
+        }
+
+        auto byDeclensions = report.pageStats;
+        std::stable_sort(byDeclensions.begin(), byDeclensions.end(),
+                         [](const auto& a, const auto& b) { return a.declensions > b.declensions; });
+        std::cout << "declension top 30 (a word starting with the title/alias minus its last 1-2 letters, at least"
+                     " 3 letters long — what the exact matching misses):\n";
+        shown = 0;
+        for (const auto& stat : byDeclensions) {
+            if (stat.declensions == 0 || shown >= 30) {
+                break;
+            }
+            AString forms;
+            for (const auto& [form, count] : stat.topForms) {
+                if (!forms.empty()) {
+                    forms += ", ";
+                }
+                forms += "{} {}"_format(form, count);
+            }
+            std::cout << "  {}. {}: {} form(s): {}\n"_format(++shown, stat.title, stat.declensions, forms);
+        }
+        if (shown == 0) {
+            std::cout << "  none\n";
+        }
+        return 0;
+    } catch (const AException& e) {
+        std::cerr << "diary-linkify failed: " << e.getMessage().toStdString() << std::endl;
+        return 1;
+    }
+}
+
 AUI_ENTRY {
     config();   // load config
     if (auto it = std::find(args.begin(), args.end(), "database-query"); it != args.end()) {
@@ -253,6 +338,9 @@ AUI_ENTRY {
     }
     if (auto it = std::find(args.begin(), args.end(), "pyramid-build"); it != args.end()) {
         return pyramidBuildCmd({ it + 1, args.end() });
+    }
+    if (auto it = std::find(args.begin(), args.end(), "diary-linkify"); it != args.end()) {
+        return diaryLinkifyCmd({ it + 1, args.end() });
     }
     if (args.contains("--debug")) {
         ALogger::info(LOG_TAG) << "--debug mode enabled; service is not running";

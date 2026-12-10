@@ -156,6 +156,14 @@ public:
     }
 
     /**
+     * @brief True when the line is a heading naming the Sources section (`## Sources`) — the convention the builder
+     *       writes the sources of a digest under. Also used by `kuni diary-linkify`, which must leave that section
+     *       untouched.
+     */
+    [[nodiscard]]
+    static bool isSourcesHeading(AStringView line);
+
+    /**
      * @brief True when the name has the shape of an entry note name (`YYYY-MM-DD HH-MM-SS <title>`, or a digits-only
      *       legacy id), so a dangling link to it is a missing entry source, not an entity link.
      */
