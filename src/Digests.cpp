@@ -147,7 +147,8 @@ int levelFromSources(const AStringVector& sources) {
  * offline tool is noticed right away. The nanosecond part matters when a note lands within the same wall-clock
  * second as the previous read: the second-resolution field alone would miss the change until the TTL expires. A
  * missing folder keys as zero, exactly as APath::stat() reports it. APath::stat() is private in AUI (its public
- * fileModifyTime() is second-resolution only), so POSIX stat() is called directly here.
+ * fileModifyTime() is second-resolution only), so POSIX stat() is called directly here (the nanosecond field is
+ * st_mtim on Linux, st_mtimespec on Apple).
  */
 std::int64_t digestsDirMtimeKey(const APath& dir) {
 #if AUI_PLATFORM_WIN
@@ -157,7 +158,12 @@ std::int64_t digestsDirMtimeKey(const APath& dir) {
     if (::stat(dir.toStdString().c_str(), &s) != 0) {
         return 0;
     }
-    return static_cast<std::int64_t>(s.st_mtim.tv_sec) * 1'000'000'000 + static_cast<std::int64_t>(s.st_mtim.tv_nsec);
+#if defined(__APPLE__)
+    const auto& mtime = s.st_mtimespec;
+#else
+    const auto& mtime = s.st_mtim;
+#endif
+    return static_cast<std::int64_t>(mtime.tv_sec) * 1'000'000'000 + static_cast<std::int64_t>(mtime.tv_nsec);
 #endif
 }
 
