@@ -102,6 +102,31 @@ Two more kinds of notes live in the same vault, both written outside the diary e
 The model reaches all of it through tools that hand over the raw notes — `entry_search`, `entry_read`, `entry_grep`,
 `page_find`, `page_read`, `digest_overview`, `digest_read` — next to the summarising `ask`.
 
+### Links
+
+The `[[wikilinks]]` of a note never depend on the model alone. When a piece is saved — a diary entry, a page, a
+digest the pyramid builder has written — code first normalizes the links the model wrote itself against the existing
+pages (`page_tools::normalizeLinks`: the title canonicalized up to case and spacing, an alias becomes
+`[[<title>|<alias as written>]]`), and then wraps every bare occurrence of an existing page's title or unambiguous
+alias into a link (`page_tools::linkifyPageTitles`): whole words, exactly as the page spells them, longest name
+first, nothing inside an existing `[[…]]` touched, and a page does not link itself in its own body. Header lines are
+never prose: an entry's `Users:` line and a page's `Page:` / `ID:` / `Aliases:` lines stay bare.
+
+Embeddings are computed from the visible text (`util::visibleText` — `[[target|alias]]` reads as `alias`,
+`[[target]]` as `target`; the same rule the digests follow), so adding links never invalidates a stored vector and a
+linkified old note needs no re-embedding.
+
+Notes written before that rule are migrated in place by `kuni diary-linkify [--digests] [--pages] [--apply]`: the
+same two functions run over the vault — entries by default, `--digests` adds the text part of the digest notes,
+`--pages` the page bodies below their header lines (the flags combine). Dry run by default: it reports and writes
+nothing until `--apply`. The headers (frontmatter, a digest's title heading and `## Sources` section, a page's
+`# <title>` line) stay byte for byte, the newline style survives, and a second `--apply` changes nothing. The run
+also prints the declension measurement: per page, the words that start with the title or an alias minus its last one
+or two letters (a stem of at least three codepoints) and are not the name itself — what the exact matching misses,
+to decide on stem matching by numbers first.
+
+Declension is deliberately not handled yet: names match in exact forms only («Пётр» matches, «Петра» does not).
+
 ## Sleeping
 
 Kuni requires sleep, as a human does. It restructures received information, compresses it, finds contradictions and
