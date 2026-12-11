@@ -494,14 +494,6 @@ public:
         mNameIndex.reset();
     }
 
-
-    /**
-     * @brief Performs "maintenance" of the diary contents.
-     * @details
-     * Like person's sleeping
-     */
-    AFuture<> sleepingConsolidation();
-
     /**
      * @brief At most this many embedding requests the lazy embedding path keeps in flight at once.
      * @details

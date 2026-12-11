@@ -13,7 +13,6 @@ struct Prompts {
     AString stickerToText;
     AString antiRepeatPrompt;
     AString diarySave;
-    AString sleepConsolidator;
     AString pyramidBuild;
     AString pyramidBuildHigher;
     AString recordAudioSpeech;
