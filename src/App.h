@@ -82,7 +82,7 @@ static AFuture<AString> deepsleepImpl() {
     const auto timeToSleep = std::chrono::minutes(std::uniform_int_distribution(120, 360)(gRandomEngine));
     ALogger::info("App") << "Deepsleep: " << "{:%R}"_format(timeToSleep);
     co_await AThread::asyncSleep(timeToSleep);
-    co_return "Success.\n\nYou have been sleeping for {} minutes. Current time: "_format(timeToSleep.count(), std::chrono::system_clock::now());
+    co_return "Success.\n\nYou have been sleeping for {} minutes. Current time: {} UTC"_format(timeToSleep.count(), std::chrono::system_clock::now());
 }
 
 class App : public AppBase {
