@@ -95,9 +95,10 @@ Two more kinds of notes live in the same vault, both written outside the diary e
   without the markup. The pyramid is built by the binary itself: `kuni pyramid-build` clusters the entries
   (deterministically, groups of about six) and writes one digest per cluster, level by level, through the diary LLM
   endpoint — every occurrence of an existing page's title in a digest is linked in code, so the links never depend on
-  the model alone. It is still a cache, rebuildable from the entries: a run keeps the digests already in the output
-  folder and builds what is missing (incremental maintenance during sleep is planned, not implemented yet); the
-  application otherwise only reads it. The command is made for unattended runs: `--llm <base url>` and
+  the model alone. It is still a cache, rebuildable from the entries: a full run (`kuni pyramid-build`) keeps the
+  digests already in the output folder and builds what is missing, and a running instance is maintained
+  incrementally — every night the sleep builds only what the existing digests do not cover yet (see
+  **Sleeping**); the application otherwise only reads it. The command is made for unattended runs: `--llm <base url>` and
   `--model <model>` override the chat endpoint of this run only (the config is never written, the configured
   bearer key stays), and `--abort-after <n>` stops launching new digests once `n` completed digests in a row have
   failed — no success among the last `n` outcomes — so an endpoint that went away does not burn the whole budget;
@@ -158,10 +159,23 @@ Kuni requires sleep, as a human does — but the sleeping phase does not rewrite
 an entry is written once (at a context dump) and code never rewrites it. Rewriting memory with an LLM compounds
 error and drifts the facts.
 
-The compressing-and-reflecting work that sleep was supposed to do is taken over by the digest pyramid: `kuni
-pyramid-build` summarises clusters of entries into digest notes, level by level. The pyramid is a cache, not
-memory — rebuildable from the entries at any time. Incremental maintenance of the pyramid during sleep is planned,
-not implemented yet: every run builds what the output folder lacks.
+The compressing-and-reflecting work that sleep was supposed to do is taken over by the digest pyramid, and the
+sleep itself runs the maintenance: while Kuni sleeps, the nightly consolidator
+(`pyramid::buildIncremental`) builds what the digests folder does not cover yet. It has no time budget of its own
+and runs next to the sleep for as long as it takes: when she is due to wake and the consolidation is still going,
+the sleep is extended until it is done (`sleep.extended` in the journal); when it finishes early, she sleeps on
+idle until the drawn minutes are over — the sleep is never shortened.
+
+The nightly build picks the same way the old sleeping consolidation did: a seed entry — the most recent one with
+probability 0.8, a random one otherwise — plus its nearest uncovered neighbours by embedding, up to six members; a
+lone entry becomes a digest of one source instead of waiting for neighbours. Level 1 first (the entries no
+level-1 digest names as a source), then the climb: uncovered digests of a level roll up while at least six of
+them have accumulated (fewer wait for a later sleep — they are already readable digests), and at the top of the
+pyramid only past fifty. Existing digest files are never rewritten; numbering continues after the highest
+existing number. The only guard is not a time limit but a dead endpoint: after three digests failed in a row the
+consolidator stops with an error in the journal, she wakes at the normal time, and the rest waits for the next
+sleep. The same run can be made by hand: `kuni pyramid-build --incremental [--dry-run]` prints what is due and
+builds it without sleeping.
 ### Working memory
 
 **Def. by cognitive psychology** Working memory is a limited-capacity system that temporarily holds and manipulates
