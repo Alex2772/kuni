@@ -17,6 +17,7 @@
 #include "util/diary_piece.h"
 #include "util/fold_case.h"
 #include "util/frontmatter.h"
+#include "util/stop_words.h"
 #include "util/tokenize.h"
 #include "util/visible_text.h"
 
@@ -54,28 +55,14 @@ double lexicalOverlap(const ASet<AString>& queryTokens, const ASet<AString>& ent
 }
 
 /**
- * @brief Query words that name no subject.
- * @details
- * A question consists of them mostly ("кто такая Лиса?"), and an entry that merely happens to contain "кто" and
- * "такая" must not be boosted over an entry about the subject. Compared by `subjectTokens` case-folded: the
- * tokenizer lowercases ASCII only, so "Кто" at the start of a question would otherwise slip through.
- */
-const ASet<AString> QUERY_STOP_WORDS = {
-  "кто",     "чего", "чем",  "кого", "кому", "кем",  "что",  "как",  "какой", "какая", "какое", "какие", "где", "куда",
-  "когда",   "почему", "зачем", "это", "этот", "эта", "эти", "про", "он",  "она",  "они",  "оно",  "мы",   "ты",  "вы",
-  "мой",     "моя",  "наш",  "наша", "ваш",  "ваша", "этим", "тем",  "том",  "this",  "that",  "these", "those", "what",
-  "who",     "whom", "whose", "which", "where", "when", "why", "how", "about", "the",  "a",   "an",   "is",   "are",
-  "was",     "were", "do",   "does",  "did",  "my",   "our",  "your", "так",  "такой", "такая", "такое", "такие",
-};
-
-/**
- * @brief The words of a query that name something: its tokens without the stop words.
+ * @brief The words of a query that name something: its tokens without the stop words ({@link util::STOP_WORDS},
+ *       the list shared with the page lifecycle's entity pass).
  */
 ASet<AString> subjectTokens(AStringView query) {
     const auto all = util::tokenize(query);
     ASet<AString> subjects;
     for (const auto& token : all) {
-        if (!QUERY_STOP_WORDS.contains(util::foldCase(token))) {
+        if (!util::STOP_WORDS.contains(util::foldCase(token))) {
             subjects << token;
         }
     }
