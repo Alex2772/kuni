@@ -130,6 +130,50 @@ target_sources(${PROJECT_NAME} PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/version_info.
 aui_compile_assets(${PROJECT_NAME})
 aui_enable_tests(${PROJECT_NAME})
 
+# Alex2772 (11 Dec 2026): the Tests binary guards its own address space (RLIMIT_AS): a runaway test must die
+# with bad_alloc in seconds, not eat the machine (on 11 Dec 2026 one OOM'd the host at 35 GB resident inside
+# the agent's cgroup). Measured peak of a normal full run: 5.6 GB virtual, 0.7 GB resident; the cap is
+# several times the peak. AUI generates test_main_Tests.cpp at configure time, so the guarded main is
+# written over it here, after aui_enable_tests; keep the generated body when AUI's changes.
+if (NOT CMAKE_CROSSCOMPILING AND TARGET Tests)
+    file(WRITE ${CMAKE_BINARY_DIR}/test_main_Tests.cpp [[
+#include <gmock/gmock.h>
+
+#ifdef __linux
+#include <sys/resource.h>
+
+// several times the measured peak of a normal full run (5.6 GB of address space): a legit suite fits, a
+// runaway allocation dies with bad_alloc the moment it crosses the line
+static constexpr rlim_t TESTS_ADDRESS_SPACE_CAP = 16ull * 1024 * 1024 * 1024;
+
+static void limitAddressSpace() {
+    rlimit limit {};
+    if (getrlimit(RLIMIT_AS, &limit) != 0) {
+        return;
+    }
+    limit.rlim_cur = TESTS_ADDRESS_SPACE_CAP;
+    if (limit.rlim_max != RLIM_INFINITY && limit.rlim_max < limit.rlim_cur) {
+        limit.rlim_cur = limit.rlim_max;   // a hard limit below the cap wins
+    }
+    setrlimit(RLIMIT_AS, &limit);
+}
+#endif
+
+int main(int argc, char **argv) {
+#ifdef __linux
+#ifdef AUI_CATCH_UNHANDLED
+    extern void aui_init_signal_handler();
+    aui_init_signal_handler();
+#endif
+    limitAddressSpace();
+#endif
+    // Since Google Mock depends on Google Test, InitGoogleMock() is
+    // also responsible for initializing Google Test.  Therefore there's
+    testing::InitGoogleMock(&argc, argv);
+    return RUN_ALL_TESTS();
+    }]])
+endif()
+
 # Setup icon, display name, etc
 aui_app(TARGET ${PROJECT_NAME}
         NAME "Kuni"
