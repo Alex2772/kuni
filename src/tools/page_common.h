@@ -447,8 +447,8 @@ inline AVector<LinkifyCandidate> linkifyCandidates(const AVector<Pages::Page>& p
  * spells it, longest candidates first, so a multi-word title wins over a word of it. Nothing inside an existing
  * `[[…]]` is touched, so the links the model wrote itself (including those to notes that have no page yet) stay as
  * they are, and a second run changes nothing: idempotent. A title becomes `[[Title]]`, an alias
- * `[[Title|alias]]`. Declension is deliberately not handled here (a later step, decided by a measurement):
- * `Пётр` matches, `Петра` does not.
+ * `[[Title|alias]]`. Links are made for exact forms only (`Пётр` matches, `Петра` does not); the owner decided
+ * against a stem rule (2026-12-11).
  */
 inline AString linkifyPageTitles(AStringView note, const AVector<Pages::Page>& pages) {
     if (pages.empty()) {
