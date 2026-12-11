@@ -41,7 +41,11 @@ def journal_text():
            pieces_rejected=1, seconds=190.5),
         ev("2026-12-11T10:43:10.000Z", "20261211-024012", "sleep", "pages.pass", entries_scanned=200,
            created_titles=["Лиса"], grown_titles=["Белка"], candidates_titles=["Незнакомец"]),
-        ev("2026-12-11T10:44:00.000Z", "20261211-024012", "sleep", "session.end", seconds=12248.0,
+        ev("2026-12-11T10:44:00.000Z", "", "dump", "pages.list_delivered",
+           grown_titles=["Белка"], candidates_titles=["Незнакомец"]),
+        ev("2026-12-11T10:45:00.000Z", "", "dump", "pages.list_acted",
+           written_titles=["Белка"], not_written_titles=["Незнакомец"]),
+        ev("2026-12-11T10:46:00.000Z", "20261211-024012", "sleep", "session.end", seconds=12248.0,
            outcome="done"),
         # an event that does not exist in the vocabulary: ignored, and it must not break anything
         ev("2026-12-11T10:43:20.000Z", "20261211-024012", "sleep", "sleep.dream", about="Тестовая тема"),
@@ -75,7 +79,7 @@ def journal_text():
         ev("2026-12-12T08:00:02.000Z", "20261212-024000", "sleep", "pages.list_enqueued",
            grown_titles=["Лиса"], candidates_titles=["Незнакомец"]),
         ev("2026-12-12T08:00:03.000Z", "20261212-024000", "sleep", "pages.list_acted",
-           written_titles=["Белка"], not_written_titles=[]),
+           written_titles=["Белка"], not_written_titles=["Незнакомец"]),
         ev("2026-12-12T08:00:04.000Z", "", "dump", "maintenance.error", stage="diary-save",
            what="an entry was not stored: embedding failed"),
     ]
@@ -103,7 +107,7 @@ class ReportTest(unittest.TestCase):
         s = self.by_id("20261211-024012")
         self.assertEqual(s["outcome"], "done")
         self.assertEqual(s["trigger"], "sleep")
-        self.assertEqual(mr.duration_str(s["begin_ts"], s["end_ts"]), "8:03:48")
+        self.assertEqual(mr.duration_str(s["begin_ts"], s["end_ts"]), "8:05:48")
         self.assertEqual(s["dumps_after_sleep"], {"created": ["Лиса"], "updated": ["Белка"]})
         self.assertEqual(s["sleep"]["sleep_minutes"], 480)
         self.assertEqual(s["sleep"]["slept_minutes"], 480)
@@ -113,6 +117,13 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(s["pages_lists"][0]["event"], "pages.pass")
         self.assertEqual(s["pages_lists"][0]["entries_scanned"], 200)
         self.assertEqual(s["pages_lists"][0]["created"], ["Лиса"])
+        # the dump that followed carried the list (delivered) and she answered it (acted):
+        # written_titles/not_written_titles render as list columns
+        delivered = next(r for r in self.events if r["event"] == "pages.list_delivered")
+        self.assertEqual(delivered["grown_titles"], ["Белка"])
+        acted = next(r for r in self.events if r["event"] == "pages.list_acted")
+        self.assertEqual((acted["written_titles"], acted["not_written_titles"]),
+                         (["Белка"], ["Незнакомец"]))
 
     # 2 the aborted cli build: the outcome, the digest counters, the link sums, why it stopped
     def test_aborted_build(self):
@@ -168,7 +179,7 @@ class ReportTest(unittest.TestCase):
 
     # 6 the truncated last line is skipped with a note; the events before it survived
     def test_truncated_line(self):
-        self.assertEqual(len(self.events), 25)   # everything but the truncated fragment
+        self.assertEqual(len(self.events), 27)   # everything but the truncated fragment
         self.assertEqual(len(self.notes), 1)
         self.assertIn("truncated last line skipped", self.notes[0])
 
@@ -180,12 +191,15 @@ class ReportTest(unittest.TestCase):
         self.assertIn("dry run, mode titles", plain)
         self.assertIn("pages written after the sleep: 1 created, 1 updated", plain)
         self.assertIn("created 1, grown 1, candidates 1", plain)
+        self.assertIn("written 1, not_written 1", plain)   # the acted list of the dump
         self.assertNotIn("Лиса [", plain)            # no titles without --verbose
         self.assertIn("anomalies:", plain)
         self.assertIn("note:", plain)                # the truncated line's note
 
         verbose = mr.render_text(self.report, verbose=True)
         self.assertIn("created 1 [Лиса]", verbose)
+        self.assertIn("written 1 [Белка]", verbose)
+        self.assertIn("not_written 1 [Незнакомец]", verbose)
         self.assertIn("pages: Лиса, Белка", verbose)   # the day section's titles
 
     # 8 --json: the same content, machine-readable
@@ -211,7 +225,7 @@ class ReportTest(unittest.TestCase):
             report = mr.build_report(events)
             self.assertEqual(len(report["sessions"]), 5)
             self.assertEqual(report["sessions"][-1]["id"], "20261213-020000")
-            self.assertEqual(notes, [f"{self.path}:26: truncated last line skipped"])
+            self.assertEqual(notes, [f"{self.path}:28: truncated last line skipped"])
         finally:
             os.unlink(second)
 
