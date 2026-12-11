@@ -314,7 +314,10 @@ static int diaryLinkifyCmd(AStringVector args) {
             return 2;
         }
     }
+    const auto session = maintenance_log::begin("cli");
+    const auto startedAt = std::chrono::steady_clock::now();
     try {
+        options.session = session;
         const auto report = diary_linkify::run(options);
         std::cout << "mode: {}"_format(report.linkAliases ? "titles + aliases" : "titles only") << "\n";
         std::cout << (options.apply ? "applied" : "dry run: nothing written; pass --apply to write") << "\n";
@@ -368,8 +371,17 @@ static int diaryLinkifyCmd(AStringVector args) {
         if (shown == 0) {
             std::cout << "  none\n";
         }
+        maintenance_log::end(session,
+                             { .outcome = "done",
+                               .seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - startedAt)
+                                            .count() });
         return 0;
     } catch (const AException& e) {
+        maintenance_log::end(session,
+                             { .outcome = "failed",
+                               .error = e.getMessage(),
+                               .seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - startedAt)
+                                            .count() });
         std::cerr << "diary-linkify failed: " << e.getMessage().toStdString() << std::endl;
         return 1;
     }
