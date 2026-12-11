@@ -13,6 +13,9 @@ struct Prompts {
     AString stickerToText;
     AString antiRepeatPrompt;
     AString diarySave;
+    AString entityExtract;
+    AString pageDraft;
+    AString pageLists;
     AString pyramidBuild;
     AString pyramidBuildHigher;
     AString recordAudioSpeech;

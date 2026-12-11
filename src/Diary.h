@@ -322,6 +322,11 @@ public:
     [[nodiscard]] Pages& pages() noexcept { return mPages; }
 
     /**
+     * @brief The directory of the vault (`Diary::Init::diaryDir`).
+     */
+    [[nodiscard]] const APath& directory() const noexcept { return mInit.diaryDir; }
+
+    /**
      * @brief The digest pyramid: cached digests over groups of entries, `<diaryDir>/digests`. Read-only for the app:
      *        digests are built by `kuni pyramid-build` and never written at runtime.
      */

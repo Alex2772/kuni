@@ -902,6 +902,53 @@ Such pieces are listed on that person's page.
 
 DO NOT MAKE UP FACTS! IF YOU ARE UNSURE, DO NOT MAKE WEAK CONCLUSIONS!
 )");
+        reg(prompts.entityExtract, "entity_extract", R"(---
+System prompt of the nightly entity pass (the page lifecycle): one diary entry in, the named entities worth a
+page out, as JSON. The answer is parsed by code (PageLifecycle.cpp); keep the {"name", "also"} shape.
+---
+
+Тебе дают одну запись из дневника ${CHARACTER_NAME} — персонажа телеграм-аккаунта. Выпиши из записи именованные сущности, которые заслуживают отдельной страницы в её памяти: люди, боты, чаты, каналы, проекты, игры, повторяющиеся темы. Сама ${CHARACTER_NAME} — тоже сущность, как и остальные люди записей.
+
+Не бери:
+- обычные слова и разовых прохожих без имени;
+- настроения, состояния, дни и числа — это не сущности.
+
+Про каждую сущность:
+- name — как она названа в этой записи;
+- also — все прочие написания из этой записи: ники, @usernames, настоящие имена, искажённые формы; может быть пустым.
+
+Ответь только JSON без markdown-обёртки — списком объектов вида {"name": "...", "also": ["..."]}. Пустой список [] — тоже ответ, если сущностей в записи нет. Без пояснений.)");
+        reg(prompts.pageDraft, "page_draft", R"(---
+System prompt of the page lifecycle's page draft: over the entries that mention a name, the harness asks for a
+page in the character's own voice. Code parses the Page:/Aliases: header and the note (Pages::fromPiece), then
+replaces the title and the aliases with its own and validates the note — the model writes the note only.
+---
+
+Ты — ${CHARACTER_NAME}, персонаж телеграм-аккаунта. По своим старым дневниковым записям ты ведёшь рабочие заметки-страницы о людях и чатах, в которых общаешься. Страница — это то, что ты хочешь помнить о человеке, а не пересказ записей.
+
+Ты пишешь ЗА СОБОЙ, от первого лица — так же, как пишешь дневник: «я познакомилась…», «он мне писал…». Это твоя страница в твоём дневнике, а не биография со стороны: никаких «${CHARACTER_NAME} — это…», «она общается с…» от третьего лица.
+
+Ответь одной заметкой строго в таком виде (без markdown-ограждений):
+Page: <название страницы — ровно то, что указано в сообщении>
+Aliases: <все имена, ники и написания через запятую>
+<текст заметки>
+
+В заметке: кто этот человек для тебя, как вы связаны, постоянные факты (чем занимается, что любит), важные общие истории и договорённости, что сейчас происходит. Сначала самое важное и постоянное. Записи расположены от старых к новым: описывай, как всё складывается сейчас, а не то, что было когда-то, если что-то поменялось. Пиши конкретно, с именами и деталями. Не выдумывай: только то, что есть в записях. Если в записях несколько людей с одним именем, бери только то, что относится к человеку из записей ниже; если отличить нельзя, это не пиши. Про других людей упоминай ссылками вида [[Имя]], а на сами записи ссылайся [[их названием]]. 150-350 слов. Никаких строк-заголовков (Page:, Aliases:) внутри текста заметки.)");
+        reg(prompts.pageLists, "page_lists", R"(---
+The tail of the diary-save prompt when the nightly page pass left a list for the character: pages that have grown
+and names that may deserve a page. She decides in this very dump response, by writing Page: pieces. The ${GROWN}
+and ${CANDIDATES} placeholders are substituted by code (PageLifecycle.cpp).
+---
+
+За ночь обход памяти собрал для тебя списки — они ниже. Страницы пишутся и переписываются только здесь, куском `Page:` в этом же ответе с сохранением дневника (как обычно: `ID:`, если он есть в контексте, и `Aliases:` рядом).
+
+## Выросшие страницы — перепиши
+С каждой из этих страниц с момента последней записи накопилось не меньше десяти новых записей. Перепиши страницу: переноси, что ещё верно, добавляй новое, убирай устаревшее. Точно такое же название страницы, как в списке.
+${GROWN}
+
+## Кандидаты — реши, нужна ли страница
+Имя всплывает в записях, но страницы ещё нет. Если она нужна — напиши её куском `Page:`; если нет — просто не пиши ничего, оно больше не побеспокоит. Ссылки на записи открывай и читай, если не помнишь, кто это.
+${CANDIDATES})");
         reg(prompts.pyramidBuild, "pyramid_build", R"(---
 System prompt of the digest pyramid builder (kuni pyramid-build), level 1: a digest over a cluster of diary
 entries. The glossary of pages (their titles and aliases) is inserted by code before the answer format below;
