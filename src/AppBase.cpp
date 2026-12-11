@@ -118,10 +118,15 @@ AFuture<> AppBase::diaryDumpMessages(IOpenAIChat::Session& temporaryContext) {
     }
     auto importantThingsToRemember = util::importantThingsToRemember(*this, *openAI(), temporaryContext, previousWorkingMemory);
 
-    co_await util::diarySaveEntries(mDiary, temporaryContext, {
-        .systemPrompt = getSystemPrompt(),
-        // no tools should be involved.
-    });
+    // Alex2772 (11 Dec 2026): the list the nightly page pass left is carried in the tail of the dump prompt —
+    // the only place new information may go mid-session. Empty when nothing waits, and the prompt is then what
+    // it always was; taking the tail journals pages.list_delivered and clears the pending list.
+    co_await util::diarySaveEntries(mDiary, temporaryContext,
+                                    {
+                                      .systemPrompt = getSystemPrompt(),
+                                      // no tools should be involved.
+                                    },
+                                    page_lifecycle::takeDumpTail(mDiary));
     {
         // do it in separate lines: first, we wait for LLM response, second, we overwrite file (destructive operation).
         auto workingMemoryMd = co_await importantThingsToRemember;

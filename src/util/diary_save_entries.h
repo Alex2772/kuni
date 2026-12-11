@@ -3,6 +3,7 @@
 #include <IOpenAIChat.h>
 #include <Diary.h>
 #include <MaintenanceLog.h>
+#include <PageLifecycle.h>
 #include <config.h>
 #include "AUI/Logging/ALogger.h"
 #include <prompts.h>
@@ -169,7 +170,8 @@ inline bool pageExists(Diary& diary, const Pages::Page& page) {
 }
 
 inline AFuture<AVector<Diary::EntryEx>>
-diarySaveEntries(Diary& diary, AString llmSummartization, ASet<std::int64_t> contextIds) {
+diarySaveEntries(Diary& diary, AString llmSummartization, ASet<std::int64_t> contextIds,
+                 const page_lifecycle::DumpTail& tail = {}) {
     auto id = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
 
     // the dump events sit outside every maintenance run: an empty session, trigger "dump"
@@ -178,6 +180,7 @@ diarySaveEntries(Diary& diary, AString llmSummartization, ASet<std::int64_t> con
     int pagesCreated = 0;
     int pagesUpdated = 0;
     int piecesRejected = 0;
+    AStringVector writtenPageTitles;
 
     // stupid AI sometimes messes up with separators
     llmSummartization.replaceAll("- --", "---");
@@ -220,6 +223,7 @@ diarySaveEntries(Diary& diary, AString llmSummartization, ASet<std::int64_t> con
             } else {
                 ++pagesUpdated;
             }
+            writtenPageTitles << page->title;
             maintenance_log::log(session, "page.written", { .title = page->title,
                                                             .created = created,
                                                             .entriesLinked = countEntryLinks(diary, page->note) });
@@ -268,6 +272,25 @@ diarySaveEntries(Diary& diary, AString llmSummartization, ASet<std::int64_t> con
                            .piecesRejected = piecesRejected,
                            .seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - startedAt)
                                         .count() });
+    // what she made of the list the dump carried: the listed pages she wrote or updated in it, and those she
+    // did not (matched up to case and spacing — she may spell a title her own way)
+    if (!tail.listedTitles.empty()) {
+        AStringVector written;
+        AStringVector notWritten;
+        for (const auto& listed : tail.listedTitles) {
+            const auto folded = page_lifecycle::foldSpelling(listed);
+            bool isWritten = false;
+            for (const auto& title : writtenPageTitles) {
+                if (page_lifecycle::foldSpelling(title) == folded) {
+                    isWritten = true;
+                    break;
+                }
+            }
+            (isWritten ? written : notWritten) << listed;
+        }
+        maintenance_log::log(session, "pages.list_acted",
+                             { .writtenTitles = std::move(written), .notWrittenTitles = std::move(notWritten) });
+    }
     co_return result;
 }
 
@@ -282,17 +305,27 @@ diarySaveEntries(Diary& diary, AString llmSummartization, ASet<std::int64_t> con
  * @param diary       The diary to save entries to.
  * @param context     The conversation context. The DIARY_PROMPT USER message is appended to it in-place.
  * @param chatParams  Chat parameters (system prompt, etc.). Tools should NOT be included.
+ * @param tail        The page list the nightly pass left for her (`page_lifecycle::takeDumpTail`): rendered
+ *                    through `prompts/page_lists.md` and appended to the tail of the dump prompt — the only
+ *                    place new information may go mid-session. Empty when there is no list, and the prompt is
+ *                    then exactly what it is without the lifecycle. After the dump is saved,
+ *                    `pages.list_acted` is journaled with the listed pages she wrote and those she did not.
  *
  * @return Saved diary entries.
  */
 inline AFuture<AVector<Diary::EntryEx>>
-diarySaveEntries(Diary& diary, IOpenAIChat::Session context, IOpenAIChat::Params chatParams) {
+diarySaveEntries(Diary& diary, IOpenAIChat::Session context, IOpenAIChat::Params chatParams,
+                 const page_lifecycle::DumpTail& tail = {}) {
     // collected before the model's own answer is appended to the context: the answer may echo the message
     // attributes, and an id the model writes itself must not validate itself.
     const auto contextIds = collectContextIds(context);
+    AString prompt = prompts().diarySave;
+    if (!tail.prompt.empty()) {
+        prompt += "\n\n" + tail.prompt;
+    }
     context << IOpenAIChat::Message {
         .role = IOpenAIChat::Message::Role::USER,
-        .content = prompts().diarySave,
+        .content = std::move(prompt),
     };
 
 naxyi:
@@ -306,7 +339,7 @@ naxyi:
         goto naxyi;
     }
     context << botAnswer.choices.at(0).message;
-    co_return co_await diarySaveEntries(diary, botAnswer.choices.at(0).message.content, contextIds);
+    co_return co_await diarySaveEntries(diary, botAnswer.choices.at(0).message.content, contextIds, tail);
 }
 
 /**
