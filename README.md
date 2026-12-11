@@ -104,6 +104,22 @@ Two more kinds of notes live in the same vault, both written outside the diary e
   failed — no success among the last `n` outcomes — so an endpoint that went away does not burn the whole budget;
   the default is 3, `0` disables the abort.
 
+Pages have a lifecycle of their own, so they also grow while Kuni sleeps. Every night the entity pass reads the
+entries it has not seen yet (one diary-endpoint request per entry) and the model lists the named entities worth a
+page; code compares them with the existing pages by folded spelling — case- and whitespace-folded, never merged by
+similarity or containment («Пётр Смирнов» and «Пётр» stay two names): a miss costs a missing page, a false merge
+would put one person's facts on another's page. A name that three or more entries mention and that has no page gets
+one: the harness asks the diary model for a draft in Kuni's own voice, validates it in code (the title is the name
+the pass decided on, the aliases are only the spellings the entries themselves carried, the note is within length
+bounds and carries no header lines), links it against the existing pages and writes it — the harness writes a page
+only at creation and never overwrites a page file, so hand-edited pages stay safe without any flag. Names with one
+or two entries are not pages, and a page with ten or more linked entries newer than its file has grown: both are
+listed in the tail of the next dump (`prompts/page_lists.md`) and she decides there herself, by writing `Page:`
+pieces as usual. The whole of it is journaled (`pages.pass`, `pages.list_enqueued` / `list_delivered` / `list_acted`)
+and held in one rebuildable cache, `data/diary/.kuni/pages_state.json`. The commands: `kuni pages-bootstrap`
+rebuilds the state from the diary without any model call (`--discover` additionally runs the extraction over all
+entries and creates the missing pages), and `kuni pages-pass` runs one nightly pass by hand.
+
 The model reaches all of it through tools that hand over the raw notes — `entry_search`, `entry_read`, `entry_grep`,
 `page_find`, `page_read`, `digest_overview`, `digest_read` — next to the summarising `ask`.
 
@@ -355,6 +371,10 @@ telegram_api_hash = ""           # get from https://my.telegram.org
 
 All other sections (`[capabilities]`, `[misc]`) are optional and come with inline comments explaining each field.
 The file is **hot-reloaded** — Kuni picks up changes without a restart.
+
+Before the first start of a **new instance with an existing diary**, run `kuni pages-bootstrap` once (from the
+working directory): it marks the whole diary as seen by the nightly page pass, so the first sleep does not read
+the entire diary again. A fresh instance (empty diary) needs nothing.
 
 ## Run Instructions
 
