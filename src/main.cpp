@@ -245,10 +245,12 @@ static int pyramidBuildCmd(AStringVector args) {
  * @details
  * Entries are the default scope; `--digests` adds the text part of the digest notes and `--pages` the page bodies
  * below their header lines (the flags combine). Dry run by default: the run reports and writes nothing until
- * `--apply` is given. The report also carries the declension measurement — per page, the words that start with the
- * page's title or an alias minus its last one or two letters and are not the name itself: what the exact matching
- * the linking performs misses. Links are made for exact forms only (`Пётр` matches, `Петра` does not); the owner
- * decided against a stem rule (2026-12-11).
+ * `--apply` is given. The linking wraps exact page titles (aliases behind `misc.linkify_page_aliases`;
+ * `--with-aliases` measures the alias mode for one run — the report line names the mode the run ran in). The report
+ * also carries the declension measurement — per page, the words that start with the page's title or an alias minus
+ * its last one or two letters and are not the name itself: what the exact matching the linking performs misses.
+ * Links are made for exact forms only (`Пётр` matches, `Петра` does not); the owner decided against a stem rule
+ * (2026-12-11).
  */
 static int diaryLinkifyCmd(AStringVector args) {
     diary_linkify::Options options { .diaryDir = "data/diary" };
@@ -257,16 +259,19 @@ static int diaryLinkifyCmd(AStringVector args) {
             options.digests = true;
         } else if (args[i] == "--pages") {
             options.pages = true;
+        } else if (args[i] == "--with-aliases") {
+            options.linkAliases = true;
         } else if (args[i] == "--apply") {
             options.apply = true;
         } else {
             std::cerr << "unknown option: " << args[i].toStdString() << "\n"
-                      << "usage: kuni diary-linkify [--digests] [--pages] [--apply]" << std::endl;
+                      << "usage: kuni diary-linkify [--digests] [--pages] [--with-aliases] [--apply]" << std::endl;
             return 2;
         }
     }
     try {
         const auto report = diary_linkify::run(options);
+        std::cout << "mode: {}"_format(report.linkAliases ? "titles + aliases" : "titles only") << "\n";
         std::cout << (options.apply ? "applied" : "dry run: nothing written; pass --apply to write") << "\n";
         const auto verb = options.apply ? "changed" : "would change";
         std::cout << "entries: {} scanned, {} {}"_format(report.scanned, report.changed, verb) << "\n";

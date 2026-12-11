@@ -385,9 +385,10 @@ struct LinkifyCandidate {
 };
 
 /**
- * @brief The linkify candidates of a pages listing: every title and every unambiguous alias, longest first.
+ * @brief The linkify candidates of a pages listing: every title, longest first — and every unambiguous alias when
+ *       `linkAliases` asks for it.
  */
-inline AVector<LinkifyCandidate> linkifyCandidates(const AVector<Pages::Page>& pages) {
+inline AVector<LinkifyCandidate> linkifyCandidates(const AVector<Pages::Page>& pages, bool linkAliases) {
     AMap<AString, int> aliasClaims;   // folded alias -> how many pages claim it
     for (const auto& page : pages) {
         ASet<AString> seen;
@@ -412,6 +413,9 @@ inline AVector<LinkifyCandidate> linkifyCandidates(const AVector<Pages::Page>& p
     for (const auto& page : pages) {
         if (!page.title.empty()) {
             push(page.title, "[[{}]]"_format(page.title), false);
+        }
+        if (!linkAliases) {
+            continue;
         }
         ASet<AString> seen;
         for (const auto& alias : page.aliases) {
@@ -438,10 +442,11 @@ inline AVector<LinkifyCandidate> linkifyCandidates(const AVector<Pages::Page>& p
 }
 
 /**
- * @brief Every occurrence of an existing page's name in the note becomes a `[[wikilink]]` — in code, so the links
+ * @brief Every occurrence of an existing page's title in the note becomes a `[[wikilink]]` — in code, so the links
  *       of a saved note never depend on the model alone.
  * @details
- * The candidates are the pages' titles and aliases (an alias that more than one page claims is skipped: ambiguous).
+ * The candidates are the pages' titles; an unambiguous alias joins them only when `linkAliases` asks for it
+ * (an alias that more than one page claims is skipped: ambiguous).
  * A candidate matches where it stands as whole words — the neighbours are not letters, digits, `_` or `@` (Cyrillic
  * included; `@` is part of a word, so `@FoxRunner` does not match an alias `FoxRunner`) — and exactly as the page
  * spells it, longest candidates first, so a multi-word title wins over a word of it. Nothing inside an existing
@@ -449,12 +454,17 @@ inline AVector<LinkifyCandidate> linkifyCandidates(const AVector<Pages::Page>& p
  * they are, and a second run changes nothing: idempotent. A title becomes `[[Title]]`, an alias
  * `[[Title|alias]]`. Links are made for exact forms only (`Пётр` matches, `Петра` does not); the owner decided
  * against a stem rule (2026-12-11).
+ *
+ * // Alex2772 (11 Dec 2026): by default the linking matches titles only. Aliases are for resolving — the links the
+ * model writes itself (`normalizeLinks`) and the lookups of `page_find` — not for wrapping: pages carry role words
+ * and lowercase spellings as aliases, and wrapping them links ten times more and links wrong (a lowercase alias can
+ * be a common word). `misc.linkify_page_aliases` turns the alias wrapping on.
  */
-inline AString linkifyPageTitles(AStringView note, const AVector<Pages::Page>& pages) {
+inline AString linkifyPageTitles(AStringView note, const AVector<Pages::Page>& pages, bool linkAliases = false) {
     if (pages.empty()) {
         return AString(note);
     }
-    const auto candidates = linkifyCandidates(pages);
+    const auto candidates = linkifyCandidates(pages, linkAliases);
     AString result;
     const auto bytes = AStringView(note).bytes();
     std::size_t copied = 0;
@@ -569,7 +579,10 @@ inline AString normalizeLinks(Diary& diary, AStringView note) {
  * names is already home). The page is recognized the way {@link Pages} replaces pages: by the exact title or by the
  * numeric id, so a rename (the same id under a new title) leaves no stale candidates behind either.
  */
-inline AString linkifyPageOwnNote(AStringView note, const AVector<Pages::Page>& pages, const Pages::Page& self) {
+inline AString linkifyPageOwnNote(AStringView note,
+                                  const AVector<Pages::Page>& pages,
+                                  const Pages::Page& self,
+                                  bool linkAliases = false) {
     AVector<Pages::Page> others;
     others.reserve(pages.size());
     for (const auto& page : pages) {
@@ -578,7 +591,7 @@ inline AString linkifyPageOwnNote(AStringView note, const AVector<Pages::Page>& 
             others << page;
         }
     }
-    return linkifyPageTitles(note, others);
+    return linkifyPageTitles(note, others, linkAliases);
 }
 
 /**

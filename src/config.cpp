@@ -269,6 +269,11 @@ static const std::unordered_map<AStringView, AStringView> CONFIG_COMMENTS = {
       "budget. 0 disables the injection (the spoofing warning is still shown).",
     },
     {
+      "misc.linkify_page_aliases",
+      "Code-added links wrap exact page titles only. True also wraps unambiguous page aliases\n"
+      "as [[<title>|<alias>]] — in the save path, the digest builder and kuni diary-linkify.",
+    },
+    {
       "misc.diary_plagiarism_threshold",
       "Cosine similarity threshold (0.0-1.0) above which a new diary entry is considered a duplicate\n"
       "of an existing one and will not be saved. Prevents redundant diary entries.",

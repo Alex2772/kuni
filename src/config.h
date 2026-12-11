@@ -27,6 +27,7 @@
   X(size_t, diaryInjectionCooldown, 20, "misc.diary_injection_cooldown") \
   X(size_t, diaryInjectionMaxChars, 500, "misc.diary_injection_max_chars") \
   X(int, pageInjectionMaxChars, 2000, "misc.page_injection_max_chars") \
+  X(bool, linkifyPageAliases, false, "misc.linkify_page_aliases") \
   X(float, diaryPlagiarismThreshold, 0.97, "misc.diary_plagiarism_threshold") \
   X(float, diaryMinRelatedness, 0.80, "misc.diary_min_relatedness") \
   X(float, diaryLexicalWeight, 0.5f, "misc.diary_lexical_weight") \

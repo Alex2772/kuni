@@ -7,6 +7,7 @@
 
 #include "Digests.h"
 #include "Pages.h"
+#include "config.h"
 #include "tools/page_common.h"
 #include "util/frontmatter.h"
 
@@ -278,12 +279,13 @@ AVector<APath> mdFiles(const APath& dir) {
  * `prose` is the part the save-time linking applies to (the whole body of an entry, the text part of a digest);
  * `header` and `tail` bracket it unchanged, byte for byte. The same two functions the save path applies, in the
  * same order: the links the note already carries are normalized first, then every bare occurrence of an existing
- * page's name is linked.
+ * page's title is linked.
  */
 AOptional<AString> processNote(const AVector<Pages::Page>& pageList, Report& report, AVector<PageCounter>& counters,
-                               bool apply, AStringView prose, AStringView header, AStringView tail) {
+                               bool apply, bool linkAliases, AStringView prose, AStringView header,
+                               AStringView tail) {
     const auto normalized = page_tools::normalizeLinks(pageList, prose);
-    const auto linked = page_tools::linkifyPageTitles(normalized, pageList);
+    const auto linked = page_tools::linkifyPageTitles(normalized, pageList, linkAliases);
     countDeclensions(counters, prose);
     if (linked == AString(prose)) {
         return std::nullopt;
@@ -306,6 +308,9 @@ Report run(const Options& options) {
     const auto pageList = pages.list();
 
     Report report;
+    // the standing choice is the config knob; `--with-aliases` measures the alias mode for one run
+    const bool linkAliases = options.linkAliases || config().linkifyPageAliases;
+    report.linkAliases = linkAliases;
     AVector<PageCounter> counters;
     counters.reserve(pageList.size());
     for (const auto& page : pageList) {
@@ -333,7 +338,7 @@ Report run(const Options& options) {
         auto text = readNote(path);
         const auto headerEnd = bodyOffsetOf(text);
         ++report.scanned;
-        const auto rewritten = processNote(pageList, report, counters, options.apply,
+        const auto rewritten = processNote(pageList, report, counters, options.apply, linkAliases,
                                            AStringView(text).substr(headerEnd),
                                            AStringView(text).substr(0, headerEnd), {});
         if (rewritten) {
@@ -352,7 +357,7 @@ Report run(const Options& options) {
             const auto sourcesStart = sourcesHeadingStart(text, headerEnd);
             const auto titleEnd = titleHeadingEnd(text, headerEnd, sourcesStart);
             ++report.scannedDigests;
-            const auto rewritten = processNote(pageList, report, counters, options.apply,
+            const auto rewritten = processNote(pageList, report, counters, options.apply, linkAliases,
                                                AStringView(text).substr(titleEnd, sourcesStart - titleEnd),
                                                AStringView(text).substr(0, titleEnd),
                                                AStringView(text).substr(sourcesStart));
@@ -376,7 +381,7 @@ Report run(const Options& options) {
             const auto prose = AStringView(text).substr(titleEnd);
             ++report.scannedPages;
             const auto normalized = page_tools::normalizeLinks(pageList, prose);
-            const auto linked = page_tools::linkifyPageOwnNote(normalized, pageList, self);
+            const auto linked = page_tools::linkifyPageOwnNote(normalized, pageList, self, linkAliases);
             countDeclensions(counters, prose);
             if (linked != AString(prose)) {
                 ++report.changedPages;
