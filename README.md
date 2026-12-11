@@ -97,7 +97,11 @@ Two more kinds of notes live in the same vault, both written outside the diary e
   endpoint — every occurrence of an existing page's title in a digest is linked in code, so the links never depend on
   the model alone. It is still a cache, rebuildable from the entries: a run keeps the digests already in the output
   folder and builds what is missing (incremental maintenance during sleep is planned, not implemented yet); the
-  application otherwise only reads it.
+  application otherwise only reads it. The command is made for unattended runs: `--llm <base url>` and
+  `--model <model>` override the chat endpoint of this run only (the config is never written, the configured
+  bearer key stays), and `--abort-after <n>` stops launching new digests once `n` completed digests in a row have
+  failed — no success among the last `n` outcomes — so an endpoint that went away does not burn the whole budget;
+  the default is 3, `0` disables the abort.
 
 The model reaches all of it through tools that hand over the raw notes — `entry_search`, `entry_read`, `entry_grep`,
 `page_find`, `page_read`, `digest_overview`, `digest_read` — next to the summarising `ask`.

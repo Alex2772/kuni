@@ -1,7 +1,8 @@
 //
 // Tests for the digest pyramid builder (kuni pyramid-build): the written notes parse back through the reader,
 // the sidecars carry the mock's vectors, the link guard retries at temperature 0.1 and repairs mechanically, and
-// the dry run, the resume, the budget and a failing digest behave. Offline: mocks only.
+// the dry run, the resume, the budget, a failing digest, the endpoint override and the abort after consecutive
+// failures behave. Offline: mocks only.
 //
 
 #include <Digests.h>
@@ -136,7 +137,11 @@ struct Fixture {
 
     int noteCount() const {
         int count = 0;
-        for (const auto& path : (diaryDir / "digests").listDir()) {
+        const auto dir = diaryDir / "digests";
+        if (!dir.isDirectoryExists()) {
+            return 0;   // an aborted first run may have written nothing at all
+        }
+        for (const auto& path : dir.listDir()) {
             if (path.extension() == "md") {
                 ++count;
             }
@@ -570,4 +575,128 @@ TEST(PyramidBuildTest, ChangedDiaryAbortsInsteadOfMismatchedResume) {
     f.diary.reload();   // the diary cache is built lazily; the builder sees the file only after a reload
 
     EXPECT_THROW(f.run({}), AException);
+}
+
+// --llm/--model: the override reaches the mock's params — this run talks to the overridden endpoint and model and
+// keeps the configured bearer key; the config itself is never written (the guard restores it below).
+TEST(PyramidBuildTest, EndpointOverrideReachesTheMock) {
+    Fixture f("pyramid_override_diary");
+    f.saveEntries();
+
+    // a sentinel on the configured diary endpoint: the override must carry this key over
+    struct LlmDiaryGuard {
+        EndpointAndModel saved = config().llmDiary;
+
+        LlmDiaryGuard() { const_cast<Config&>(config()).llmDiary.endpoint.bearerKey = "sentinel-key"; }
+        ~LlmDiaryGuard() { const_cast<Config&>(config()).llmDiary = saved; }
+    } guard;
+
+    AVector<EndpointAndModel> configs;
+    EXPECT_CALL(*f.openAI, chatStreaming(testing::_, testing::_))
+        .Times(2)
+        .WillRepeatedly(Invoke([&](IOpenAIChat::Params params, IOpenAIChat::Session messages) {
+            configs << params.config;
+            return makeStreamingResponse(digestAnswerFor(messages));
+        }));
+    EXPECT_CALL(*f.openAI, embedding(testing::_, testing::_)).WillRepeatedly(Invoke([](auto&&...) {
+        return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0 });
+    }));
+
+    auto options = pyramid::BuildOptions {};
+    options.llmOverride = EndpointAndModel { .endpoint = { .baseUrl = "http://localhost:9999/v1/" },
+                                             .model = "test-model" };
+    const auto result = f.run(std::move(options));
+    EXPECT_EQ(result.built, 2);
+    ASSERT_EQ(configs.size(), 2);
+    for (const auto& used : configs) {
+        EXPECT_EQ(used.endpoint.baseUrl, "http://localhost:9999/v1/");
+        EXPECT_EQ(used.model, "test-model");
+        EXPECT_EQ(used.endpoint.bearerKey, "sentinel-key");   // the configured key stays
+    }
+}
+
+// --abort-after: once a completed digest has failed with no success behind it, no new digest is launched (the
+// first one burned all its attempts, the second is never started); the run reports the abort and a later one
+// resumes as usual.
+TEST(PyramidBuildTest, AbortAfterConsecutiveFailures) {
+    Fixture f("pyramid_abort_diary");
+    f.saveEntries();
+
+    bool endpointBroken = true;
+    EXPECT_CALL(*f.openAI, chatStreaming(testing::_, testing::_))
+        .WillRepeatedly(Invoke([&](auto, IOpenAIChat::Session messages) {
+            return makeStreamingResponse(endpointBroken ? AString("просто текст без заголовка и без пунктов")
+                                                        : digestAnswerFor(messages));
+        }));
+    EXPECT_CALL(*f.openAI, embedding(testing::_, testing::_)).WillRepeatedly(Invoke([](auto&&...) {
+        return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0 });
+    }));
+
+    auto options = pyramid::BuildOptions {};
+    options.abortAfter = 1;
+    const auto first = f.run(options);
+    EXPECT_EQ(first.built, 0);
+    EXPECT_EQ(first.failed, 1);   // digest 0001, after its three temperature-0 attempts
+    EXPECT_EQ(first.abortedAfterFailures, 1);
+    EXPECT_FALSE(first.budgetStopped);
+    EXPECT_FALSE(first.limitReached);
+    EXPECT_EQ(f.noteCount(), 0);
+
+    // the later run: the endpoint is back, the pyramid is built as usual
+    endpointBroken = false;
+    const auto second = f.run(options);
+    EXPECT_EQ(second.built, 2);
+    EXPECT_EQ(second.failed, 0);
+    EXPECT_EQ(second.abortedAfterFailures, 0);
+    EXPECT_EQ(f.noteCount(), 2);
+}
+
+// "In a row" means no success among the last n completed outcomes: a success resets the count, so an isolated
+// failure does not abort a run with --abort-after 2.
+TEST(PyramidBuildTest, SuccessResetsTheConsecutiveFailureCount) {
+    Fixture f("pyramid_reset_diary");
+    f.saveEntries();
+
+    int chatCalls = 0;
+    EXPECT_CALL(*f.openAI, chatStreaming(testing::_, testing::_))
+        .WillRepeatedly(Invoke([&](auto, IOpenAIChat::Session messages) {
+            ++chatCalls;
+            // digest 0001 burns its three attempts, digest 0002 is built
+            return makeStreamingResponse(chatCalls <= 3 ? AString("просто текст без заголовка и без пунктов")
+                                                        : digestAnswerFor(messages));
+        }));
+    EXPECT_CALL(*f.openAI, embedding(testing::_, testing::_)).WillRepeatedly(Invoke([](auto&&...) {
+        return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0 });
+    }));
+
+    auto options = pyramid::BuildOptions {};
+    options.abortAfter = 2;
+    const auto result = f.run(std::move(options));
+    EXPECT_EQ(result.built, 1);
+    EXPECT_EQ(result.failed, 1);
+    EXPECT_EQ(result.abortedAfterFailures, 0);
+    EXPECT_EQ(chatCalls, 4);   // both clusters were attempted
+    EXPECT_EQ(f.noteCount(), 1);
+}
+
+// --abort-after 0 never aborts: even when every digest fails, the run walks the whole level.
+TEST(PyramidBuildTest, ZeroAbortAfterNeverAborts) {
+    Fixture f("pyramid_no_abort_diary");
+    f.saveEntries();
+
+    EXPECT_CALL(*f.openAI, chatStreaming(testing::_, testing::_))
+        .Times(6)   // two clusters, three temperature-0 attempts each
+        .WillRepeatedly(Return(makeStreamingResponse(AString("просто текст без заголовка и без пунктов"))));
+    EXPECT_CALL(*f.openAI, embedding(testing::_, testing::_)).WillRepeatedly(Invoke([](auto&&...) {
+        return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0 });
+    }));
+
+    auto options = pyramid::BuildOptions {};
+    options.abortAfter = 0;
+    const auto result = f.run(std::move(options));
+    EXPECT_EQ(result.built, 0);
+    EXPECT_EQ(result.failed, 2);
+    EXPECT_EQ(result.abortedAfterFailures, 0);
+    EXPECT_FALSE(result.limitReached);
+    EXPECT_FALSE(result.budgetStopped);
 }

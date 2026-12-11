@@ -668,6 +668,12 @@ struct DigestRow {
 struct Ctx {
     Diary& diary;
     IOpenAIChat& openAI;
+
+    /**
+     * @brief The chat endpoint of this run: the override with the configured bearer key, else the config
+     *       ({@link effectiveLlm}).
+     */
+    EndpointAndModel llm;
     APath digestsDir;
     EmbeddingStore& store;
     const AVector<Pages::Page>& pages;
@@ -694,7 +700,7 @@ AFuture<ChatResult> chatOnce(Ctx& ctx, AString systemPrompt, AString userPrompt,
         IOpenAIChat::Params params {
           .systemPrompt = std::move(systemPrompt),
           .maxOutputTokens = 800,
-          .config = config().llmDiary,
+          .config = ctx.llm,
           .reasoningEffort = "off",   // serialized as reasoning_effort: none, the value the Python builder sent
           .temperature = temperature,
         };
@@ -1024,6 +1030,17 @@ void appendNormalizedVector(pyramid_cluster::VectorMatrix& matrix, const std::va
 
 }   // namespace
 
+EndpointAndModel effectiveLlm(const BuildOptions& options) {
+    // the override replaces the endpoint and the model of this run only; the bearer key of the configured diary
+    // endpoint stays, or the overridden endpoint would lose its authorization. The config is never written.
+    // Alex2772 (11 Dec 2026)
+    return options.llmOverride.map([](EndpointAndModel m) {
+                 m.endpoint.bearerKey = config().llmDiary.endpoint.bearerKey;
+                 return m;
+             })
+             .valueOr(config().llmDiary);
+}
+
 AFuture<BuildResult> build(BuildOptions options, Diary& diary) {
     BuildResult result;
     const auto startedAt = std::chrono::steady_clock::now();
@@ -1080,6 +1097,7 @@ AFuture<BuildResult> build(BuildOptions options, Diary& diary) {
     Budget budget(options.budgetSeconds);
     Ctx ctx { .diary = diary,
               .openAI = *options.openAI,
+              .llm = effectiveLlm(options),
               .digestsDir = digestsDir,
               .store = store,
               .pages = pages,
@@ -1109,6 +1127,12 @@ AFuture<BuildResult> build(BuildOptions options, Diary& diary) {
 
     int level = 1;
     int builtThisRun = 0;
+    // completed digests in a row that failed, run-wide: a success resets it, the budget-stop outcome never
+    // touches it (see BuildOptions::abortAfter)
+    int consecutiveFailures = 0;
+    const auto abortTriggered = [&] {
+        return options.abortAfter > 0 && consecutiveFailures >= options.abortAfter;
+    };
     for (;;) {
         if (!levelInputsReady) {
             vectors = pyramid_cluster::VectorMatrix {
@@ -1166,13 +1190,13 @@ AFuture<BuildResult> build(BuildOptions options, Diary& diary) {
         AVector<InFlight> inFlight;
         std::size_t next = 0;
         while (next < todo.size() || !inFlight.empty()) {
-            while (inFlight.size() < streams && next < todo.size() && !budget.exhausted()) {
+            while (inFlight.size() < streams && next < todo.size() && !budget.exhausted() && !abortTriggered()) {
                 inFlight << InFlight { .future = buildOne(ctx, level, todo[next].n, todo[next].resolved),
                                        .n = todo[next].n };
                 ++next;
             }
             if (inFlight.empty()) {
-                break;   // the budget ran dry with nothing in flight
+                break;   // the budget ran dry or the abort threshold was hit with nothing in flight
             }
             auto outcome = co_await inFlight.first().future;
             const auto n = inFlight.first().n;
@@ -1186,6 +1210,7 @@ AFuture<BuildResult> build(BuildOptions options, Diary& diary) {
                 flags += " links-repaired";
             }
             if (outcome.ok) {
+                consecutiveFailures = 0;
                 ++builtThisRun;
                 ++result.built;
                 allDigests[outcome.id] = DigestRow { .id = outcome.id,
@@ -1197,6 +1222,7 @@ AFuture<BuildResult> build(BuildOptions options, Diary& diary) {
                   level, done, total, outcome.id, outcome.seconds,
                   codepointLength(outcome.title) + codepointLength(outcome.body), flags);
             } else if (!outcome.budgetStopped) {
+                ++consecutiveFailures;
                 ++result.failed;
                 ALogger::warn(LOG_TAG) << "L{} {}/{} failed {}"_format(level, done, total, outcome.id);
             }
@@ -1204,6 +1230,7 @@ AFuture<BuildResult> build(BuildOptions options, Diary& diary) {
         if (next < todo.size() && budget.exhausted()) {
             result.budgetStopped = true;
         }
+        const auto aborted = abortTriggered();
 
         // the rows of this level, in number order: what a higher level summarises
         AVector<DigestRow> levelRows;
@@ -1213,11 +1240,14 @@ AFuture<BuildResult> build(BuildOptions options, Diary& diary) {
             }
         }
 
-        if (result.budgetStopped || (options.limit > 0 && builtThisRun >= options.limit)) {
-            result.limitReached = !result.budgetStopped;
+        if (result.budgetStopped || aborted || (options.limit > 0 && builtThisRun >= options.limit)) {
+            result.limitReached = !result.budgetStopped && !aborted;
+            result.abortedAfterFailures = aborted ? consecutiveFailures : 0;
             ALogger::info(LOG_TAG) << "STOP at level {}: {}/{} digests done | {}"_format(
               level, levelRows.size(), clusters.size(),
-              result.budgetStopped ? "budget exhausted" : "limit reached");
+              result.budgetStopped ? "budget exhausted"
+                                   : aborted ? "{} digests failed in a row (--abort-after)"_format(consecutiveFailures)
+                                             : "limit reached");
             break;
         }
         if (static_cast<int>(levelRows.size()) <= options.topNotes) {

@@ -178,13 +178,22 @@ static int diaryMigrateCmd(AStringVector args) {
  * Never touches entries or pages: it writes only into the digests folder and the embedding sidecar store.
  * `--digests-dir` redirects the output (a rehearsal builds into a scratch folder), `--hours` caps the summed
  * request time, `--limit` bounds the digests built this run (a smoke run), `--dry-run` clusters and reports
- * without calling the model.
+ * without calling the model. `--llm` and `--model` override the chat endpoint of this run only (the config is
+ * never written, the configured bearer key stays), `--abort-after` stops launching new digests once that many
+ * digests in a row have failed (a run left unattended must not burn the whole budget on an endpoint that went
+ * away).
  */
 static int pyramidBuildCmd(AStringVector args) {
     bool dryRun = false;
     int limit = 0;
     double hours = 0.0;
     AOptional<AString> digestsDir;
+    AOptional<AString> llmBaseUrl;
+    AOptional<AString> model;
+    // three failed digests in a row means nine dead requests in a row (every digest burns MAX_ATTEMPTS first):
+    // a transient hiccup survives this, a gone endpoint does not burn the whole budget
+    constexpr int DEFAULT_ABORT_AFTER = 3;
+    int abortAfter = DEFAULT_ABORT_AFTER;
     for (size_t i = 0; i < args.size(); ++i) {
         if (args[i] == "--dry-run") {
             dryRun = true;
@@ -194,26 +203,43 @@ static int pyramidBuildCmd(AStringVector args) {
             hours = args[++i].toDouble().valueOr(0.0);
         } else if (args[i] == "--digests-dir" && i + 1 < args.size()) {
             digestsDir = args[++i];
+        } else if (args[i] == "--llm" && i + 1 < args.size()) {
+            llmBaseUrl = args[++i];
+        } else if (args[i] == "--model" && i + 1 < args.size()) {
+            model = args[++i];
+        } else if (args[i] == "--abort-after" && i + 1 < args.size()) {
+            abortAfter = static_cast<int>(args[++i].toUInt().valueOr(0));
         } else {
             std::cerr << "unknown option: " << args[i].toStdString() << "\n"
-                      << "usage: kuni pyramid-build [--dry-run] [--limit <n>] [--hours <h>] [--digests-dir <path>]"
+                      << "usage: kuni pyramid-build [--dry-run] [--limit <n>] [--hours <h>] [--digests-dir <path>]\n"
+                         "                          [--llm <base url>] [--model <model>] [--abort-after <n>]"
                       << std::endl;
             return 2;
         }
     }
+    const pyramid::BuildOptions options {
+      .diaryDir = "data/diary",
+      .digestsDir = digestsDir.valueOr(""),
+      .llmOverride = (llmBaseUrl || model) ? AOptional<EndpointAndModel> { EndpointAndModel {
+          .endpoint = { .baseUrl = llmBaseUrl.valueOr(config().llmDiary.endpoint.baseUrl) },
+          .model = model.valueOr(config().llmDiary.model),
+      } }
+                                           : AOptional<EndpointAndModel> {},
+      .limit = limit,
+      .budgetSeconds = hours * 3600.0,
+      .abortAfter = abortAfter,
+      .dryRun = dryRun,
+    };
     IEventLoop::Handle h(&gEventLoop);
     try {
         auto openAI = _new<OpenAIChatImpl>();
         Diary diary(Diary::Init { .diaryDir = "data/diary", .openAI = _<IOpenAIChat>(openAI) });
-        auto future = pyramid::build(pyramid::BuildOptions {
-                                       .diaryDir = "data/diary",
-                                       .digestsDir = digestsDir.valueOr(""),
-                                       .openAI = _<IOpenAIChat>(openAI),
-                                       .limit = limit,
-                                       .budgetSeconds = hours * 3600.0,
-                                       .dryRun = dryRun,
-                                     },
-                                     diary);
+        // the effective values of this run (the key is never printed)
+        const auto llm = pyramid::effectiveLlm(options);
+        std::cout << "pyramid-build: endpoint " << llm.endpoint.baseUrl.toStdString() << ", model "
+                  << llm.model.toStdString() << ", streams " << config().pyramidBuildStreams << ", abort-after "
+                  << options.abortAfter << "\n";
+        auto future = pyramid::build(options, diary);
         while (!future.hasResult()) {
             gEventLoop.iteration();
         }
@@ -229,6 +255,8 @@ static int pyramidBuildCmd(AStringVector args) {
         summary += "; entries used {}, skipped {}"_format(result.entriesUsed, result.entriesSkipped);
         if (result.budgetStopped) {
             summary += "; stopped: budget exhausted (--hours)";
+        } else if (result.abortedAfterFailures > 0) {
+            summary += "; stopped: {} digests failed in a row (--abort-after)"_format(result.abortedAfterFailures);
         } else if (result.limitReached) {
             summary += "; stopped: limit reached (--limit)";
         }
