@@ -1,0 +1,184 @@
+#pragma once
+
+#include <AUI/Common/AOptional.h>
+#include <AUI/Common/AString.h>
+#include <AUI/Common/AStringVector.h>
+#include <AUI/Common/AVector.h>
+#include <AUI/IO/APath.h>
+#include <AUI/Json/AJson.h>
+
+#include <cstdint>
+
+/**
+ * @brief The maintenance journal (`logs/maintenance.jsonl`): the nightly work (digest pyramid, pages, sleep) leaves
+ *       a complete, parseable trace here, so the production logs can answer, per run: did it run and how did it
+ *       end, what the pyramid did, which pages were written, what went wrong.
+ * @details
+ * Append-only JSONL: one JSON object per line, created on first write, thread-safe (the pyramid builder runs
+ * several digests concurrently). Opt-in per process: {@link enable()} is called by `main.cpp` in every mode; until
+ * then {@link log()} only mirrors the line into `ALogger::info("maintenance")` and writes no file. The journal never
+ * throws: a line that cannot be written is warned about once and the run carries on — logging must never break
+ * maintenance.
+ *
+ * Every line carries `ts` (UTC, ISO 8601 with milliseconds), `session` (the run id, empty for events outside a
+ * maintenance run), `trigger`, `event`, then the event's fields. Events outside a maintenance run (the context dump
+ * of the main model) use an empty session and `trigger = "dump"`.
+ *
+ * The event vocabulary is the contract between the writer and `eval/maintenance_report.py`:
+ *
+ * - `session.begin` {trigger}; `session.end` {seconds, outcome, error?} — `outcome` is one of `done`, `failed`,
+ *   `aborted`, `limit`, `budget`;
+ * - `pyramid.plan` {entries_used, entries_skipped, clusters} — level 1's plan; `pyramid.level_done` {level, built,
+ *   failed, kept, digests}; `pyramid.digest` {level, id, outcome, attempts, links_retried, links_code, links_model,
+ *   links_repaired, seconds} — one line per digest, `outcome` is `built` or `failed`; `pyramid.done` {built, failed,
+ *   kept, levels, entries_used, entries_skipped, seconds, stopped_by} — `stopped_by` is one of `complete`, `limit`,
+ *   `budget`, `aborted`;
+ * - `linkify.done` {applied, mode, scanned_entries, changed_entries, links_entries, scanned_digests,
+ *   changed_digests, links_digests, scanned_pages, changed_pages, links_pages, seconds} — `mode` is `titles` or
+ *   `titles+aliases`; a dry run is journaled too, with `applied: false`;
+ * - `page.written` {title, created, entries_linked?} — each page the save path writes in a dump; `dump.saved`
+ *   {entries, pages_created, pages_updated, pieces_rejected} — once per dump, at the end;
+ * - `maintenance.error` {stage, what} — anything caught that the run survives;
+ * - the sleep events (`sleep.begin`, `sleep.end`, `sleep.extended`) and the page-list events (`pages.pass`,
+ *   `pages.list_enqueued`, `pages.list_delivered`, `pages.list_acted`) belong to the later maintenance tasks; their
+ *   fields already sit in {@link Fields}, so the tasks only fill them.
+ */
+namespace maintenance_log {
+
+/**
+ * @brief A maintenance run. The id is the start of the run in local time (`20261211-024012`), so a human comparing
+ *       with the local night logs finds the run; `ts` stays UTC.
+ */
+struct Session {
+    AString id;
+    AString trigger;
+};
+
+/**
+ * @brief The payload fields of an event; whatever is left unset is not written. The member order is the key order of
+ *       the written line and the order every call site initializes the fields in (designated initializers require
+ *       it), so `seconds` closes the line.
+ */
+struct Fields {
+    AOptional<int> level;             ///< pyramid.*: the level the digest belongs to.
+    AOptional<AString> id;            ///< pyramid.digest: the digest id (`digest-L1-0001`).
+
+    /**
+     * @brief pyramid.digest: `built` / `failed`; session.end: `done` / `failed` / `aborted` / `limit` / `budget`.
+     */
+    AOptional<AString> outcome;
+
+    AOptional<int> attempts;          ///< pyramid.digest: requests spent on the digest (the heated retry included).
+    AOptional<int> built;             ///< digests (or pages) written by this run / this level.
+    AOptional<int> failed;            ///< digests whose answer never became a note.
+    AOptional<int> kept;              ///< digests kept from previous runs.
+    AOptional<int> digests;           ///< pyramid.level_done: digests the level holds after the run.
+    AOptional<int> levels;            ///< pyramid.done: the level the run stopped on.
+    AOptional<int> entriesUsed;       ///< entries that took part in level 1.
+    AOptional<int> entriesSkipped;    ///< entries without a stored embedding.
+    AOptional<int> clusters;          ///< pyramid.plan: level 1's cluster count.
+    AOptional<int> entries;           ///< dump.saved: entries saved by the dump; pages.pass: entries scanned.
+    AOptional<AString> title;         ///< page.written: the title of the page.
+
+    /**
+     * @brief page.written: no page with that title or id existed before the save.
+     */
+    AOptional<bool> created;
+
+    AOptional<int> entriesLinked;     ///< page.written: the page note's [[wikilinks]] that name an existing entry.
+    AOptional<int> pagesCreated;      ///< dump.saved: pages the dump created.
+    AOptional<int> pagesUpdated;      ///< dump.saved: pages the dump replaced.
+    AOptional<int> piecesRejected;    ///< dump.saved: pieces not stored (junk, rejected page pieces, plagiarism).
+    AOptional<int> linksRetried;      ///< pyramid.digest: digests whose kept text came from the heated retry (0/1).
+    AOptional<int> linksModel;        ///< pyramid.digest: links the model wrote.
+    AOptional<int> linksCode;         ///< pyramid.digest: links the code added over the model's.
+    AOptional<int> linksRepaired;     ///< pyramid.digest: broken fragments the mechanical repair fixed.
+
+    /**
+     * @brief linkify.done: false for a dry run.
+     */
+    AOptional<bool> applied;
+
+    /**
+     * @brief linkify.done: `titles` / `titles+aliases`.
+     */
+    AOptional<AString> mode;
+
+    AOptional<int> scannedEntries;    ///< linkify.done per scope.
+    AOptional<int> changedEntries;    ///< linkify.done per scope.
+    AOptional<int> linksEntries;      ///< linkify.done per scope.
+    AOptional<int> scannedDigests;    ///< linkify.done per scope.
+    AOptional<int> changedDigests;    ///< linkify.done per scope.
+    AOptional<int> linksDigests;      ///< linkify.done per scope.
+    AOptional<int> scannedPages;      ///< linkify.done per scope.
+    AOptional<int> changedPages;      ///< linkify.done per scope.
+    AOptional<int> linksPages;        ///< linkify.done per scope.
+
+    /**
+     * @brief pyramid.done: `complete` / `limit` / `budget` / `aborted`.
+     */
+    AOptional<AString> stoppedBy;
+
+    /**
+     * @brief maintenance.error: what was going on when it was caught.
+     */
+    AOptional<AString> stage;
+
+    /**
+     * @brief maintenance.error: the message.
+     */
+    AOptional<AString> what;
+
+    /**
+     * @brief session.end: the message of a failed run.
+     */
+    AOptional<AString> error;
+
+    AOptional<int> sleepMinutes;      ///< sleep.begin (a later task).
+    AOptional<int> sleptMinutes;      ///< sleep.end (a later task).
+    AOptional<int> extendedMinutes;   ///< sleep.end (a later task).
+    AOptional<int> waitedMinutes;     ///< sleep.extended (a later task).
+    AOptional<int> entriesScanned;    ///< pages.pass (a later task).
+
+    // ---- title lists (the later page-list tasks)
+    AOptional<AStringVector> createdTitles;
+    AOptional<AStringVector> grownTitles;
+    AOptional<AStringVector> candidatesTitles;
+    AOptional<AStringVector> writtenTitles;
+    AOptional<AStringVector> notWrittenTitles;
+
+    AOptional<double> seconds;        ///< how long the digest / run / dump took.
+
+    /**
+     * @brief The fields as a JSON object, unset ones left out, in declaration order.
+     */
+    [[nodiscard]] AJson toJson() const;
+};
+
+/**
+ * @brief Points the journal at `file` (`logs/maintenance.jsonl` in the working directory by default). Tests pass a
+ *       scratch path.
+ */
+void enable(APath file = APath("logs") / "maintenance.jsonl");
+
+/**
+ * @brief Back to the disabled state: {@link log} mirrors only. Tests use it to isolate themselves.
+ */
+void disable();
+
+/**
+ * @brief Starts a run: makes the session id and writes `session.begin`.
+ */
+Session begin(AStringView trigger);
+
+/**
+ * @brief Writes one event line of the run and mirrors it into the logger.
+ */
+void log(const Session& session, AStringView event, Fields fields = {});
+
+/**
+ * @brief Writes `session.end` ({@link Fields#seconds}, {@link Fields#outcome}, optional {@link Fields#error}).
+ */
+void end(const Session& session, Fields fields = {});
+
+}   // namespace maintenance_log

@@ -1,11 +1,55 @@
 #pragma once
+#include "AUI/Common/AByteBuffer.h"
+#include "AUI/IO/AFileInputStream.h"
 #include "AUI/IO/APath.h"
+#include "AUI/Json/AJson.h"
 #include "AppBase.h"
+#include "MaintenanceLog.h"
 #include "OpenAIChatImpl.h"
 
 #include <gmock/gmock.h>
 
 static const auto TEST_DATA = APath(__FILE__).parent() / "data";
+
+
+/**
+ * @brief Points the maintenance journal at a scratch file for the test and restores the disabled state afterwards:
+ *       the journal is a process-wide singleton shared by all suites. The scratch file is removed first, so the
+ *       test reads only its own lines.
+ */
+struct MaintenanceJournalGuard {
+    APath file;
+
+    explicit MaintenanceJournalGuard(AStringView name) : file(APath("test_data") / AString(name)) {
+        if (file.isRegularFileExists()) {
+            file.removeFile();
+        }
+        maintenance_log::enable(file);
+    }
+    ~MaintenanceJournalGuard() { maintenance_log::disable(); }
+};
+
+
+/**
+ * @brief The journal file's lines as parsed JSON objects, in order (a trailing fragment of an interrupted write
+ *       would not parse and is skipped, as the report script does).
+ */
+inline AVector<AJson> readMaintenanceJournal(const APath& file) {
+    AVector<AJson> lines;
+    if (!file.isRegularFileExists()) {
+        return lines;
+    }
+    for (const auto& line : AString::fromUtf8(AByteBuffer::fromStream(AFileInputStream(file))).split('\n')) {
+        if (line.empty()) {
+            continue;
+        }
+        try {
+            lines << AJson::fromString(line);
+        } catch (const AException&) {
+        }
+    }
+    return lines;
+}
 
 
 class AppMock : public AppBase {

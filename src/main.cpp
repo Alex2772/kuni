@@ -1,6 +1,7 @@
 #include "App.h"
 #include "DiaryLinkify.h"
 #include "IPlugin.h"
+#include "MaintenanceLog.h"
 #include "PyramidBuild.h"
 
 #include "tools/digest_overview.h"
@@ -360,6 +361,9 @@ static int diaryLinkifyCmd(AStringVector args) {
 
 AUI_ENTRY {
     config();   // load config
+    // the maintenance journal is on in every mode (the app, the proxy, the CLI commands that journal); until a run
+    // writes into it, the file does not exist
+    maintenance_log::enable();
     if (auto it = std::find(args.begin(), args.end(), "database-query"); it != args.end()) {
         if (++it == args.end()) {
             std::cerr << "usage: kuni database-query \"<query>\"" << std::endl;
