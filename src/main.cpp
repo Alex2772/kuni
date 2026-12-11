@@ -247,7 +247,8 @@ static int pyramidBuildCmd(AStringVector args) {
  * below their header lines (the flags combine). Dry run by default: the run reports and writes nothing until
  * `--apply` is given. The report also carries the declension measurement — per page, the words that start with the
  * page's title or an alias minus its last one or two letters and are not the name itself: what the exact matching
- * the linking performs misses, to decide on stem matching by numbers first.
+ * the linking performs misses. Links are made for exact forms only (`Пётр` matches, `Петра` does not); the owner
+ * decided against a stem rule (2026-12-11).
  */
 static int diaryLinkifyCmd(AStringVector args) {
     diary_linkify::Options options { .diaryDir = "data/diary" };
