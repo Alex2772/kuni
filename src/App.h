@@ -74,6 +74,7 @@
 
 #include "PyramidBuild.h"
 #include "SleepConsolidation.h"
+#include "PageLifecycle.h"
 
 
 #include <Diary.h>
@@ -282,13 +283,24 @@ public:
      * @brief The work of one sleep, running next to it without a time budget of its own: the stages compose here,
      *       the outcome tells the sleep how the night ended.
      * @details
-     * The consolidator runs `pyramid::buildIncremental` over the diary and stops on three digests failed in a row
-     * (an endpoint that went away must not burn the whole night); whatever it does not finish waits for the next
-     * sleep. No time limit: a sleep that ends early is extended until this returns (see SleepConsolidation.h).
+     * The page pass goes first: the digests written the same night link the pages created that night. It runs to
+     * the end (no time budget; only five failed requests in a row or a per-entry give-up stop it early) and is
+     * journaled through the sleep's session; a pass that stopped on failures does not prevent the pyramid. Then
+     * `pyramid::buildIncremental` over the diary, which stops on three digests failed in a row (an endpoint that
+     * went away must not burn the whole night); whatever it does not finish waits for the next sleep. No time
+     * limit: a sleep that ends early is extended until this returns (see SleepConsolidation.h).
      */
     AFuture<sleep_consolidation::Outcome> consolidateWhileAsleep(const maintenance_log::Session& session) {
-        // Alex2772 (11 Dec 2026): the pyramid build is the only stage for now; a later task slots the page pass
-        // in here, before the pyramid.
+        // Alex2772 (11 Dec 2026): the page pass runs before the pyramid, so the digests of the same night link
+        // the pages created that night.
+        try {
+            co_await page_lifecycle::runPass(
+              page_lifecycle::PassOptions { .diaryDir = diary().directory(), .openAI = openAI(), .session = session },
+              diary());
+        } catch (const AException& e) {
+            maintenance_log::log(session, "maintenance.error", { .stage = "pages.pass", .what = e.getMessage() });
+        }
+
         auto options = pyramid::BuildOptions {
           .diaryDir = "data/diary",
           .openAI = openAI(),
