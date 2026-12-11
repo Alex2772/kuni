@@ -2,6 +2,7 @@
 #include "DiaryLinkify.h"
 #include "IPlugin.h"
 #include "MaintenanceLog.h"
+#include "PageLifecycle.h"
 #include "PyramidBuild.h"
 
 #include "tools/digest_overview.h"
@@ -409,6 +410,171 @@ static int diaryLinkifyCmd(AStringVector args) {
     }
 }
 
+/**
+ * @brief "pages-pass" mode: one nightly entity pass by hand (the page lifecycle, see PageLifecycle.h): extraction
+ *       over the entries the state has not seen, resolution against the pages, page creation for the names that
+ *       three or more entries mention, and the grown/candidate list for the next dump. `--dry-run` reports what
+ *       would be scanned without model calls, nothing written; `--limit <n>` bounds the entries of this run.
+ */
+static int pagesPassCmd(AStringVector args) {
+    bool dryRun = false;
+    int limit = 0;
+    for (size_t i = 0; i < args.size(); ++i) {
+        if (args[i] == "--dry-run") {
+            dryRun = true;
+        } else if (args[i] == "--limit" && i + 1 < args.size()) {
+            limit = static_cast<int>(args[++i].toUInt().valueOr(0));
+        } else {
+            std::cerr << "unknown option: " << args[i].toStdString() << "\n"
+                      << "usage: kuni pages-pass [--dry-run] [--limit <n>]" << std::endl;
+            return 2;
+        }
+    }
+    IEventLoop::Handle h(&gEventLoop);
+    const auto session = maintenance_log::begin("cli");
+    const auto startedAt = std::chrono::steady_clock::now();
+    try {
+        auto openAI = _new<OpenAIChatImpl>();
+        Diary diary(Diary::Init { .diaryDir = "data/diary", .openAI = _<IOpenAIChat>(openAI) });
+        page_lifecycle::PassOptions options { .diaryDir = "data/diary",
+                                              .openAI = _<IOpenAIChat>(openAI),
+                                              .session = session,
+                                              .dryRun = dryRun,
+                                              .limit = limit };
+        auto future = page_lifecycle::runPass(std::move(options), diary);
+        while (!future.hasResult()) {
+            gEventLoop.iteration();
+        }
+        const auto result = *future;
+        if (dryRun) {
+            std::cout << "dry run: {} entr{} would be scanned, nothing written\n"_format(
+              result.entriesScanned, result.entriesScanned == 1 ? "y" : "ies");
+        } else {
+            std::cout << "pages-pass: {} entr{} scanned in {} request(s), {} page(s) created"_format(
+              result.entriesScanned, result.entriesScanned == 1 ? "y" : "ies", result.requests,
+              result.pagesCreated);
+            if (!result.createdTitles.empty()) {
+                std::cout << " ({})"_format(result.createdTitles.join(", "));
+            }
+            std::cout << "\n";
+            if (!result.grownTitles.empty()) {
+                std::cout << "grown: {}\n"_format(result.grownTitles.join(", "));
+            }
+            if (!result.candidatesTitles.empty()) {
+                std::cout << "candidates: {}\n"_format(result.candidatesTitles.join(", "));
+            }
+            if (result.stoppedByFailures) {
+                std::cout << "stopped: requests failed in a row; the rest waits for the next pass\n";
+            }
+        }
+        maintenance_log::end(session, { .outcome = result.stoppedByFailures ? AString("aborted") : AString("done"),
+                                        .seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                                                                  startedAt)
+                                                     .count() });
+        return 0;
+    } catch (const AException& e) {
+        maintenance_log::end(session,
+                             { .outcome = "failed",
+                               .error = e.getMessage(),
+                               .seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - startedAt)
+                                            .count() });
+        std::cerr << "pages-pass failed: " << e.getMessage().toStdString() << std::endl;
+        return 1;
+    }
+}
+
+/**
+ * @brief "pages-bootstrap" mode: rebuilds the pages state from the diary without any model call — every entry
+ *       becomes scanned, every page starts with its current modification time and a zero count. The migration
+ *       step a new instance runs before its first sleep: without it the first sleep would run the entity pass
+ *       over the whole diary. `--discover` additionally runs the extraction over all entries and creates the
+ *       missing pages, never overwriting a page file (`--limit <n>` and `--abort-after <n>` apply to it);
+ *       the entries it could not extract stay unscanned for the nightly pass.
+ */
+static int pagesBootstrapCmd(AStringVector args) {
+    bool dryRun = false;
+    bool discover = false;
+    int limit = 0;
+    int abortAfter = 0;
+    for (size_t i = 0; i < args.size(); ++i) {
+        if (args[i] == "--dry-run") {
+            dryRun = true;
+        } else if (args[i] == "--discover") {
+            discover = true;
+        } else if (args[i] == "--limit" && i + 1 < args.size()) {
+            limit = static_cast<int>(args[++i].toUInt().valueOr(0));
+        } else if (args[i] == "--abort-after" && i + 1 < args.size()) {
+            abortAfter = static_cast<int>(args[++i].toUInt().valueOr(0));
+        } else {
+            std::cerr << "unknown option: " << args[i].toStdString() << "\n"
+                      << "usage: kuni pages-bootstrap [--dry-run] [--discover] [--limit <n>] [--abort-after <n>]"
+                      << std::endl;
+            return 2;
+        }
+    }
+    IEventLoop::Handle h(&gEventLoop);
+    const auto session = maintenance_log::begin("cli");
+    const auto startedAt = std::chrono::steady_clock::now();
+    try {
+        auto openAI = _new<OpenAIChatImpl>();
+        Diary diary(Diary::Init { .diaryDir = "data/diary", .openAI = _<IOpenAIChat>(openAI) });
+        const auto adopted = page_lifecycle::bootstrap(diary, "data/diary", dryRun);
+        std::cout << "pages-bootstrap: {} entr{} adopted, {} page(s) tracked\n"_format(
+          adopted.entriesScanned, adopted.entriesScanned == 1 ? "y" : "ies", adopted.pagesTracked);
+        if (!discover) {
+            std::cout << (dryRun ? "dry run: nothing written; pass --discover to also create the missing pages"
+                                 : "state rebuilt; no model calls made")
+                      << "\n";
+            maintenance_log::end(session,
+                                 { .outcome = "done",
+                                   .seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                                                            startedAt)
+                                                  .count() });
+            return 0;
+        }
+        page_lifecycle::PassOptions options { .diaryDir = "data/diary",
+                                              .openAI = _<IOpenAIChat>(openAI),
+                                              .session = session,
+                                              .dryRun = dryRun,
+                                              .limit = limit,
+                                              .discover = true,
+                                              .abortAfter = abortAfter };
+        auto future = page_lifecycle::runPass(std::move(options), diary);
+        while (!future.hasResult()) {
+            gEventLoop.iteration();
+        }
+        const auto result = *future;
+        if (dryRun) {
+            std::cout << "dry run: {} entr{} would be scanned, nothing written\n"_format(
+              result.entriesScanned, result.entriesScanned == 1 ? "y" : "ies");
+        } else {
+            std::cout << "discover: {} entr{} scanned in {} request(s), {} page(s) created"_format(
+              result.entriesScanned, result.entriesScanned == 1 ? "y" : "ies", result.requests,
+              result.pagesCreated);
+            if (!result.createdTitles.empty()) {
+                std::cout << " ({})"_format(result.createdTitles.join(", "));
+            }
+            std::cout << "\n";
+            if (result.stoppedByFailures) {
+                std::cout << "stopped: requests failed in a row; run pages-bootstrap --discover again\n";
+            }
+        }
+        maintenance_log::end(session, { .outcome = result.stoppedByFailures ? AString("aborted") : AString("done"),
+                                        .seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                                                                  startedAt)
+                                                     .count() });
+        return 0;
+    } catch (const AException& e) {
+        maintenance_log::end(session,
+                             { .outcome = "failed",
+                               .error = e.getMessage(),
+                               .seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - startedAt)
+                                            .count() });
+        std::cerr << "pages-bootstrap failed: " << e.getMessage().toStdString() << std::endl;
+        return 1;
+    }
+}
+
 AUI_ENTRY {
     config();   // load config
     // the maintenance journal is on in every mode (the app, the proxy, the CLI commands that journal); until a run
@@ -429,6 +595,12 @@ AUI_ENTRY {
     }
     if (auto it = std::find(args.begin(), args.end(), "diary-linkify"); it != args.end()) {
         return diaryLinkifyCmd({ it + 1, args.end() });
+    }
+    if (auto it = std::find(args.begin(), args.end(), "pages-bootstrap"); it != args.end()) {
+        return pagesBootstrapCmd({ it + 1, args.end() });
+    }
+    if (auto it = std::find(args.begin(), args.end(), "pages-pass"); it != args.end()) {
+        return pagesPassCmd({ it + 1, args.end() });
     }
     if (args.contains("--debug")) {
         ALogger::info(LOG_TAG) << "--debug mode enabled; service is not running";
