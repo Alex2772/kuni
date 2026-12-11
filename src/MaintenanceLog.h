@@ -77,7 +77,7 @@ struct Fields {
     AOptional<int> entriesUsed;       ///< entries that took part in level 1.
     AOptional<int> entriesSkipped;    ///< entries without a stored embedding.
     AOptional<int> clusters;          ///< pyramid.plan: level 1's cluster count.
-    AOptional<int> entries;           ///< dump.saved: entries saved by the dump; pages.pass: entries scanned.
+    AOptional<int> entries;           ///< dump.saved: entries saved by the dump.
     AOptional<AString> title;         ///< page.written: the title of the page.
 
     /**
