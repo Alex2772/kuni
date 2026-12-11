@@ -33,6 +33,12 @@ struct BuildOptions {
     _<IOpenAIChat> openAI;
 
     /**
+     * @brief Overrides the chat endpoint and model of this run (`general.llm_diary` when empty). This run only:
+     *       the config is never written, and the configured bearer key is kept ({@link effectiveLlm}).
+     */
+    AOptional<EndpointAndModel> llmOverride;
+
+    /**
      * @brief Stop after this many digests built in this run (0 = no limit): a knob for smoke runs.
      */
     int limit = 0;
@@ -42,6 +48,17 @@ struct BuildOptions {
      *       (0 = unlimited).
      */
     double budgetSeconds = 0.0;
+
+    /**
+     * @brief Stop launching new digests once this many completed digests in a row have failed (0 = never abort);
+     *       the digests in flight finish.
+     * @details
+     * "In a row" means: no success among the last `abortAfter` completed outcomes of the run. A digest that gave
+     * up after its temperature-0 attempts is one failure, the budget-stop outcome (nothing spent) counts as
+     * neither, and every success resets the count. The run stops cleanly and a later one resumes as usual: an
+     * endpoint that went away must not burn the whole budget.
+     */
+    int abortAfter = 0;
 
     /**
      * @brief Cluster and report only: no model calls, nothing written.
@@ -108,7 +125,19 @@ struct BuildResult {
      * @brief The per-run limit was reached before the pyramid was complete.
      */
     bool limitReached = false;
+
+    /**
+     * @brief The run stopped because this many digests in a row had failed ({@link BuildOptions::abortAfter});
+     *       0 = no abort.
+     */
+    int abortedAfterFailures = 0;
 };
+
+/**
+ * @brief The chat endpoint this run talks to: the override with the configured bearer key, else
+ *       `general.llm_diary`.
+ */
+EndpointAndModel effectiveLlm(const BuildOptions& options);
 
 /**
  * @brief Builds the whole digest pyramid over the diary of the working directory: level 1 from clusters of
