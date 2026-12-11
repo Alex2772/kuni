@@ -286,6 +286,64 @@ TEST(PageLifecycleUnit, OneAndTwoEntriesAreCandidates) {
     EXPECT_TRUE(tail.contains("[["));   // the candidates carry links to their entries
 }
 
+TEST(PageLifecycleUnit, FunctionWordsNeverBecomeNames) {
+    Fixture f("pages_lifecycle_function_words_diary");
+    f.saveEntry(BASE + 0, "мне написали странное сообщение вечером");
+    f.saveEntry(BASE + 100, "мне снова пришло то же самое");
+    f.saveEntry(BASE + 200, "мне это надоело окончательно");
+    f.onChat = [](const IOpenAIChat::Params&, const IOpenAIChat::Session&) -> AString {
+        return R"([{"name": "мне"}])";
+    };
+
+    const auto result = f.pass();
+
+    // a pronoun names nothing: no group, no draft (three extractions, not a single page call), no page
+    EXPECT_EQ(result.requests, 3);
+    EXPECT_EQ(result.pagesCreated, 0);
+    const auto state = f.state();
+    EXPECT_TRUE(state.names.empty());
+    EXPECT_TRUE(state.pending.empty());
+    EXPECT_EQ(state.scanned.size(), 3);
+}
+
+TEST(PageLifecycleUnit, FunctionWordsAreFilteredFromAliasMaterial) {
+    Fixture f("pages_lifecycle_alias_words_diary");
+    f.saveEntry(BASE + 0, "Лиса гуляла по парку номер ноль");
+    f.saveEntry(BASE + 100, "Лиса рисует акварелью");
+    f.saveEntry(BASE + 200, "Вечером снова гуляла Лиса, мы пили чай");
+    f.onChat = [&](const IOpenAIChat::Params& params, const IOpenAIChat::Session&) -> AString {
+        if (isDraftPrompt(params)) {
+            return draftAnswer("Лиса", "", GOOD_LISA_NOTE);
+        }
+        // the model hands the pronouns over as spellings of a real entity: they must not become aliases
+        return R"([{"name": "Лиса", "also": ["мне", "мной", "FoxRunner"]}])";
+    };
+
+    const auto result = f.pass();
+
+    ASSERT_EQ(result.pagesCreated, 1);
+    const auto page = f.diary.pages().list().front();
+    ASSERT_EQ(page.aliases.size(), 1);
+    EXPECT_EQ(page.aliases.first(), "FoxRunner");
+}
+
+TEST(PageLifecycleUnit, NameContainingAFunctionWordIsKept) {
+    Fixture f("pages_lifecycle_minister_diary");
+    f.saveEntry(BASE + 0, "министр мне обещал новую школу");
+    f.saveEntry(BASE + 100, "министр мне снова обещал, но уже дождь");
+    f.onChat = namingByBody({ { "министр", "министр мне" } });
+
+    const auto result = f.pass();
+
+    // «министр мне» merely contains a function word: the name stays
+    EXPECT_EQ(result.pagesCreated, 0);
+    const auto state = f.state();
+    ASSERT_EQ(state.names.size(), 1);
+    EXPECT_EQ(state.names.at("министр мне").entries.size(), 2);
+    ASSERT_EQ(state.pending.candidates.size(), 1);
+    EXPECT_EQ(state.pending.candidates.first().name, "министр мне");
+}
+
 TEST(PageLifecycleUnit, NoMergeByContainment) {
     Fixture f("pages_lifecycle_containment_diary");
     f.saveEntry(BASE + 0, "Пётр Смирнов пришёл на встречу");
