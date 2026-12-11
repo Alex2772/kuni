@@ -457,8 +457,8 @@ inline AVector<LinkifyCandidate> linkifyCandidates(const AVector<Pages::Page>& p
  *
  * // Alex2772 (11 Dec 2026): by default the linking matches titles only. Aliases are for resolving — the links the
  * model writes itself (`normalizeLinks`) and the lookups of `page_find` — not for wrapping: pages carry role words
- * and lowercase spellings as aliases, and wrapping them links ten times more and links wrong (a lowercase alias can
- * be a common word). `misc.linkify_page_aliases` turns the alias wrapping on.
+ * and lowercase spellings as aliases, and wrapping them links wrong (a lowercase alias can be a common word) and
+ * adds two and a half times as many links again. `misc.linkify_page_aliases` turns the alias wrapping on.
  */
 inline AString linkifyPageTitles(AStringView note, const AVector<Pages::Page>& pages, bool linkAliases = false) {
     if (pages.empty()) {
