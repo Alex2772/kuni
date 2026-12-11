@@ -5,10 +5,13 @@
 #include "PyramidCluster.h"
 
 #include <AUI/Common/AString.h>
+#include <AUI/Common/AVector.h>
 #include <AUI/IO/APath.h>
 #include <AUI/Thread/AFuture.h>
 
 #include <cstdint>
+#include <functional>
+#include <random>
 
 class Diary;
 
@@ -89,6 +92,33 @@ struct BuildOptions {
 };
 
 /**
+ * @brief One row of {@link BuildResult::dueByLevel}: the dry-run report of a pyramid level's roll-up.
+ */
+struct IncrementalLevelDue {
+    /**
+     * @brief The level whose uncovered digests are counted (its roll-up would produce level + 1).
+     */
+    int level = 0;
+
+    /**
+     * @brief Digests of this level no digest of the level above names.
+     */
+    int uncovered = 0;
+
+    /**
+     * @brief True when the level sits under a level above (an intermediate level): the roll-up runs as soon as
+     *       {@link pyramid_cluster::TARGET} uncovered digests have accumulated. False for the top level: there the
+     *       roll-up runs only past {@link BuildOptions::topNotes}.
+     */
+    bool rollUpDue = false;
+
+    /**
+     * @brief True when nothing sits above this level yet (see {@link rollUpDue}).
+     */
+    bool top = false;
+};
+
+/**
  * @brief Counters of a finished (or stopped) build.
  */
 struct BuildResult {
@@ -138,6 +168,18 @@ struct BuildResult {
      *       0 = no abort.
      */
     int abortedAfterFailures = 0;
+
+    /**
+     * @brief Dry run of {@link buildIncremental} only: the level-1 digests the uncovered entries would be built
+     *       into ({@link entriesUsed} holds their count).
+     */
+    int estimatedClusters = 0;
+
+    /**
+     * @brief Dry run of {@link buildIncremental} only: per level, how many digests are uncovered and whether a
+     *       roll-up is due. Empty for a real run.
+     */
+    AVector<IncrementalLevelDue> dueByLevel;
 };
 
 /**
@@ -161,5 +203,58 @@ EndpointAndModel effectiveLlm(const BuildOptions& options);
  * not implemented: every run is a full build over what the output folder lacks.
  */
 AFuture<BuildResult> build(BuildOptions options, Diary& diary);
+
+/**
+ * @brief The seed picker of the nightly build: the most recent item with probability
+ *       {@link MOST_RECENT_SEED_PROBABILITY}, a uniform random one otherwise — the rule the retired
+ *       `Diary::sleepingConsolidation` picked its target entry by.
+ * @details
+ * `count` is the number of uncovered items; they arrive in id order (oldest first), so the most recent one is the
+ * last. Returns an index in `[0, count)`.
+ */
+constexpr double MOST_RECENT_SEED_PROBABILITY = 0.8;
+
+std::size_t pickSeedIndex(std::size_t count, std::default_random_engine& random);
+
+/**
+ * @brief Picks a seed among `count` uncovered items, an index in `[0, count)`. The nightly build uses
+ *       {@link pickSeedIndex} over `gRandomEngine`; tests plug their own.
+ */
+using SeedPicker = std::function<std::size_t(std::size_t count)>;
+
+/**
+ * @brief Clusters the uncovered items the way a night picks them: a seed, then its nearest uncovered neighbours
+ *       by cosine similarity, up to `target` members in total; repeat over the rest. A lone item becomes a cluster
+ *       of one.
+ * @details
+ * Pure function over the vectors of the uncovered items only — a covered one is not in the matrix and can never be
+ * picked. O(n²·dim) in the worst case: callers run it on the thread pool ({@link buildIncremental} does).
+ */
+AVector<AVector<std::size_t>> seedAndNearestClusters(const pyramid_cluster::VectorMatrix& vectors,
+                                                     const SeedPicker& picksSeed, int target = pyramid_cluster::TARGET);
+
+/**
+ * @brief What one sleep consolidates: the incremental pyramid build over what the digests folder does not cover
+ *       yet, always to the end, never rewriting an existing digest.
+ * @details
+ * Level 1: the entries with a stored embedding that no level-1 digest names as a source are clustered the
+ * seed-and-nearest way ({@link seedAndNearestClusters}) and built into new digests; a lone entry becomes a digest
+ * of one source. Then the climb: the digests of level n that no digest of level n+1 names are rolled up — at an
+ * intermediate level while at least {@link pyramid_cluster::TARGET} of them have accumulated (fewer wait for a
+ * later sleep), at the top level only while more than {@link BuildOptions::topNotes} are uncovered — until a level
+ * has nothing due. Numbering continues after the highest existing number of the level; an existing digest file is
+ * never modified.
+ *
+ * No time budget of its own: the sleep passes `budgetSeconds = 0` and the run takes as long as it takes. The only
+ * guard is {@link BuildOptions::abortAfter} (the sleep passes 3): when that many digests in a row have failed, the
+ * run stops cleanly and the rest waits for the next sleep. `limit` (a smoke run) and `dryRun` (the plan and the
+ * per-level due counts, no model calls, nothing written) work as in {@link build}.
+ *
+ * The journal goes through {@link BuildOptions::session} (the sleep passes its session, so the pyramid events land
+ * in it): `pyramid.plan`, per level `pyramid.level_done`, per digest `pyramid.digest`, and `pyramid.done` with
+ * `stopped_by` = `complete` / `limit` / `aborted`. Entries without a stored embedding are counted
+ * ({@link BuildResult::entriesSkipped}) and skipped, never embedded.
+ */
+AFuture<BuildResult> buildIncremental(BuildOptions options, Diary& diary);
 
 }   // namespace pyramid
