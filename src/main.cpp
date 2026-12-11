@@ -183,9 +183,15 @@ static int diaryMigrateCmd(AStringVector args) {
  * never written, the configured bearer key stays), `--abort-after` stops launching new digests once that many
  * digests in a row have failed (a run left unattended must not burn the whole budget on an endpoint that went
  * away).
+ *
+ * `--incremental` runs instead what one sleep consolidates (pyramid::buildIncremental): only what the existing
+ * digests do not cover yet, always to the end, never rewriting an existing digest; `--hours` does not apply — the
+ * night has no time budget of its own. With `--dry-run` it prints what is due: the uncovered entries, the
+ * estimated level-1 digests, and per level the uncovered digests and whether a roll-up is due.
  */
 static int pyramidBuildCmd(AStringVector args) {
     bool dryRun = false;
+    bool incremental = false;
     int limit = 0;
     double hours = 0.0;
     AOptional<AString> digestsDir;
@@ -198,6 +204,8 @@ static int pyramidBuildCmd(AStringVector args) {
     for (size_t i = 0; i < args.size(); ++i) {
         if (args[i] == "--dry-run") {
             dryRun = true;
+        } else if (args[i] == "--incremental") {
+            incremental = true;
         } else if (args[i] == "--limit" && i + 1 < args.size()) {
             limit = static_cast<int>(args[++i].toUInt().valueOr(0));
         } else if (args[i] == "--hours" && i + 1 < args.size()) {
@@ -212,8 +220,9 @@ static int pyramidBuildCmd(AStringVector args) {
             abortAfter = static_cast<int>(args[++i].toUInt().valueOr(0));
         } else {
             std::cerr << "unknown option: " << args[i].toStdString() << "\n"
-                      << "usage: kuni pyramid-build [--dry-run] [--limit <n>] [--hours <h>] [--digests-dir <path>]\n"
-                         "                          [--llm <base url>] [--model <model>] [--abort-after <n>]"
+                      << "usage: kuni pyramid-build [--incremental] [--dry-run] [--limit <n>] [--hours <h>]\n"
+                         "                          [--digests-dir <path>] [--llm <base url>] [--model <model>]\n"
+                         "                          [--abort-after <n>]"
                       << std::endl;
             return 2;
         }
@@ -236,22 +245,34 @@ static int pyramidBuildCmd(AStringVector args) {
           } }
                                                : AOptional<EndpointAndModel> {},
           .limit = limit,
-          .budgetSeconds = hours * 3600.0,
+          // the incremental build has no time budget of its own (it runs next to the sleep for as long as it takes)
+          .budgetSeconds = incremental ? 0.0 : hours * 3600.0,
           .abortAfter = abortAfter,
           .dryRun = dryRun,
         };
         Diary diary(Diary::Init { .diaryDir = "data/diary", .openAI = _<IOpenAIChat>(openAI) });
         // the effective values of this run (the key is never printed)
         const auto llm = pyramid::effectiveLlm(options);
-        std::cout << "pyramid-build: endpoint " << llm.endpoint.baseUrl.toStdString() << ", model "
-                  << llm.model.toStdString() << ", streams " << config().pyramidBuildStreams << ", abort-after "
-                  << options.abortAfter << "\n";
+        std::cout << "pyramid-build: " << (incremental ? "incremental, " : "") << "endpoint "
+                  << llm.endpoint.baseUrl.toStdString() << ", model " << llm.model.toStdString() << ", streams "
+                  << config().pyramidBuildStreams << ", abort-after " << options.abortAfter << "\n";
         options.session = session;
-        auto future = pyramid::build(options, diary);
+        auto future = incremental ? pyramid::buildIncremental(options, diary) : pyramid::build(options, diary);
         while (!future.hasResult()) {
             gEventLoop.iteration();
         }
         const auto result = *future;
+        if (dryRun && incremental) {
+            std::cout << "dry run: {} uncovered entr{}, {} level-1 digest(s) would be built\n"_format(
+              result.entriesUsed, result.entriesUsed == 1 ? "y" : "ies", result.estimatedClusters);
+            for (const auto& due : result.dueByLevel) {
+                std::cout << "level {}: {} uncovered digest(s), {}{}\n"_format(
+                  due.level, due.uncovered, due.rollUpDue ? "roll-up due" : "no roll-up due",
+                  due.top ? " (top)" : "");
+            }
+            maintenance_log::end(session, { .outcome = "done", .seconds = journalSeconds() });
+            return 0;
+        }
         AString summary = "{} digest{} built over {} level{}"_format(
           result.built, result.built == 1 ? "" : "s", result.levels, result.levels == 1 ? "" : "s");
         if (result.kept > 0) {
