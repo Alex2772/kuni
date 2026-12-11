@@ -87,9 +87,6 @@
 // clang-format on
 
 struct Config {
-    // these are technical constants that are not interesting for consumers
-    static constexpr auto SLEEP_MAX_TIME = std::chrono::hours(6);
-
     enum class LockdownMode {
         NONE, // public
         CONTACTS_ONLY,

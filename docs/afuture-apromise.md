@@ -299,7 +299,7 @@ AFuture<bool>    isAccessibleFromLockdown(ITelegramClient& telegram, int64_t cha
 // Void async (только сигнализируют о завершении)
 AFuture<> formatChatSingle(ITelegramClient& telegram, AString& result, td::td_api::chat& chat);
 AFuture<> diaryDumpMessages();
-AFuture<> sleepingConsolidation();
+AFuture<> handleNotification(std::shared_ptr<bool> alive, NotificationManager::Notification notification);
 
 // Сложные типы
 AFuture<td::td_api::object_ptr<td::td_api::message>> telegramPostMessage(...);

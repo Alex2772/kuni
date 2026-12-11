@@ -133,42 +133,14 @@ Links are made for exact forms only («Пётр» matches, «Петра» does n
 
 ## Sleeping
 
-Kuni requires sleep, as a human does. It restructures received information, compresses it, finds contradictions and
-reasons.
+Kuni requires sleep, as a human does — but the sleeping phase does not rewrite memory. The diary is append-only:
+an entry is written once (at a context dump) and code never rewrites it. Rewriting memory with an LLM compounds
+error and drifts the facts.
 
-### Diary sleeping consolidation
-
-This is the process where Kuni “sleeps” and reorganizes its diary memory, similar to how a human might consolidate
-memories overnight.
-
-During sleep, the system:
-- Loads diary entries from storage.
-- Sorts them so recent entries are processed first, but still allows some randomness.
-- Repeatedly picks memory chunks to work on until:
-  - the diary is fully processed, or
-  - a maximum sleep time is reached.
-
-For each chosen chunk:
-- finds related entries using embedding similarity,
-- sends a grouped prompt to the model,
-- asks it to compress, merge, rewrite, or discard redundant memories,
-- writes back new consolidated entries.
-
-The goal is to mimic a human-like sleep cycle:
-- recent experiences are more likely to be revisited,
-- some older random memories can surface too,
-- repeated or low-value memories can be merged into stronger summaries,
-- memory becomes shorter, cleaner, and more useful for future retrieval,
-- combining several similar diary notes into one,
-- keeping the useful emotional or factual parts,
-- discarding weak or duplicate fragments,
-- reassigning new IDs so fresh consolidated memories appear “recent” again.
-
-The intended effect: over time, this should make the diary behave more like human memory:
-- important things stay accessible,
-- similar memories become grouped,
-- the system doesn’t keep re-processing the same raw event forever,
-- sleep creates a sort of memory compression and reflection phase.
+The compressing-and-reflecting work that sleep was supposed to do is taken over by the digest pyramid: `kuni
+pyramid-build` summarises clusters of entries into digest notes, level by level. The pyramid is a cache, not
+memory — rebuildable from the entries at any time. Incremental maintenance of the pyramid during sleep is planned,
+not implemented yet: every run builds what the output folder lacks.
 ### Working memory
 
 **Def. by cognitive psychology** Working memory is a limited-capacity system that temporarily holds and manipulates
