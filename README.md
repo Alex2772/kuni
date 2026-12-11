@@ -94,7 +94,7 @@ Two more kinds of notes live in the same vault, both written outside the diary e
   resolve the way Obsidian resolves links — case-insensitively, with loose whitespace — and a digest is embedded
   without the markup. The pyramid is built by the binary itself: `kuni pyramid-build` clusters the entries
   (deterministically, groups of about six) and writes one digest per cluster, level by level, through the diary LLM
-  endpoint — every occurrence of an existing page's name in a digest is linked in code, so the links never depend on
+  endpoint — every occurrence of an existing page's title in a digest is linked in code, so the links never depend on
   the model alone. It is still a cache, rebuildable from the entries: a run keeps the digests already in the output
   folder and builds what is missing (incremental maintenance during sleep is planned, not implemented yet); the
   application otherwise only reads it.
@@ -107,22 +107,26 @@ The model reaches all of it through tools that hand over the raw notes — `entr
 The `[[wikilinks]]` of a note never depend on the model alone. When a piece is saved — a diary entry, a page, a
 digest the pyramid builder has written — code first normalizes the links the model wrote itself against the existing
 pages (`page_tools::normalizeLinks`: the title canonicalized up to case and spacing, an alias becomes
-`[[<title>|<alias as written>]]`), and then wraps every bare occurrence of an existing page's title or unambiguous
-alias into a link (`page_tools::linkifyPageTitles`): whole words, exactly as the page spells them, longest name
-first, nothing inside an existing `[[…]]` touched, and a page does not link itself in its own body. Header lines are
-never prose: an entry's `Users:` line and a page's `Page:` / `ID:` / `Aliases:` lines stay bare.
+`[[<title>|<alias as written>]]`), and then wraps every bare occurrence of an existing page's exact title into a link
+(`page_tools::linkifyPageTitles`): whole words, exactly as the page spells the title, longest name first, nothing
+inside an existing `[[…]]` touched, and a page does not link itself in its own body. Aliases are for resolving, not
+for wrapping — they resolve the model's own links and the lookups of `page_find`; `misc.linkify_page_aliases` turns
+on wrapping them too. Header lines are never prose: an entry's `Users:` line and a page's `Page:` / `ID:` /
+`Aliases:` lines stay bare.
 
 Embeddings are computed from the visible text (`util::visibleText` — `[[target|alias]]` reads as `alias`,
 `[[target]]` as `target`; the same rule the digests follow), so adding links never invalidates a stored vector and a
 linkified old note needs no re-embedding.
 
-Notes written before that rule are migrated in place by `kuni diary-linkify [--digests] [--pages] [--apply]`: the
-same two functions run over the vault — entries by default, `--digests` adds the text part of the digest notes,
-`--pages` the page bodies below their header lines (the flags combine). Dry run by default: it reports and writes
-nothing until `--apply`. The headers (frontmatter, a digest's title heading and `## Sources` section, a page's
-`# <title>` line) stay byte for byte, the newline style survives, and a second `--apply` changes nothing. The run
-also prints the declension measurement: per page, the words that start with the title or an alias minus its last one
-or two letters (a stem of at least three codepoints) and are not the name itself — what the exact matching misses.
+Notes written before that rule are migrated in place by
+`kuni diary-linkify [--digests] [--pages] [--with-aliases] [--apply]`: the same two functions run over the vault —
+entries by default, `--digests` adds the text part of the digest notes, `--pages` the page bodies below their header
+lines (the flags combine). Dry run by default: it reports and writes nothing until `--apply`; the report names the
+mode it ran in, and `--with-aliases` measures the alias mode for one run without touching the config. The headers
+(frontmatter, a digest's title heading and `## Sources` section, a page's `# <title>` line) stay byte for byte, the
+newline style survives, and a second `--apply` changes nothing. The run also prints the declension measurement: per
+page, the words that start with the title or an alias minus its last one or two letters (a stem of at least three
+codepoints) and are not the name itself — what the exact matching misses.
 
 Links are made for exact forms only («Пётр» matches, «Петра» does not); the owner decided against a stem rule
 (2026-12-11).
