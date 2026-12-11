@@ -4,6 +4,9 @@
 // the dry run, the resume, the budget, a failing digest, the endpoint override and the abort after consecutive
 // failures behave. Offline: mocks only.
 //
+// The PyramidIncrementalTest suite covers the nightly build (pyramid::buildIncremental): what one sleep
+// consolidates — the uncovered entries, the roll-ups, the numbering, the abort guard.
+//
 
 #include <Digests.h>
 #include <Diary.h>
@@ -14,6 +17,8 @@
 #include "OpenAIMock.h"
 #include "common.h"
 #include "util/await_synchronously.h"
+
+#include <AUI/IO/AFileOutputStream.h>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -91,6 +96,19 @@ AString digestAnswerFor(const IOpenAIChat::Session& messages) {
     return answer;
 }
 
+/**
+ * @brief The answer for the nightly build, which digests lone sources too: the parser keeps a note only with at
+ *       least two bullets, so a one-source cluster gets an extra one.
+ */
+AString incrementalDigestAnswerFor(const IOpenAIChat::Session& messages) {
+    auto answer = digestAnswerFor(messages);
+    const auto ids = idsFromPrompt(messages);
+    if (ids.size() < 2) {
+        answer += "- источник {} помнится подробно\n"_format(ids.empty() ? AString("неизвестно") : ids.first());
+    }
+    return answer;
+}
+
 struct Fixture {
     APath diaryDir;
     _<OpenAIMock> openAI = _new<OpenAIMock>();
@@ -135,6 +153,12 @@ struct Fixture {
         return util::await_synchronously(pyramid::build(std::move(options), diary));
     }
 
+    pyramid::BuildResult runIncremental(pyramid::BuildOptions options) {
+        options.diaryDir = diaryDir;
+        options.openAI = openAI;
+        return util::await_synchronously(pyramid::buildIncremental(std::move(options), diary));
+    }
+
     int noteCount() const {
         int count = 0;
         const auto dir = diaryDir / "digests";
@@ -149,6 +173,39 @@ struct Fixture {
         return count;
     }
 };
+
+/**
+ * @brief Writes a digest note by hand, the way the builder (or a human in Obsidian) would: `# <title>`, a bullet,
+ *       then `## Sources` with one wikilink per source.
+ */
+void writeDigestNote(const APath& digestsDir, AStringView id, AStringView title, const AStringVector& sources) {
+    AString text = "# {}\n\n- пункт темы {}\n"_format(title, id);
+    if (!sources.empty()) {
+        text += "\n## Sources\n";
+        for (const auto& source : sources) {
+            text += "- [[{}]]\n"_format(source);
+        }
+    }
+    digestsDir.makeDirs();
+    AFileOutputStream(digestsDir / ("{} {}"_format(AString(id), AString(title)) + ".md")) << text;
+}
+
+/**
+ * @brief The ids of the digests `id` names as sources, through the reader (the whole vault's links classify).
+ */
+AStringVector sourceIdsOf(Diary& diary, const APath& diaryDir, AStringView id) {
+    Digests digests({ .diaryDir = diaryDir });
+    const auto all = digests.list();
+    auto digest = Digests::findIn(all, id);
+    if (!digest.hasValue()) {
+        return {};
+    }
+    AStringVector ids;
+    for (const auto& source : Digests::classifySources(diary, all, *digest)) {
+        ids << source.id;
+    }
+    return ids;
+}
 
 }   // namespace
 
@@ -892,13 +949,525 @@ TEST(PyramidBuildTest, JournalsFailedDigests) {
     EXPECT_EQ(done.first()["stopped_by"].asString(), "complete");
 }
 
-// A run without an LLM client is refused before anything happens: the CLI regression of 11 Dec 2026 passed
-// pyramid-build no client, the first digest died on a null reference, and dry runs never reached it.
+// ---------------------------------------------------------------- the nightly build (buildIncremental)
+
+// A clean slate: every entry lands in exactly one level-1 digest, numbering starts at 1, and a second run with
+// no new entries makes zero model calls.
+TEST(PyramidIncrementalTest, CoversEveryEntryOnceAndSecondRunDoesNothing) {
+    Fixture f("pyramid_incremental_clean_diary");
+    f.saveEntries();
+
+    int chatCalls = 0;
+    EXPECT_CALL(*f.openAI, chatStreaming(testing::_, testing::_))
+        .WillRepeatedly(Invoke([&](auto, IOpenAIChat::Session messages) {
+            ++chatCalls;
+            return makeStreamingResponse(incrementalDigestAnswerFor(messages));
+        }));
+    EXPECT_CALL(*f.openAI, embedding(testing::_, testing::_)).WillRepeatedly(Invoke([](auto&&...) {
+        return AFuture<std::valarray<double>>(std::valarray<double> { 3.0, 4.0 });
+    }));
+
+    const auto first = f.runIncremental({});
+    EXPECT_EQ(first.built, 2);
+    EXPECT_EQ(first.failed, 0);
+    EXPECT_EQ(first.entriesUsed, 10);
+    EXPECT_EQ(first.entriesSkipped, 0);
+    EXPECT_EQ(first.levels, 1);
+    EXPECT_EQ(f.noteCount(), 2);
+
+    Digests digests({ .diaryDir = f.diaryDir });
+    const auto all = digests.list();
+    ASSERT_EQ(all.size(), 2u);
+    ASet<AString> coveredIds;
+    for (const auto& digest : all) {
+        EXPECT_EQ(digest.level, 1);
+        EXPECT_TRUE(digest.id == "digest-L1-0001" || digest.id == "digest-L1-0002") << digest.id;
+        for (const auto& source : Digests::classifySources(f.diary, all, digest)) {
+            EXPECT_EQ(source.kind, Digests::Source::Kind::ENTRY);
+            coveredIds.insert(source.id);
+        }
+    }
+    // every entry exactly once
+    EXPECT_EQ(coveredIds.size(), 10u);
+
+    // the second run: nothing due, no requests at all
+    const auto second = f.runIncremental({});
+    EXPECT_EQ(second.built, 0);
+    EXPECT_EQ(second.failed, 0);
+    EXPECT_EQ(second.entriesUsed, 0);
+    EXPECT_EQ(second.levels, 0);
+    EXPECT_EQ(chatCalls, 2);
+    EXPECT_EQ(f.noteCount(), 2);
+}
+
+// New entries: only new digests are written, numbering continues, and the old digest files are never rewritten
+// (byte-identical content, unchanged modification time).
+TEST(PyramidIncrementalTest, NewEntriesContinueNumberingWithoutRewritingOldDigests) {
+    Fixture f("pyramid_incremental_grow_diary");
+    f.saveEntries();
+
+    EXPECT_CALL(*f.openAI, chatStreaming(testing::_, testing::_))
+        .WillRepeatedly(Invoke([&](auto, IOpenAIChat::Session messages) {
+            return makeStreamingResponse(incrementalDigestAnswerFor(messages));
+        }));
+    EXPECT_CALL(*f.openAI, embedding(testing::_, testing::_)).WillRepeatedly(Invoke([](auto&&...) {
+        return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0 });
+    }));
+
+    ASSERT_EQ(f.runIncremental({}).built, 2);
+
+    const auto digestsDir = f.diaryDir / "digests";
+    struct NoteSnapshot {
+        AString fileName;
+        AString text;
+        time_t modifiedAt;
+    };
+    AVector<NoteSnapshot> before;
+    for (const auto& path : digestsDir.listDir()) {
+        before << NoteSnapshot { .fileName = path.filename(),
+                                 .text = AString::fromUtf8(AByteBuffer::fromStream(AFileInputStream(path))),
+                                 .modifiedAt = APathView(path).fileModifyTime() };
+    }
+    ASSERT_EQ(before.size(), 2u);
+
+    // ten new entries arrive (with sidecars, as the app would have written them): two more digests
+    EmbeddingStore store(f.diaryDir / ".kuni" / "embeddings");
+    for (int i = 0; i < 10; ++i) {
+        const auto id = "{}"_format(1'776'310'400L + 10'000 + i * 100);
+        f.diary.save(Diary::EntryEx {
+          .id = id,
+          .freeformBody = i < 5 ? "Лиса снова гуляла по парку номер {}"_format(i)
+                                : "Белка снова собирала орехи номер {}"_format(i),
+        });
+        store.store(id, i < 5 ? std::valarray<double> { 1.0, 0.05 } : std::valarray<double> { 0.05, 1.0 });
+    }
+    f.diary.reload();
+
+    const auto second = f.runIncremental({});
+    EXPECT_EQ(second.built, 2);
+    EXPECT_EQ(f.noteCount(), 4);
+
+    Digests digests({ .diaryDir = f.diaryDir });
+    EXPECT_TRUE(digests.find("digest-L1-0003").hasValue());
+    EXPECT_TRUE(digests.find("digest-L1-0004").hasValue());
+    // the old notes are untouched
+    for (const auto& snapshot : before) {
+        const auto path = digestsDir / snapshot.fileName;
+        ASSERT_TRUE(path.isRegularFileExists());
+        EXPECT_EQ(AString::fromUtf8(AByteBuffer::fromStream(AFileInputStream(path))), snapshot.text)
+          << snapshot.fileName;
+        EXPECT_EQ(APathView(path).fileModifyTime(), snapshot.modifiedAt) << snapshot.fileName;
+    }
+}
+
+// The seed pulls its nearest uncovered neighbours and never a covered one: the hand-written digest that covers
+// Лиса and Белка keeps them out of the new digest.
+TEST(PyramidIncrementalTest, SeedTakesNearestUncoveredNeverCovered) {
+    Fixture f("pyramid_incremental_coverage_diary");
+    // four entries: the first two are already covered by a hand-written digest, the rest are due
+    EmbeddingStore store(f.diaryDir / ".kuni" / "embeddings");
+    AVector<std::pair<AString, std::valarray<double>>> entries = {
+        { "1776310400", std::valarray<double> { 1.0, 0.01 } },   // Лиса — covered
+        { "1776310500", std::valarray<double> { 1.0, 0.02 } },   // Лиса — covered
+        { "1776310600", std::valarray<double> { 0.98, 0.03 } },  // near the covered pair, but uncovered
+        { "1776310700", std::valarray<double> { 0.02, 0.99 } },  // far away
+    };
+    for (const auto& [id, vector] : entries) {
+        f.diary.save(Diary::EntryEx { .id = id,
+                                      .freeformBody = "Лиса и Белка отмечены в записи {}"_format(id) });
+        store.store(id, vector);
+    }
+    // the note names of the two covered entries, as the diary named the files
+    AStringVector coveredNoteNames;
+    for (const auto& id : { AString("1776310400"), AString("1776310500") }) {
+        for (const auto& entry : f.diary.list()) {
+            if (entry.id == id) {
+                coveredNoteNames << entry.fileStemOrId();
+            }
+        }
+    }
+    ASSERT_EQ(coveredNoteNames.size(), 2u);
+    writeDigestNote(f.diaryDir / "digests", "digest-L1-0001", "Покрытая тема",
+                    { coveredNoteNames[0], coveredNoteNames[1] });
+
+    EXPECT_CALL(*f.openAI, chatStreaming(testing::_, testing::_))
+        .Times(1)
+        .WillRepeatedly(Invoke([&](auto, IOpenAIChat::Session messages) {
+            return makeStreamingResponse(incrementalDigestAnswerFor(messages));
+        }));
+    EXPECT_CALL(*f.openAI, embedding(testing::_, testing::_)).WillRepeatedly(Invoke([](auto&&...) {
+        return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0 });
+    }));
+
+    const auto result = f.runIncremental({});
+    ASSERT_EQ(result.built, 1);
+    const auto sources = sourceIdsOf(f.diary, f.diaryDir, "digest-L1-0002");
+    ASSERT_EQ(sources.size(), 2u);
+    // the covered pair is never a member; the uncovered two are
+    EXPECT_EQ(std::find(sources.begin(), sources.end(), AString("1776310400")), sources.end());
+    EXPECT_EQ(std::find(sources.begin(), sources.end(), AString("1776310500")), sources.end());
+    EXPECT_NE(std::find(sources.begin(), sources.end(), AString("1776310600")), sources.end());
+    EXPECT_NE(std::find(sources.begin(), sources.end(), AString("1776310700")), sources.end());
+}
+
+// A lone entry is digested alone, right away: one source, and `## Sources` carries exactly one line.
+TEST(PyramidIncrementalTest, LoneEntryBecomesADigestOfOneSource) {
+    Fixture f("pyramid_incremental_lone_diary");
+    EmbeddingStore store(f.diaryDir / ".kuni" / "embeddings");
+    f.diary.save(Diary::EntryEx { .id = "1776310400", .freeformBody = "Незнакомец спросил дорогу" });
+    store.store("1776310400", std::valarray<double> { 1.0, 0.0 });
+
+    EXPECT_CALL(*f.openAI, chatStreaming(testing::_, testing::_))
+        .Times(1)
+        .WillRepeatedly(Invoke([&](auto, IOpenAIChat::Session messages) {
+            return makeStreamingResponse(incrementalDigestAnswerFor(messages));
+        }));
+    EXPECT_CALL(*f.openAI, embedding(testing::_, testing::_)).WillRepeatedly(Invoke([](auto&&...) {
+        return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0 });
+    }));
+
+    const auto result = f.runIncremental({});
+    ASSERT_EQ(result.built, 1);
+
+    const auto path = f.diaryDir / "digests" / "digest-L1-0001 Незнакомец.md";
+    // the title comes from the mock's fixed heading; find the note by its id prefix
+    APath noteFile;
+    for (const auto& p : (f.diaryDir / "digests").listDir()) {
+        if (p.filenameWithoutExtension().startsWith("digest-L1-0001")) {
+            noteFile = p;
+        }
+    }
+    ASSERT_FALSE(noteFile.empty());
+    const auto text = AString::fromUtf8(AByteBuffer::fromStream(AFileInputStream(noteFile)));
+    const auto bytes = text.bytes();
+    const auto sourcesHeading = bytes.find("## Sources");
+    ASSERT_NE(sourcesHeading, std::string_view::npos);
+    const auto sourcesSection = bytes.substr(sourcesHeading);
+    std::size_t links = 0;
+    for (auto pos = sourcesSection.find("[["); pos != std::string_view::npos;
+         pos = sourcesSection.find("[[", pos + 2)) {
+        ++links;
+    }
+    EXPECT_EQ(links, 1u);   // exactly one source line
+    EXPECT_EQ(sourceIdsOf(f.diary, f.diaryDir, "digest-L1-0001").size(), 1u);
+}
+
+// The seed picker: with a seeded engine the seed is the most recent item in the 0.8 branch and a random one
+// otherwise — and both branches do occur.
+TEST(PyramidIncrementalTest, SeedPickerFollowsTheOwnerRule) {
+    bool recentBranch = false;
+    bool randomBranch = false;
+    for (unsigned seed = 0; seed < 200; ++seed) {
+        std::default_random_engine engine(seed);
+        std::default_random_engine mirror(seed);   // replays the draws to compute the expected index
+        const auto picked = pyramid::pickSeedIndex(7, engine);
+        const auto roll = std::uniform_real_distribution<>(0.0, 1.0)(mirror);
+        std::size_t expected;
+        if (roll < pyramid::MOST_RECENT_SEED_PROBABILITY) {
+            expected = 6;   // the most recent of seven (the items arrive oldest first)
+            recentBranch = true;
+        } else {
+            expected = std::uniform_int_distribution<std::size_t>(0, 6)(mirror);
+            randomBranch = true;
+        }
+        ASSERT_EQ(picked, expected) << "seed " << seed;
+    }
+    EXPECT_TRUE(recentBranch);
+    EXPECT_TRUE(randomBranch);
+    // a single uncovered item is always the seed
+    std::default_random_engine engine(0);
+    EXPECT_EQ(pyramid::pickSeedIndex(1, engine), 0u);
+}
+
+// The pure selection: the seed plus its nearest uncovered neighbours, up to the target, then the rest.
+TEST(PyramidIncrementalTest, SelectionClustersNearestFirst) {
+    pyramid_cluster::VectorMatrix matrix { .dimension = 2 };
+    const auto append = [&matrix](std::valarray<double> vector) {
+        const auto norm = std::sqrt((vector * vector).sum());
+        for (std::size_t i = 0; i < matrix.dimension; ++i) {
+            matrix.cells << static_cast<float>(vector[i] / norm);
+        }
+    };
+    append({ 1.0, 0.0 });
+    append({ 0.99, 0.02 });
+    append({ 0.98, 0.04 });
+    append({ 0.02, 0.99 });
+    append({ 0.04, 0.98 });
+    append({ 0.06, 0.97 });
+
+    const auto clusters = pyramid::seedAndNearestClusters(matrix, [](auto) { return std::size_t { 0 }; }, 3);
+    ASSERT_EQ(clusters.size(), 2u);
+    EXPECT_EQ((AVector<std::size_t> { clusters[0].begin(), clusters[0].end() }),
+              (AVector<std::size_t> { 0, 1, 2 }));
+    EXPECT_EQ((AVector<std::size_t> { clusters[1].begin(), clusters[1].end() }),
+              (AVector<std::size_t> { 3, 4, 5 }));
+}
+
+/**
+ * @brief Writes `count` level-1 digest notes with sidecar vectors and no sources (nothing above them), so they
+ *       are all uncovered at the climb.
+ */
+void writeUncoveredLevelOneDigests(const APath& digestsDir, EmbeddingStore& store, int count) {
+    for (int i = 1; i <= count; ++i) {
+        const auto id = "digest-L1-{:04}"_format(i);
+        writeDigestNote(digestsDir, id, "Тема", {});
+        store.store(id, std::valarray<double> { 1.0, 0.01 * i });
+    }
+}
+
+// Roll-ups at an intermediate level: fewer than six uncovered level-1 digests wait; six roll up into one
+// level-2 digest, which cites six level-1 digests and leaves the rest untouched.
+TEST(PyramidIncrementalTest, FewerThanSixUncoveredWait) {
+    Fixture f("pyramid_incremental_rollup_five_diary");
+    auto digestsDir = f.diaryDir / "digests";
+    EmbeddingStore store(f.diaryDir / ".kuni" / "embeddings");
+    writeUncoveredLevelOneDigests(digestsDir, store, 6);
+    // the level-2 digest covers digest-L1-0001: five level-1 digests stay uncovered — fewer than six, they wait
+    writeDigestNote(f.diaryDir / "digests", "digest-L2-0001", "Верхняя тема", { "digest-L1-0001" });
+
+    EXPECT_CALL(*f.openAI, chatStreaming(testing::_, testing::_)).Times(0);
+    EXPECT_CALL(*f.openAI, embedding(testing::_, testing::_)).Times(0);
+
+    const auto result = f.runIncremental({});
+    EXPECT_EQ(result.built, 0);
+    EXPECT_EQ(result.levels, 0);
+    EXPECT_EQ(f.noteCount(), 7);   // six level-1 + one level-2, nothing added
+}
+
+TEST(PyramidIncrementalTest, SixUncoveredRollUpIntoOneLevelTwoDigest) {
+    Fixture f("pyramid_incremental_rollup_six_diary");
+    auto digestsDir = f.diaryDir / "digests";
+    EmbeddingStore store(f.diaryDir / ".kuni" / "embeddings");
+    writeUncoveredLevelOneDigests(digestsDir, store, 7);
+    writeDigestNote(digestsDir, "digest-L2-0001", "Верхняя тема", { "digest-L1-0001" });
+
+    EXPECT_CALL(*f.openAI, chatStreaming(testing::_, testing::_))
+        .Times(1)
+        .WillRepeatedly(Invoke([&](auto, IOpenAIChat::Session messages) {
+            return makeStreamingResponse(incrementalDigestAnswerFor(messages));
+        }));
+    EXPECT_CALL(*f.openAI, embedding(testing::_, testing::_)).WillRepeatedly(Invoke([](auto&&...) {
+        return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0 });
+    }));
+
+    const auto result = f.runIncremental({});
+    ASSERT_EQ(result.built, 1);
+    EXPECT_EQ(result.levels, 2);
+
+    Digests digests({ .diaryDir = f.diaryDir });
+    const auto rolled = digests.find("digest-L2-0002");
+    ASSERT_TRUE(rolled.hasValue());
+    const auto sources = sourceIdsOf(f.diary, f.diaryDir, "digest-L2-0002");
+    ASSERT_EQ(sources.size(), 6u);
+    // digest-L1-0001 is already covered by digest-L2-0001: it is never a member of the new roll-up
+    EXPECT_EQ(std::count(sources.begin(), sources.end(), AString("digest-L1-0001")), 0);
+
+    // the climb stops at the new level 2: two digests uncovered, nothing above, fewer than the top allowance
+    const auto second = f.runIncremental({});
+    EXPECT_EQ(second.built, 0);
+    EXPECT_EQ(f.noteCount(), 9);
+}
+
+// Roll-ups at the top level, where nothing sits above: a level of 51 uncovered digests builds a level above
+// (one digest, the rest stays below the allowance), a level of 50 stays as it is.
+TEST(PyramidIncrementalTest, TopLevelOf51BuildsAboveOf50DoesNot) {
+    {
+        Fixture f("pyramid_incremental_top_fifty_diary");
+        EmbeddingStore store(f.diaryDir / ".kuni" / "embeddings");
+        writeUncoveredLevelOneDigests(f.diaryDir / "digests", store, 50);
+        EXPECT_CALL(*f.openAI, chatStreaming(testing::_, testing::_)).Times(0);
+        EXPECT_CALL(*f.openAI, embedding(testing::_, testing::_)).Times(0);
+        const auto result = f.runIncremental({});
+        EXPECT_EQ(result.built, 0);
+        EXPECT_EQ(result.levels, 0);
+        EXPECT_EQ(f.noteCount(), 50);
+    }
+    {
+        Fixture f("pyramid_incremental_top_fiftyone_diary");
+        EmbeddingStore store(f.diaryDir / ".kuni" / "embeddings");
+        writeUncoveredLevelOneDigests(f.diaryDir / "digests", store, 51);
+        EXPECT_CALL(*f.openAI, chatStreaming(testing::_, testing::_))
+            .Times(1)
+            .WillRepeatedly(Invoke([&](auto, IOpenAIChat::Session messages) {
+                return makeStreamingResponse(incrementalDigestAnswerFor(messages));
+            }));
+        EXPECT_CALL(*f.openAI, embedding(testing::_, testing::_)).WillRepeatedly(Invoke([](auto&&...) {
+            return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0 });
+        }));
+        const auto result = f.runIncremental({});
+        ASSERT_EQ(result.built, 1);
+        EXPECT_EQ(result.levels, 2);
+        const auto sources = sourceIdsOf(f.diary, f.diaryDir, "digest-L2-0001");
+        ASSERT_EQ(sources.size(), 6u);
+        EXPECT_EQ(f.noteCount(), 52);
+    }
+}
+
+/**
+ * @brief Twenty entries in four tight groups of five: four clusters, so the abort guard has something to stop.
+ */
+void saveFourGroups(Fixture& f) {
+    EmbeddingStore store(f.diaryDir / ".kuni" / "embeddings");
+    for (int i = 0; i < 20; ++i) {
+        const auto id = "{}"_format(1'776'310'400L + i * 100);
+        f.diary.save(Diary::EntryEx {
+          .id = id,
+          .freeformBody = "Лиса, Белка, Незнакомец и Lara в записи номер {}"_format(i),
+        });
+        switch (i / 5) {
+            case 0: store.store(id, std::valarray<double> { 1.0, 0.01 }); break;
+            case 1: store.store(id, std::valarray<double> { 0.01, 1.0 }); break;
+            case 2: store.store(id, std::valarray<double> { -1.0, 0.01 }); break;
+            case 3: store.store(id, std::valarray<double> { 0.01, -1.0 }); break;
+            default: break;
+        }
+    }
+}
+
+// Three digests failing in a row stop the run: nothing more is launched, and a later run resumes where it
+// stopped.
+TEST(PyramidIncrementalTest, ThreeFailuresInARowAbortAndALaterRunResumes) {
+    Fixture f("pyramid_incremental_abort_diary");
+    saveFourGroups(f);
+
+    bool endpointBroken = true;
+    int chatCalls = 0;
+    EXPECT_CALL(*f.openAI, chatStreaming(testing::_, testing::_))
+        .WillRepeatedly(Invoke([&](auto, IOpenAIChat::Session messages) {
+            ++chatCalls;
+            return makeStreamingResponse(endpointBroken ? AString("просто текст без заголовка и без пунктов")
+                                                        : incrementalDigestAnswerFor(messages));
+        }));
+    EXPECT_CALL(*f.openAI, embedding(testing::_, testing::_)).WillRepeatedly(Invoke([](auto&&...) {
+        return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0 });
+    }));
+
+    auto options = pyramid::BuildOptions {};
+    options.abortAfter = 3;
+    const auto first = f.runIncremental(options);
+    EXPECT_EQ(first.built, 0);
+    EXPECT_EQ(first.failed, 3);            // three digests, each after its three temperature-0 attempts
+    EXPECT_EQ(first.abortedAfterFailures, 3);
+    EXPECT_EQ(first.levels, 0);
+    EXPECT_EQ(chatCalls, 9);               // the fourth cluster was never launched
+    EXPECT_EQ(f.noteCount(), 0);
+
+    endpointBroken = false;
+    const auto second = f.runIncremental(options);
+    EXPECT_EQ(second.built, 4);
+    EXPECT_EQ(second.failed, 0);
+    EXPECT_EQ(second.abortedAfterFailures, 0);
+    EXPECT_EQ(f.noteCount(), 4);
+}
+
+// --limit stops the run after the given number of digests; --dry-run calls no model and writes nothing, but
+// reports the uncovered entries and the per-level due counts.
+TEST(PyramidIncrementalTest, LimitAndDryRun) {
+    {
+        Fixture f("pyramid_incremental_limit_diary");
+        f.saveEntries();
+        EXPECT_CALL(*f.openAI, chatStreaming(testing::_, testing::_))
+            .Times(1)
+            .WillRepeatedly(Invoke([&](auto, IOpenAIChat::Session messages) {
+                return makeStreamingResponse(incrementalDigestAnswerFor(messages));
+            }));
+        EXPECT_CALL(*f.openAI, embedding(testing::_, testing::_)).WillRepeatedly(Invoke([](auto&&...) {
+            return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0 });
+        }));
+        auto options = pyramid::BuildOptions {};
+        options.limit = 1;
+        const auto result = f.runIncremental(std::move(options));
+        EXPECT_EQ(result.built, 1);
+        EXPECT_TRUE(result.limitReached);
+        EXPECT_EQ(f.noteCount(), 1);
+    }
+    {
+        Fixture f("pyramid_incremental_dry_diary");
+        f.saveEntries();
+        EXPECT_CALL(*f.openAI, chatStreaming(testing::_, testing::_)).Times(0);
+        EXPECT_CALL(*f.openAI, embedding(testing::_, testing::_)).Times(0);
+
+        auto options = pyramid::BuildOptions {};
+        options.dryRun = true;
+        const auto result = f.runIncremental(std::move(options));
+        EXPECT_EQ(result.built, 0);
+        EXPECT_EQ(result.entriesUsed, 10);
+        EXPECT_EQ(result.estimatedClusters, 2);
+        // no digests exist yet: no level has uncovered digests to report, and the entries are all due
+        EXPECT_TRUE(result.dueByLevel.empty());
+        EXPECT_FALSE((f.diaryDir / "digests").isDirectoryExists());
+    }
+}
+
+// The nightly build journals the plan, the digests, the level and the done line through the session it was
+// given, and the counts match the result.
+TEST(PyramidIncrementalTest, JournalsPlanDigestsAndDone) {
+    MaintenanceJournalGuard guard("maintenance_log/pyramid_incremental.jsonl");
+    Fixture f("pyramid_incremental_journals_diary");
+    f.saveEntries();
+
+    EXPECT_CALL(*f.openAI, chatStreaming(testing::_, testing::_))
+        .Times(2)
+        .WillRepeatedly(Invoke([&](auto, IOpenAIChat::Session messages) {
+            return makeStreamingResponse(incrementalDigestAnswerFor(messages));
+        }));
+    EXPECT_CALL(*f.openAI, embedding(testing::_, testing::_)).WillRepeatedly(Invoke([](auto&&...) {
+        return AFuture<std::valarray<double>>(std::valarray<double> { 3.0, 4.0 });
+    }));
+
+    const auto session = maintenance_log::begin("sleep");
+    auto options = pyramid::BuildOptions {};
+    options.session = session;
+    const auto result = f.runIncremental(std::move(options));
+    ASSERT_EQ(result.built, 2);
+    maintenance_log::end(session, { .outcome = "done", .seconds = 0.2 });
+
+    const auto events = journalEvents(guard);
+    ASSERT_EQ(events.size(),
+              2u /* digest */ + 1u /* level_done */ + 1u /* plan */ + 1u /* done */ + 1u /* session.end */);
+    const auto plan = events.first();
+    EXPECT_EQ(plan["event"].asString(), "pyramid.plan");
+    EXPECT_EQ(plan["entries_used"].asLongInt(), 10);
+    EXPECT_EQ(plan["entries_skipped"].asLongInt(), 0);
+    EXPECT_EQ(plan["clusters"].asLongInt(), 2);
+    EXPECT_EQ(plan["trigger"].asString(), "sleep");
+    EXPECT_EQ(plan["session"].asString(), session.id);
+
+    for (const auto& digest : eventsOf(events, "pyramid.digest")) {
+        EXPECT_EQ(digest["outcome"].asString(), "built");
+        EXPECT_EQ(digest["attempts"].asLongInt(), 1);
+        EXPECT_TRUE(digest["seconds"].isNumber());
+    }
+    const auto levelDone = eventsOf(events, "pyramid.level_done");
+    ASSERT_EQ(levelDone.size(), 1u);
+    EXPECT_EQ(levelDone.first()["level"].asLongInt(), 1);
+    EXPECT_EQ(levelDone.first()["built"].asLongInt(), 2);
+    EXPECT_EQ(levelDone.first()["failed"].asLongInt(), 0);
+    EXPECT_EQ(levelDone.first()["kept"].asLongInt(), 0);
+    EXPECT_EQ(levelDone.first()["digests"].asLongInt(), 2);
+
+    const auto done = eventsOf(events, "pyramid.done");
+    ASSERT_EQ(done.size(), 1u);
+    EXPECT_EQ(done.first()["built"].asLongInt(), 2);
+    EXPECT_EQ(done.first()["failed"].asLongInt(), 0);
+    EXPECT_EQ(done.first()["kept"].asLongInt(), 0);
+    EXPECT_EQ(done.first()["levels"].asLongInt(), 1);
+    EXPECT_EQ(done.first()["stopped_by"].asString(), "complete");
+    EXPECT_TRUE(done.first()["seconds"].isNumber());
+}
+
+// A run without an LLM client is refused before anything happens — the full build and the nightly build alike:
+// the CLI regression of 11 Dec 2026 passed pyramid-build no client, the first digest died on a null reference,
+// and dry runs never reached it.
 TEST(PyramidBuildTest, NoLlmClientThrows) {
     Fixture f("pyramid_no_client_diary");
     f.saveEntries();
 
     auto options = pyramid::BuildOptions {};   // no openAI: the regression
     EXPECT_THROW(util::await_synchronously(pyramid::build(std::move(options), f.diary)), AException);
+    EXPECT_EQ(f.noteCount(), 0);
+
+    auto incremental = pyramid::BuildOptions {};
+    EXPECT_THROW(util::await_synchronously(pyramid::buildIncremental(std::move(incremental), f.diary)), AException);
     EXPECT_EQ(f.noteCount(), 0);
 }
