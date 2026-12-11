@@ -10,6 +10,7 @@
 #include "tools/page_common.h"
 #include "util/diary_save_entries.h"
 #include "util/json_utils.h"
+#include "util/stop_words.h"
 
 #include <AUI/IO/AFileInputStream.h>
 #include <AUI/Logging/ALogger.h>
@@ -215,6 +216,11 @@ AOptional<AVector<EntityItem>> parseEntities(AStringView raw) {
         if (!name) {
             return std::nullopt;
         }
+        // a function word is not a name: «мне» as the answer's name means the model found no entity at all.
+        // Alex2772 (11 Dec 2026): the smoke made «мной» and «мне» aliases of the character's own page this way.
+        if (util::isOnlyFunctionWords(*name)) {
+            continue;
+        }
         EntityItem item { .name = std::move(*name) };
         if (auto field = object->contains("also"); field && !field->second.isNull()) {
             auto also = field->second.asArrayOpt();
@@ -226,7 +232,7 @@ AOptional<AVector<EntityItem>> parseEntities(AStringView raw) {
                     return std::nullopt;
                 }
                 auto trimmed = spelling.asString().trim();
-                if (!trimmed.empty()) {
+                if (!trimmed.empty() && !util::isOnlyFunctionWords(trimmed)) {
                     item.also << std::move(trimmed);
                 }
             }
