@@ -135,6 +135,21 @@ codepoints) and are not the name itself — what the exact matching misses.
 Links are made for exact forms only («Пётр» matches, «Петра» does not); the owner decided against a stem rule
 (2026-12-11).
 
+### Maintenance journal
+
+Every maintenance run leaves a complete, parseable trace in `logs/maintenance.jsonl` (next to the per-request LLM
+logs, one JSON object per line, created on first write): the digest pyramid, the linkify, the context dumps, the
+sleep and the page lists of the nightly work. Each line carries `ts` (UTC), `session` (the run id, e.g.
+`20261211-024012`), `trigger`, `event` and the event's fields — per run it answers: did it run and how did it end;
+the pyramid (entries processed, digests built per level, failed, retried, repairs of broken links, links written by
+the model against links added by code, why the run stopped); which pages were written; failed model calls. The
+report over one or more journals (outside the repo, in the eval venv) prints a row per session, a per-day section
+for the dumps and a final anomalies list:
+
+```bash
+uv run --no-project --python ~/.venvs/kuni-eval/bin/python -- python -P ~/.venvs/kuni-eval/eval/maintenance_report.py logs/maintenance.jsonl [--verbose] [--json]
+```
+
 ## Sleeping
 
 Kuni requires sleep, as a human does — but the sleeping phase does not rewrite memory. The diary is append-only:
