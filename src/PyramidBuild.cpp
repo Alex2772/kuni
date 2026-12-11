@@ -26,9 +26,13 @@
 #include <cmath>
 #include <cstring>
 #include <mutex>
+#include <numeric>
+#include <random>
 #include <string_view>
 
 static constexpr auto LOG_TAG = "PyramidBuild";
+
+extern std::default_random_engine gRandomEngine;   // defined in AppBase.cpp
 
 namespace pyramid {
 
@@ -506,21 +510,29 @@ AString pagesBlock(const AVector<Pages::Page>& pages, AStringView sourcesText) {
  * @brief The system prompt of a digest: the level picks the prompt file, the glossary of pages is inserted before
  *       the answer format (the link rules send the model to that list for exact titles).
  */
-AString systemPromptFor(int level, const AVector<Pages::Page>& pages, AStringView sourcesText) {
+AString systemPromptFor(int level, const AVector<Pages::Page>& pages, AStringView sourcesText,
+                        std::size_t sourceCount) {
     const auto& base = level <= 1 ? prompts().pyramidBuild : prompts().pyramidBuildHigher;
-    const auto block = pagesBlock(pages, sourcesText);
-    if (block.empty()) {
-        return base;
+    AString result = base;
+    if (const auto block = pagesBlock(pages, sourcesText); !block.empty()) {
+        constexpr std::string_view ANCHOR = "\n\nФормат ответа:";
+        const auto anchorPos = base.bytes().find(ANCHOR);
+        if (anchorPos != std::string_view::npos) {
+            result = base.substr(0, anchorPos);
+            result += "\n\n";
+            result += block;
+            result += base.substr(anchorPos);
+        }
+        // the prompt file lost the anchor: no glossary, the same as in the Python builder
     }
-    constexpr std::string_view ANCHOR = "\n\nФормат ответа:";
-    const auto anchorPos = base.bytes().find(ANCHOR);
-    if (anchorPos == std::string_view::npos) {
-        return base;   // the prompt file lost the anchor: no glossary, the same as in the Python builder
+    if (sourceCount == 1) {
+        // a lone source is a digest of one entry (the nightly build digests a leftover alone); the format block
+        // above asks for 5-10 bullets, which one entry cannot give, and the parser keeps a note only with at
+        // least two
+        result +=
+          "\n\nОсобый случай: источник всего один. Это дайджест одной записи — заголовок по её теме и 2–4 "
+          "коротких пункта с конкретными фактами из неё.";
     }
-    AString result = base.substr(0, anchorPos);
-    result += "\n\n";
-    result += block;
-    result += base.substr(anchorPos);
     return result;
 }
 
@@ -667,7 +679,17 @@ struct ResumedNote {
     int n = 0;
     AString title;
     AString text;
-    AStringVector sources;   // the wikilink targets of the `## Sources` section, as written
+
+    /**
+     * @brief The wikilink targets of the `## Sources` section, as written.
+     */
+    AStringVector sources;
+
+    /**
+     * @brief Every `[[wikilink]]` of the note, wherever it sits — the reader counts each one that names an entry
+     *       or a digest as a source, and so does the nightly build's coverage check.
+     */
+    AStringVector links;
 };
 
 struct DigestRow {
@@ -691,6 +713,7 @@ struct Ctx {
     const AVector<Pages::Page>& pages;
     Budget& budget;
     AMap<AString, AString>& noteNames;   // id -> note name of what a digest's Sources section can cite
+    AMap<AString, DigestRow>& allDigests;   // every digest the output folder holds, this run's included
 };
 
 // ---------------------------------------------------------------- model access
@@ -793,7 +816,7 @@ AFuture<DigestOutcome> buildOne(Ctx& ctx, int level, int n, const AVector<Item>&
     outcome.id = digestIdFor(level, n);
 
     const auto userPrompt = buildPrompt(sources);
-    const auto systemPrompt = systemPromptFor(level, ctx.pages, userPrompt);
+    const auto systemPrompt = systemPromptFor(level, ctx.pages, userPrompt, sources.size());
 
     AOptional<DigestAnswer> kept;
     int attempts = 0;
@@ -899,6 +922,44 @@ AFuture<DigestOutcome> buildOne(Ctx& ctx, int level, int n, const AVector<Item>&
     co_return outcome;
 }
 
+/**
+ * @brief Registers a built digest among the notes of the output folder: the rows a higher level summarises, and
+ *       the note name its future readers can cite it by.
+ */
+void registerDigest(Ctx& ctx, const DigestOutcome& outcome) {
+    ctx.allDigests[outcome.id] = DigestRow { .id = outcome.id,
+                                             .fileName = outcome.fileName,
+                                             .title = outcome.title,
+                                             .text = outcome.body };
+    ctx.noteNames[outcome.id] = outcome.fileName;
+}
+
+/**
+ * @brief The `pyramid.digest` line of one completed digest, exactly as the full build writes it: the link counters
+ *       of a built one, the attempts of a failed one; a budget-stopped one is not journaled at all.
+ */
+void journalDigest(const maintenance_log::Session& session, int level, const DigestOutcome& outcome) {
+    if (outcome.ok) {
+        maintenance_log::log(session, "pyramid.digest",
+                             { .level = level,
+                               .id = outcome.id,
+                               .outcome = "built",
+                               .attempts = outcome.attempts,
+                               .linksRetried = outcome.linksRetried,
+                               .linksModel = outcome.linksModel,
+                               .linksCode = outcome.linksCode,
+                               .linksRepaired = outcome.linksRepaired,
+                               .seconds = outcome.seconds });
+    } else if (!outcome.budgetStopped) {
+        maintenance_log::log(session, "pyramid.digest",
+                             { .level = level,
+                               .id = outcome.id,
+                               .outcome = "failed",
+                               .attempts = outcome.attempts,
+                               .seconds = outcome.seconds });
+    }
+}
+
 // ---------------------------------------------------------------- notes left by previous runs
 
 AOptional<int> digestNumberFromId(AStringView id) {
@@ -911,6 +972,29 @@ AOptional<int> digestNumberFromId(AStringView id) {
         return std::nullopt;
     }
     return AString(id.substr(dash + 1)).toUInt().map([](auto v) { return static_cast<int>(v); });
+}
+
+/**
+ * @brief The targets of a line's `[[target]]` / `[[target|alias]]` / `[[target#heading]]` links, appended in order.
+ */
+void collectLinkTargets(AStringView line, AStringVector& into) {
+    for (auto p = line.find("[["); p != std::string_view::npos; p = line.find("[[", p + 2)) {
+        const auto end = line.find("]]", p + 2);
+        if (end == std::string_view::npos) {
+            break;
+        }
+        auto target = line.substr(p + 2, end - p - 2);
+        if (auto bar = target.find('|'); bar != std::string_view::npos) {
+            target = target.substr(0, bar);
+        }
+        if (auto anchor = target.find('#'); anchor != std::string_view::npos) {
+            target = target.substr(0, anchor);
+        }
+        const auto trimmed = util::trimAscii(target);
+        if (!trimmed.empty()) {
+            into << AString(trimmed);
+        }
+    }
 }
 
 /**
@@ -931,6 +1015,7 @@ ResumedNote parseOwnNote(AString id, AStringView content) {
     for (;;) {
         const auto eol = body.find('\n', pos);
         const auto line = util::stripCarriageReturn(body.substr(pos, std::min(eol, body.size()) - pos));
+        collectLinkTargets(line, note.links);
         if (!headingSeen) {
             if (!line.empty() && line.front() == '#') {
                 auto heading = line;
@@ -943,23 +1028,7 @@ ResumedNote parseOwnNote(AString id, AStringView content) {
         } else if (isSourcesHeadingLine(line)) {
             inSources = true;
         } else if (inSources) {
-            for (auto p = line.find("[["); p != std::string_view::npos; p = line.find("[[", p + 2)) {
-                const auto end = line.find("]]", p + 2);
-                if (end == std::string_view::npos) {
-                    break;
-                }
-                auto target = line.substr(p + 2, end - p - 2);
-                if (auto bar = target.find('|'); bar != std::string_view::npos) {
-                    target = target.substr(0, bar);
-                }
-                if (auto anchor = target.find('#'); anchor != std::string_view::npos) {
-                    target = target.substr(0, anchor);
-                }
-                const auto trimmed = util::trimAscii(target);
-                if (!trimmed.empty()) {
-                    note.sources << AString(trimmed);
-                }
-            }
+            collectLinkTargets(line, note.sources);
         } else {
             textLines << AString(line);
         }
@@ -1041,7 +1110,9 @@ void verifyResumedLevel(Diary& diary, int level, const AVector<AVector<std::size
         if (note.n <= 0 || static_cast<std::size_t>(note.n) > clusters.size()) {
             throw AException(
               "{}: the fresh clustering made {} clusters, the note does not fit anymore (the diary changed since "
-              "the previous run) — use a fresh output folder (--digests-dir)"_format(note.id, clusters.size()));
+              "the previous run). A running instance builds incrementally during sleep and leaves digests a full "
+              "build cannot match: a full rebuild goes into a fresh output folder (--digests-dir)"_format(
+                note.id, clusters.size()));
         }
         AVector<AString> actual;
         for (const auto& link : note.sources) {
@@ -1055,7 +1126,9 @@ void verifyResumedLevel(Diary& diary, int level, const AVector<AVector<std::size
         std::sort(expected.begin(), expected.end());
         if (actual != expected) {
             throw AException("{}: its sources do not match the fresh clustering (the diary changed since the "
-                             "previous run) — use a fresh output folder (--digests-dir)"_format(note.id));
+                             "previous run). A running instance builds incrementally during sleep and leaves "
+                             "digests a full build cannot match: a full rebuild goes into a fresh output folder "
+                             "(--digests-dir)"_format(note.id));
         }
     }
 }
@@ -1071,46 +1144,30 @@ void appendNormalizedVector(pyramid_cluster::VectorMatrix& matrix, const std::va
     }
 }
 
-}   // namespace
+// ---------------------------------------------------------------- the nightly build
 
-EndpointAndModel effectiveLlm(const BuildOptions& options) {
-    // the override replaces the endpoint and the model of this run only; the bearer key of the configured diary
-    // endpoint stays, or the overridden endpoint would lose its authorization. The config is never written.
-    // Alex2772 (11 Dec 2026)
-    return options.llmOverride.map([](EndpointAndModel m) {
-                 m.endpoint.bearerKey = config().llmDiary.endpoint.bearerKey;
-                 return m;
-             })
-             .valueOr(config().llmDiary);
-}
+/**
+ * @brief One entry the builder can cluster: identity, the note name the Sources section cites it by, the body and
+ *       the stored sidecar embedding. In id order, oldest first — the nightly build's "most recent" seed is the
+ *       last one.
+ */
+struct EntryRow {
+    AString id;
+    AString noteName;
+    AString body;
+    std::valarray<double> vector;
+};
 
-AFuture<BuildResult> build(BuildOptions options, Diary& diary) {
-    // Alex2772 (11 Dec 2026): the CLI regression — pyramidBuildCmd passed no client and the first digest died on
-    // a null reference, while dry runs never reached it. Refuse before anything happens instead.
-    if (!options.openAI) {
-        throw AException("pyramid-build: no LLM client");
-    }
-    BuildResult result;
-    const auto startedAt = std::chrono::steady_clock::now();
-    // the run journals through the session it was given; a bare build() call still leaves its trace
-    const maintenance_log::Session fallbackSession { .trigger = "pyramid-build" };
-    const auto& session = options.session ? *options.session : fallbackSession;
-    APath digestsDir = options.digestsDir.empty() ? options.diaryDir / "digests" : APath(options.digestsDir);
-    EmbeddingStore store(options.diaryDir / ".kuni" / "embeddings");
-    const auto pages = diary.pages().list();
-
-    // the entries: only those with a stored embedding take part (the builder never embeds entries)
-    struct EntryRow {
-        AString id;
-        AString noteName;
-        AString body;
-        std::valarray<double> vector;
-    };
+/**
+ * @brief The entries with a stored sidecar embedding, in id order. The builder never embeds entries: the rest are
+ *       counted in `skipped` (the app embeds them lazily).
+ */
+AVector<EntryRow> loadEmbeddedEntries(Diary& diary, EmbeddingStore& store, int& skipped) {
     AVector<EntryRow> entries;
     for (const auto& entry : diary.list()) {
         auto stored = store.load(entry.id);
         if (!stored || stored->wholeText.size() == 0) {
-            ++result.entriesSkipped;
+            ++skipped;
             continue;
         }
         entries << EntryRow { .id = entry.id,
@@ -1128,12 +1185,299 @@ AFuture<BuildResult> build(BuildOptions options, Diary& diary) {
         }
         return a.id < b.id;
     });
-    result.entriesUsed = static_cast<int>(entries.size());
-    // every entry of the vault is a name a digest can cite, not only the ones this run clustered
+    return entries;
+}
+
+/**
+ * @brief Every entry of the vault as a name a digest's Sources section can cite, not only the ones a run clusters.
+ */
+AMap<AString, AString> entryNoteNames(Diary& diary) {
     AMap<AString, AString> noteNames;
     for (const auto& entry : diary.list()) {
         noteNames[entry.id] = entry.fileStemOrId();
     }
+    return noteNames;
+}
+
+/**
+ * @brief Appends a unit-normalized vector to the clustering matrix, unless its dimension differs from what is
+ *       already there (a mixed store — an old embedding model beside a new one — cannot be clustered tonight).
+ * @return false when the vector was left out.
+ */
+bool appendVectorForClustering(pyramid_cluster::VectorMatrix& matrix, const std::valarray<double>& vector) {
+    if (vector.size() == 0 || (matrix.dimension != 0 && vector.size() != matrix.dimension)) {
+        return false;
+    }
+    if (matrix.dimension == 0) {
+        matrix.dimension = vector.size();
+    }
+    appendNormalizedVector(matrix, vector);
+    return true;
+}
+
+/**
+ * @brief The ids (entries and digests alike) that the notes of `level` name — every wikilink counts, the reader's
+ *       rule. A digest built tonight can only be named by a higher level, never the other way round, so the
+ *       coverage of what exists comes from the notes of previous runs alone.
+ */
+ASet<AString> namedIds(Diary& diary, const AVector<ResumedNote>& resumed, int level) {
+    ASet<AString> ids;
+    for (const auto& note : resumed) {
+        if (note.level != level) {
+            continue;
+        }
+        for (const auto& link : note.links) {
+            ids.insert(resolveSourceId(diary, link));
+        }
+    }
+    return ids;
+}
+
+/**
+ * @brief The digests of one level, in number order — what a roll-up of the level below consumes.
+ */
+AVector<DigestRow> digestsOfLevel(const AMap<AString, DigestRow>& allDigests, int level) {
+    AVector<DigestRow> rows;
+    for (const auto& [id, row] : allDigests) {
+        if (Digests::levelFromId(id) == level) {
+            rows << row;
+        }
+    }
+    std::sort(rows.begin(), rows.end(), [](const DigestRow& a, const DigestRow& b) {
+        const auto na = digestNumberFromId(a.id).valueOr(0);
+        const auto nb = digestNumberFromId(b.id).valueOr(0);
+        return na < nb;
+    });
+    return rows;
+}
+
+/**
+ * @brief The next free digest number of a level: numbering continues after the highest existing number, so an
+ *       existing digest file is never touched.
+ */
+int nextDigestNumber(const AMap<AString, DigestRow>& allDigests, int level) {
+    int max = 0;
+    for (const auto& [id, row] : allDigests) {
+        if (Digests::levelFromId(id) == level) {
+            max = std::max(max, digestNumberFromId(id).valueOr(0));
+        }
+    }
+    return max + 1;
+}
+
+/**
+ * @brief The roll-up state of one pyramid level: the uncovered digests (no digest of the level above names them),
+ *       whether a level above exists at all, and whether a roll-up is due — an intermediate level rolls up as
+ *       soon as `target` uncovered digests have accumulated, the top level only past `topNotes`.
+ */
+struct RollUp {
+    AVector<DigestRow> uncovered;
+    bool aboveExists = false;
+    bool due = false;
+};
+
+RollUp rollUpDueFor(Diary& diary, const AVector<ResumedNote>& resumed, const AMap<AString, DigestRow>& allDigests,
+                    int level, int target, int topNotes) {
+    RollUp rollUp;
+    rollUp.aboveExists = !digestsOfLevel(allDigests, level + 1).empty();
+    const auto covered = namedIds(diary, resumed, level + 1);
+    for (const auto& row : digestsOfLevel(allDigests, level)) {
+        if (!covered.contains(row.id)) {
+            rollUp.uncovered << row;
+        }
+    }
+    const auto count = static_cast<int>(rollUp.uncovered.size());
+    rollUp.due = rollUp.aboveExists ? count >= target : count > topNotes;
+    return rollUp;
+}
+
+/**
+ * @brief The shared counters of one incremental run, the abort and the limit included.
+ */
+struct IncrementalRun {
+    Ctx& ctx;
+    const BuildOptions& options;
+    const maintenance_log::Session& session;
+    int built = 0;                  // digests built by the whole run so far
+    int failed = 0;
+    int consecutiveFailures = 0;    // completed outcomes in a row that failed, run-wide (see BuildOptions::abortAfter)
+};
+
+/**
+ * @brief What one level's batches left behind.
+ */
+struct BatchOutcome {
+    /**
+     * @brief Empty: the whole cluster list was built. `limit` / `aborted` / `budget`: the run must stop launching.
+     */
+    AString stoppedBy;
+
+    int built = 0;
+    int failed = 0;
+    int nextNumber = 0;   // the next free digest number of the level
+};
+
+/**
+ * @brief Builds the given clusters of one level in batches of `misc.pyramid_build_streams`: the clusters were
+ *       selected up front, then `streams` of them go out together, and the next batch starts only after the whole
+ *       previous one is done — the completed outcomes stay in order, which the abort guard counts by.
+ */
+AFuture<BatchOutcome> buildClusterBatches(IncrementalRun& run, int level, int firstNumber,
+                                          AVector<AVector<Item>> clusters) {
+    BatchOutcome outcome;
+    const auto& options = run.options;
+    const auto streams = std::clamp<std::size_t>(config().pyramidBuildStreams, 1, 16);
+    const auto abortTriggered = [&] {
+        return options.abortAfter > 0 && run.consecutiveFailures >= options.abortAfter;
+    };
+    int n = firstNumber;
+    std::size_t next = 0;
+    while (next < clusters.size()) {
+        if (abortTriggered()) {
+            outcome.stoppedBy = "aborted";
+            break;
+        }
+        if (options.limit > 0 && run.built >= options.limit) {
+            outcome.stoppedBy = "limit";
+            break;
+        }
+        if (run.ctx.budget.exhausted()) {
+            outcome.stoppedBy = "budget";
+            break;
+        }
+        struct InFlight {
+            AFuture<DigestOutcome> future;
+            int n;
+        };
+        AVector<InFlight> batch;
+        int batchBuilt = 0;
+        while (batch.size() < streams && next < clusters.size() && !abortTriggered() &&
+               !run.ctx.budget.exhausted() && (options.limit <= 0 || run.built + batchBuilt < options.limit)) {
+            batch << InFlight { .future = buildOne(run.ctx, level, n, std::move(clusters[next])), .n = n };
+            ++n;
+            ++next;
+        }
+        for (const auto& flight : batch) {
+            auto digest = co_await flight.future;
+            AString flags;
+            if (digest.linksRetried) {
+                flags += " links-retried";
+            }
+            if (digest.linksRepaired) {
+                flags += " links-repaired";
+            }
+            if (digest.ok) {
+                run.consecutiveFailures = 0;
+                ++run.built;
+                ++batchBuilt;
+                ++outcome.built;
+                registerDigest(run.ctx, digest);
+                ALogger::info(LOG_TAG) << "L{} {:04} done {} ({:.1f}s){}"_format(
+                  level, flight.n, digest.id, digest.seconds, flags);
+            } else if (!digest.budgetStopped) {
+                ++run.consecutiveFailures;
+                ++outcome.failed;
+                ALogger::warn(LOG_TAG) << "L{} {:04} failed {}"_format(level, flight.n, digest.id);
+            }
+            journalDigest(run.session, level, digest);
+        }
+    }
+    outcome.nextNumber = n;
+    co_return outcome;
+}
+
+}   // namespace
+
+EndpointAndModel effectiveLlm(const BuildOptions& options) {
+    // the override replaces the endpoint and the model of this run only; the bearer key of the configured diary
+    // endpoint stays, or the overridden endpoint would lose its authorization. The config is never written.
+    // Alex2772 (11 Dec 2026)
+    return options.llmOverride.map([](EndpointAndModel m) {
+                 m.endpoint.bearerKey = config().llmDiary.endpoint.bearerKey;
+                 return m;
+             })
+             .valueOr(config().llmDiary);
+}
+
+std::size_t pickSeedIndex(std::size_t count, std::default_random_engine& random) {
+    if (count <= 1) {
+        return 0;
+    }
+    // the items arrive in id order, oldest first: the last one is the most recent (the rule of the retired
+    // Diary::sleepingConsolidation: the most recent entry with probability 0.8, a random one otherwise)
+    if (std::uniform_real_distribution<>(0.0, 1.0)(random) < MOST_RECENT_SEED_PROBABILITY) {
+        return count - 1;
+    }
+    return std::uniform_int_distribution<std::size_t>(0, count - 1)(random);
+}
+
+AVector<AVector<std::size_t>> seedAndNearestClusters(const pyramid_cluster::VectorMatrix& vectors,
+                                                     const SeedPicker& picksSeed, int target) {
+    AVector<AVector<std::size_t>> clusters;
+    const auto count = vectors.rowCount();
+    if (count == 0) {
+        return clusters;
+    }
+    AVector<bool> taken(count, false);
+    AVector<std::size_t> remaining(count);
+    std::iota(remaining.begin(), remaining.end(), std::size_t { 0 });
+    while (!remaining.empty()) {
+        const auto seed = remaining[picksSeed(remaining.size())];
+        const auto seedRow = vectors.row(seed);
+        AVector<std::pair<float, std::size_t>> ranked;   // (cosine similarity, position), best first
+        ranked.reserve(remaining.size() - 1);
+        for (const auto pos : remaining) {
+            if (pos == seed) {
+                continue;
+            }
+            const auto row = vectors.row(pos);
+            float dot = 0.f;
+            for (std::size_t i = 0; i < vectors.dimension; ++i) {
+                dot += seedRow[i] * row[i];
+            }
+            ranked << std::make_pair(dot, pos);
+        }
+        std::sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) {
+            return a.first != b.first ? a.first > b.first : a.second < b.second;
+        });
+        AVector<std::size_t> cluster { seed };
+        for (std::size_t i = 0; i < ranked.size() && static_cast<int>(cluster.size()) < target; ++i) {
+            cluster << ranked[i].second;
+        }
+        for (const auto member : cluster) {
+            taken[member] = true;
+        }
+        clusters << std::move(cluster);
+        AVector<std::size_t> left;
+        left.reserve(remaining.size());
+        for (const auto pos : remaining) {
+            if (!taken[pos]) {
+                left << pos;
+            }
+        }
+        remaining = std::move(left);
+    }
+    return clusters;
+}
+
+AFuture<BuildResult> buildIncremental(BuildOptions options, Diary& diary) {
+    // the same guard the full build has: a run without a client must be refused, not die on the first digest
+    if (!options.openAI) {
+        throw AException("pyramid-build: no LLM client");
+    }
+    BuildResult result;
+    const auto startedAt = std::chrono::steady_clock::now();
+    // the run journals through the session it was given; a bare call still leaves its trace
+    const maintenance_log::Session fallbackSession { .trigger = "pyramid-build" };
+    const auto& session = options.session ? *options.session : fallbackSession;
+    APath digestsDir = options.digestsDir.empty() ? options.diaryDir / "digests" : APath(options.digestsDir);
+    EmbeddingStore store(options.diaryDir / ".kuni" / "embeddings");
+    const auto pages = diary.pages().list();
+
+    int skipped = 0;
+    auto entries = loadEmbeddedEntries(diary, store, skipped);
+    result.entriesSkipped = skipped;
+    auto noteNames = entryNoteNames(diary);
 
     auto resumed = scanResumedNotes(digestsDir);
     AMap<AString, DigestRow> allDigests;
@@ -1153,7 +1497,290 @@ AFuture<BuildResult> build(BuildOptions options, Diary& diary) {
               .store = store,
               .pages = pages,
               .budget = budget,
-              .noteNames = noteNames };
+              .noteNames = noteNames,
+              .allDigests = allDigests };
+    IncrementalRun run { .ctx = ctx, .options = options, .session = session };
+
+    ALogger::info(LOG_TAG)
+      << "incremental build: entries {} (skipped {} without a stored embedding); digests kept from previous runs: "
+        "{}; pages {}"_format(entries.size(), result.entriesSkipped, resumed.size(), pages.size());
+
+    // -------- level 1: the entries no level-1 digest names as a source
+    const auto coveredEntries = namedIds(diary, resumed, 1);
+    AVector<EntryRow> uncoveredEntries;
+    for (const auto& entry : entries) {
+        if (!coveredEntries.contains(entry.id)) {
+            uncoveredEntries << entry;
+        }
+    }
+    result.entriesUsed = static_cast<int>(uncoveredEntries.size());
+
+    pyramid_cluster::VectorMatrix matrix;
+    AVector<EntryRow> clusterable;
+    for (const auto& entry : uncoveredEntries) {
+        if (appendVectorForClustering(matrix, entry.vector)) {
+            clusterable << entry;
+        } else {
+            ALogger::warn(LOG_TAG) << "{}: the stored embedding does not fit tonight's matrix; skipped"_format(
+              entry.id);
+        }
+    }
+
+    // the selection is O(n^2 over the uncovered set) in the worst case (a first night with a large backlog): it
+    // runs on the thread pool, and only the digests are built from the coroutine, exactly as build() builds them —
+    // the chat requests go through the same client on the same thread its curl multi runs on
+    auto selectionTask = AUI_THREADPOOL_X [&] {
+        return seedAndNearestClusters(matrix,
+                                      [](std::size_t count) { return pickSeedIndex(count, gRandomEngine); },
+                                      options.target);
+    };
+    const auto clusters = co_await selectionTask;
+
+    AVector<AVector<Item>> todo;
+    todo.reserve(clusters.size());
+    for (const auto& cluster : clusters) {
+        AVector<Item> members;
+        members.reserve(cluster.size());
+        for (const auto i : cluster) {
+            const auto& entry = clusterable[i];
+            members << Item { .id = entry.id, .noteName = entry.noteName, .body = entry.body };
+        }
+        todo << std::move(members);
+    }
+
+    maintenance_log::log(session, "pyramid.plan", { .entriesUsed = result.entriesUsed,
+                                                    .entriesSkipped = result.entriesSkipped,
+                                                    .clusters = static_cast<int>(clusters.size()) });
+    ALogger::info(LOG_TAG) << "level 1: {} uncovered entries -> {} digests"_format(result.entriesUsed,
+                                                                                  clusters.size());
+
+    // how a dry run reports the climb: per level the uncovered digests and whether a roll-up is due
+    const auto dueReport = [&] {
+        result.estimatedClusters = static_cast<int>(clusters.size());
+        for (int n = 1; !digestsOfLevel(allDigests, n).empty(); ++n) {
+            const auto rollUp = rollUpDueFor(diary, resumed, allDigests, n, options.target, options.topNotes);
+            result.dueByLevel << IncrementalLevelDue { .level = n,
+                                                       .uncovered = static_cast<int>(rollUp.uncovered.size()),
+                                                       .rollUpDue = rollUp.due,
+                                                       .top = !rollUp.aboveExists };
+            ALogger::info(LOG_TAG)
+              << "level {}: {} uncovered digest(s), {}"_format(
+                n, rollUp.uncovered.size(),
+                rollUp.due ? rollUp.aboveExists ? "roll-up due (intermediate)" : "roll-up due (top)"
+                           : "no roll-up due");
+        }
+    };
+    if (options.dryRun) {
+        dueReport();
+        co_return result;
+    }
+
+    // how the run reports a stop: the flags of the BuildResult and the stopped_by of the journal
+    const auto stoppedByOf = [&] -> AString {
+        if (result.budgetStopped) {
+            return "budget";
+        }
+        if (result.abortedAfterFailures > 0) {
+            return "aborted";
+        }
+        if (result.limitReached) {
+            return "limit";
+        }
+        return "complete";
+    };
+
+    // -------- level 1, built
+    int highestBuilt = 0;
+    {
+        auto batch = co_await buildClusterBatches(run, 1, nextDigestNumber(allDigests, 1), std::move(todo));
+        result.built += batch.built;
+        result.failed += batch.failed;
+        if (batch.built > 0) {
+            highestBuilt = 1;
+        }
+        maintenance_log::log(session, "pyramid.level_done", { .level = 1,
+                                                              .built = batch.built,
+                                                              .failed = batch.failed,
+                                                              .kept = 0,
+                                                              .digests = static_cast<int>(
+                                                                digestsOfLevel(allDigests, 1).size()) });
+        if (!batch.stoppedBy.empty()) {
+            if (batch.stoppedBy == "budget") {
+                result.budgetStopped = true;
+            } else if (batch.stoppedBy == "aborted") {
+                result.abortedAfterFailures = run.consecutiveFailures;
+            } else if (batch.stoppedBy == "limit") {
+                result.limitReached = true;
+            }
+            const auto stoppedBy = stoppedByOf();
+            ALogger::info(LOG_TAG) << "STOP at level 1: {} built, {} failed ({})"_format(
+              result.built, result.failed, stoppedBy);
+            maintenance_log::log(session, "pyramid.done",
+                                 { .built = result.built,
+                                   .failed = result.failed,
+                                   .kept = 0,
+                                   .levels = highestBuilt,
+                                   .entriesUsed = result.entriesUsed,
+                                   .entriesSkipped = result.entriesSkipped,
+                                   .stoppedBy = stoppedBy,
+                                   .seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                                                            startedAt)
+                                                 .count() });
+            co_return result;
+        }
+    }
+
+    // -------- the climb: roll up the uncovered digests until a level has nothing due
+    for (int n = 1;; ++n) {
+        const auto rollUp = rollUpDueFor(diary, resumed, allDigests, n, options.target, options.topNotes);
+        if (!rollUp.due) {
+            break;   // nothing due here: the pyramid above is as far as tonight goes
+        }
+        const auto buildLevel = n + 1;
+        ALogger::info(LOG_TAG)
+          << "level {}: {} uncovered digest(s), rolling up to L{} ({})"_format(
+            n, rollUp.uncovered.size(), buildLevel,
+            rollUp.aboveExists ? "intermediate" : "top");
+
+        // the vectors of the uncovered digests: the sidecar the builder wrote, or one embedding request for a
+        // note without one, the same as build() does at its level transition; a digest that cannot be embedded
+        // right now is skipped — it stays uncovered and is retried by the next sleep
+        pyramid_cluster::VectorMatrix levelMatrix;
+        AVector<DigestRow> clusterableRows;
+        for (const auto& row : rollUp.uncovered) {
+            std::valarray<double> vector;
+            if (auto stored = ctx.store.load(row.id); stored && stored->wholeText.size() > 0) {
+                vector = std::move(stored->wholeText);
+            } else {
+                AString text = util::visibleText(row.title);
+                text += "\n";
+                text += util::visibleText(row.text);
+                vector = co_await embedText(ctx, std::move(text));
+                if (vector.size() == 0) {
+                    ALogger::warn(LOG_TAG) << "{}: no embedding; skipped from tonight's roll-up"_format(row.id);
+                    continue;
+                }
+                ctx.store.store(row.id, normalized(std::move(vector)));
+            }
+            if (appendVectorForClustering(levelMatrix, vector)) {
+                clusterableRows << row;
+            } else {
+                ALogger::warn(LOG_TAG) << "{}: the stored embedding does not fit tonight's matrix; skipped"_format(
+                  row.id);
+            }
+        }
+
+        auto levelTask = AUI_THREADPOOL_X [&] {
+            return seedAndNearestClusters(levelMatrix,
+                                          [](std::size_t count) { return pickSeedIndex(count, gRandomEngine); },
+                                          options.target);
+        };
+        const auto levelClusters = co_await levelTask;
+
+        // the due rule walks the computed clusters: build only while the still-uncovered count stays past the
+        // threshold (an intermediate level rolls up while at least TARGET have accumulated, the top level only
+        // while more than topNotes sit uncovered)
+        AVector<AVector<Item>> levelTodo;
+        int remaining = static_cast<int>(clusterableRows.size());
+        const auto threshold = rollUp.aboveExists ? options.target : options.topNotes + 1;
+        for (const auto& cluster : levelClusters) {
+            if (remaining < threshold) {
+                break;
+            }
+            AVector<Item> members;
+            for (const auto i : cluster) {
+                const auto& row = clusterableRows[i];
+                members << Item { .id = row.id, .noteName = row.fileName, .body = row.text };
+            }
+            levelTodo << std::move(members);
+            remaining -= static_cast<int>(cluster.size());
+        }
+
+        auto batch = co_await buildClusterBatches(run, buildLevel, nextDigestNumber(allDigests, buildLevel),
+                                                  std::move(levelTodo));
+        result.built += batch.built;
+        result.failed += batch.failed;
+        if (batch.built > 0) {
+            highestBuilt = buildLevel;
+        }
+        maintenance_log::log(session, "pyramid.level_done", { .level = buildLevel,
+                                                              .built = batch.built,
+                                                              .failed = batch.failed,
+                                                              .kept = 0,
+                                                              .digests = static_cast<int>(
+                                                                digestsOfLevel(allDigests, buildLevel).size()) });
+        if (!batch.stoppedBy.empty()) {
+            if (batch.stoppedBy == "budget") {
+                result.budgetStopped = true;
+            } else if (batch.stoppedBy == "aborted") {
+                result.abortedAfterFailures = run.consecutiveFailures;
+            } else if (batch.stoppedBy == "limit") {
+                result.limitReached = true;
+            }
+            break;
+        }
+    }
+
+    result.levels = highestBuilt;
+    const auto wallSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - startedAt).count();
+    const auto stoppedBy = stoppedByOf();
+    maintenance_log::log(session, "pyramid.done",
+                         { .built = result.built,
+                           .failed = result.failed,
+                           .kept = 0,
+                           .levels = result.levels,
+                           .entriesUsed = result.entriesUsed,
+                           .entriesSkipped = result.entriesSkipped,
+                           .stoppedBy = stoppedBy,
+                           .seconds = wallSeconds });
+    ALogger::info(LOG_TAG) << "incremental build finished in {:.1f}s: {} built, {} failed ({})"_format(
+      wallSeconds, result.built, result.failed, stoppedBy);
+    co_return result;
+}
+
+AFuture<BuildResult> build(BuildOptions options, Diary& diary) {
+    // Alex2772 (11 Dec 2026): the CLI regression — pyramidBuildCmd passed no client and the first digest died on
+    // a null reference, while dry runs never reached it. Refuse before anything happens instead.
+    if (!options.openAI) {
+        throw AException("pyramid-build: no LLM client");
+    }
+    BuildResult result;
+    const auto startedAt = std::chrono::steady_clock::now();
+    // the run journals through the session it was given; a bare build() call still leaves its trace
+    const maintenance_log::Session fallbackSession { .trigger = "pyramid-build" };
+    const auto& session = options.session ? *options.session : fallbackSession;
+    APath digestsDir = options.digestsDir.empty() ? options.diaryDir / "digests" : APath(options.digestsDir);
+    EmbeddingStore store(options.diaryDir / ".kuni" / "embeddings");
+    const auto pages = diary.pages().list();
+
+    // the entries: only those with a stored embedding take part (the builder never embeds entries)
+    int skipped = 0;
+    auto entries = loadEmbeddedEntries(diary, store, skipped);
+    result.entriesSkipped = skipped;
+    result.entriesUsed = static_cast<int>(entries.size());
+    // every entry of the vault is a name a digest can cite, not only the ones this run clustered
+    auto noteNames = entryNoteNames(diary);
+
+    auto resumed = scanResumedNotes(digestsDir);
+    AMap<AString, DigestRow> allDigests;
+    for (auto& note : resumed) {
+        allDigests[note.id] = DigestRow { .id = note.id,
+                                          .fileName = note.fileName,
+                                          .title = note.title,
+                                          .text = note.text };
+        noteNames[note.id] = note.fileName;
+    }
+
+    Budget budget(options.budgetSeconds);
+    Ctx ctx { .diary = diary,
+              .openAI = *options.openAI,
+              .llm = effectiveLlm(options),
+              .digestsDir = digestsDir,
+              .store = store,
+              .pages = pages,
+              .budget = budget,
+              .noteNames = noteNames,
+              .allDigests = allDigests };
 
     ALogger::info(LOG_TAG)
       << "entries {} (skipped {} without a stored embedding); digests kept from previous runs: {}; pages {}"_format(
@@ -1275,36 +1902,17 @@ AFuture<BuildResult> build(BuildOptions options, Diary& diary) {
                 ++builtThisRun;
                 ++builtLevel;
                 ++result.built;
-                allDigests[outcome.id] = DigestRow { .id = outcome.id,
-                                                     .fileName = outcome.fileName,
-                                                     .title = outcome.title,
-                                                     .text = outcome.body };
-                noteNames[outcome.id] = outcome.fileName;
+                registerDigest(ctx, outcome);
                 ALogger::info(LOG_TAG) << "L{} {}/{} done {} ({:.1f}s, {}cp){}"_format(
                   level, done, total, outcome.id, outcome.seconds,
                   codepointLength(outcome.title) + codepointLength(outcome.body), flags);
-                maintenance_log::log(session, "pyramid.digest",
-                                     { .level = level,
-                                       .id = outcome.id,
-                                       .outcome = "built",
-                                       .attempts = outcome.attempts,
-                                       .linksRetried = outcome.linksRetried,
-                                       .linksModel = outcome.linksModel,
-                                       .linksCode = outcome.linksCode,
-                                       .linksRepaired = outcome.linksRepaired,
-                                       .seconds = outcome.seconds });
             } else if (!outcome.budgetStopped) {
                 ++consecutiveFailures;
                 ++failedLevel;
                 ++result.failed;
                 ALogger::warn(LOG_TAG) << "L{} {}/{} failed {}"_format(level, done, total, outcome.id);
-                maintenance_log::log(session, "pyramid.digest",
-                                     { .level = level,
-                                       .id = outcome.id,
-                                       .outcome = "failed",
-                                       .attempts = outcome.attempts,
-                                       .seconds = outcome.seconds });
             }
+            journalDigest(session, level, outcome);
         }
         if (next < todo.size() && budget.exhausted()) {
             result.budgetStopped = true;
