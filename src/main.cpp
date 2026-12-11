@@ -218,19 +218,6 @@ static int pyramidBuildCmd(AStringVector args) {
             return 2;
         }
     }
-    pyramid::BuildOptions options {
-      .diaryDir = "data/diary",
-      .digestsDir = digestsDir.valueOr(""),
-      .llmOverride = (llmBaseUrl || model) ? AOptional<EndpointAndModel> { EndpointAndModel {
-          .endpoint = { .baseUrl = llmBaseUrl.valueOr(config().llmDiary.endpoint.baseUrl) },
-          .model = model.valueOr(config().llmDiary.model),
-      } }
-                                           : AOptional<EndpointAndModel> {},
-      .limit = limit,
-      .budgetSeconds = hours * 3600.0,
-      .abortAfter = abortAfter,
-      .dryRun = dryRun,
-    };
     IEventLoop::Handle h(&gEventLoop);
     const auto session = maintenance_log::begin("cli");
     const auto startedAt = std::chrono::steady_clock::now();
@@ -239,6 +226,20 @@ static int pyramidBuildCmd(AStringVector args) {
     };
     try {
         auto openAI = _new<OpenAIChatImpl>();
+        pyramid::BuildOptions options {
+          .diaryDir = "data/diary",
+          .digestsDir = digestsDir.valueOr(""),
+          .openAI = _<IOpenAIChat>(openAI),
+          .llmOverride = (llmBaseUrl || model) ? AOptional<EndpointAndModel> { EndpointAndModel {
+              .endpoint = { .baseUrl = llmBaseUrl.valueOr(config().llmDiary.endpoint.baseUrl) },
+              .model = model.valueOr(config().llmDiary.model),
+          } }
+                                               : AOptional<EndpointAndModel> {},
+          .limit = limit,
+          .budgetSeconds = hours * 3600.0,
+          .abortAfter = abortAfter,
+          .dryRun = dryRun,
+        };
         Diary diary(Diary::Init { .diaryDir = "data/diary", .openAI = _<IOpenAIChat>(openAI) });
         // the effective values of this run (the key is never printed)
         const auto llm = pyramid::effectiveLlm(options);

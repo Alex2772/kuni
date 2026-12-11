@@ -891,3 +891,14 @@ TEST(PyramidBuildTest, JournalsFailedDigests) {
     EXPECT_EQ(done.first()["failed"].asLongInt(), 1);
     EXPECT_EQ(done.first()["stopped_by"].asString(), "complete");
 }
+
+// A run without an LLM client is refused before anything happens: the CLI regression of 11 Dec 2026 passed
+// pyramid-build no client, the first digest died on a null reference, and dry runs never reached it.
+TEST(PyramidBuildTest, NoLlmClientThrows) {
+    Fixture f("pyramid_no_client_diary");
+    f.saveEntries();
+
+    auto options = pyramid::BuildOptions {};   // no openAI: the regression
+    EXPECT_THROW(util::await_synchronously(pyramid::build(std::move(options), f.diary)), AException);
+    EXPECT_EQ(f.noteCount(), 0);
+}

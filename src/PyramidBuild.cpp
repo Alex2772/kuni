@@ -1085,6 +1085,11 @@ EndpointAndModel effectiveLlm(const BuildOptions& options) {
 }
 
 AFuture<BuildResult> build(BuildOptions options, Diary& diary) {
+    // Alex2772 (11 Dec 2026): the CLI regression — pyramidBuildCmd passed no client and the first digest died on
+    // a null reference, while dry runs never reached it. Refuse before anything happens instead.
+    if (!options.openAI) {
+        throw AException("pyramid-build: no LLM client");
+    }
     BuildResult result;
     const auto startedAt = std::chrono::steady_clock::now();
     // the run journals through the session it was given; a bare build() call still leaves its trace
