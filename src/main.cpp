@@ -218,7 +218,7 @@ static int pyramidBuildCmd(AStringVector args) {
             return 2;
         }
     }
-    const pyramid::BuildOptions options {
+    pyramid::BuildOptions options {
       .diaryDir = "data/diary",
       .digestsDir = digestsDir.valueOr(""),
       .llmOverride = (llmBaseUrl || model) ? AOptional<EndpointAndModel> { EndpointAndModel {
@@ -232,6 +232,11 @@ static int pyramidBuildCmd(AStringVector args) {
       .dryRun = dryRun,
     };
     IEventLoop::Handle h(&gEventLoop);
+    const auto session = maintenance_log::begin("cli");
+    const auto startedAt = std::chrono::steady_clock::now();
+    const auto journalSeconds = [&] {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - startedAt).count();
+    };
     try {
         auto openAI = _new<OpenAIChatImpl>();
         Diary diary(Diary::Init { .diaryDir = "data/diary", .openAI = _<IOpenAIChat>(openAI) });
@@ -240,6 +245,7 @@ static int pyramidBuildCmd(AStringVector args) {
         std::cout << "pyramid-build: endpoint " << llm.endpoint.baseUrl.toStdString() << ", model "
                   << llm.model.toStdString() << ", streams " << config().pyramidBuildStreams << ", abort-after "
                   << options.abortAfter << "\n";
+        options.session = session;
         auto future = pyramid::build(options, diary);
         while (!future.hasResult()) {
             gEventLoop.iteration();
@@ -254,16 +260,26 @@ static int pyramidBuildCmd(AStringVector args) {
             summary += ", {} failed"_format(result.failed);
         }
         summary += "; entries used {}, skipped {}"_format(result.entriesUsed, result.entriesSkipped);
-        if (result.budgetStopped) {
-            summary += "; stopped: budget exhausted (--hours)";
-        } else if (result.abortedAfterFailures > 0) {
-            summary += "; stopped: {} digests failed in a row (--abort-after)"_format(result.abortedAfterFailures);
-        } else if (result.limitReached) {
-            summary += "; stopped: limit reached (--limit)";
-        }
+        const auto outcome = [&] -> const char* {
+            if (result.budgetStopped) {
+                summary += "; stopped: budget exhausted (--hours)";
+                return "budget";
+            }
+            if (result.abortedAfterFailures > 0) {
+                summary += "; stopped: {} digests failed in a row (--abort-after)"_format(result.abortedAfterFailures);
+                return "aborted";
+            }
+            if (result.limitReached) {
+                summary += "; stopped: limit reached (--limit)";
+                return "limit";
+            }
+            return "done";
+        }();
         std::cout << summary << "\n";
+        maintenance_log::end(session, { .outcome = AString(outcome), .seconds = journalSeconds() });
         return 0;
     } catch (const AException& e) {
+        maintenance_log::end(session, { .outcome = "failed", .error = e.getMessage(), .seconds = journalSeconds() });
         std::cerr << "pyramid-build failed: " << e.getMessage().toStdString() << std::endl;
         return 1;
     }

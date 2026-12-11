@@ -700,3 +700,194 @@ TEST(PyramidBuildTest, ZeroAbortAfterNeverAborts) {
     EXPECT_FALSE(result.limitReached);
     EXPECT_FALSE(result.budgetStopped);
 }
+
+// ---------------------------------------------------------------- the maintenance journal
+
+/**
+ * @brief The journal events of one run (the session.begin line skipped), in order.
+ */
+AVector<AJson> journalEvents(const MaintenanceJournalGuard& guard) {
+    auto lines = readMaintenanceJournal(guard.file);
+    if (!lines.empty() && lines.first()["event"].asString() == "session.begin") {
+        lines.erase(lines.begin());
+    }
+    return lines;
+}
+
+/**
+ * @brief The events of one kind, in order.
+ */
+AVector<AJson> eventsOf(const AVector<AJson>& events, AStringView name) {
+    AVector<AJson> result;
+    for (const auto& event : events) {
+        if (event["event"].asString() == name) {
+            result << event;
+        }
+    }
+    return result;
+}
+
+// The build journals its run through the session it was given: the level 1 plan, one pyramid.digest per digest,
+// one pyramid.level_done per level, and a pyramid.done whose counts match the BuildResult.
+TEST(PyramidBuildTest, JournalsPlanDigestsAndDone) {
+    MaintenanceJournalGuard guard("maintenance_log/pyramid_build.jsonl");
+    Fixture f("pyramid_journals_diary");
+    f.saveEntries();
+    f.savePages();
+
+    EXPECT_CALL(*f.openAI, chatStreaming(testing::_, testing::_))
+        .Times(3)
+        .WillRepeatedly(Invoke([&](IOpenAIChat::Params, IOpenAIChat::Session messages) {
+            // the model writes one link itself and leaves another page's name bare: links_model and links_code
+            // are told apart in the journal
+            AString answer = "# Тестовая тема\n";
+            for (const auto& id : idsFromPrompt(messages)) {
+                answer += "- источник {} помнится хорошо\n"_format(id);
+            }
+            answer += "- [[Лиса]] и Белка Хитрюга гуляли\n";
+            return makeStreamingResponse(std::move(answer));
+        }));
+    EXPECT_CALL(*f.openAI, embedding(testing::_, testing::_)).WillRepeatedly(Invoke([](auto&&...) {
+        return AFuture<std::valarray<double>>(std::valarray<double> { 3.0, 4.0 });
+    }));
+
+    const auto session = maintenance_log::begin("sleep");
+    auto options = pyramid::BuildOptions {};
+    options.topNotes = 1;   // two levels: level_done fires twice
+    options.session = session;
+    const auto result = f.run(std::move(options));
+    ASSERT_EQ(result.built, 3);
+    ASSERT_EQ(result.levels, 2);
+
+    const auto events = journalEvents(guard);
+    ASSERT_EQ(events.size(), 3u /* digest */ + 2u /* level_done */ + 1u /* plan */ + 1u /* done */);
+    const auto plan = events.first();
+    EXPECT_EQ(plan["event"].asString(), "pyramid.plan");
+    EXPECT_EQ(plan["entries_used"].asLongInt(), 10);
+    EXPECT_EQ(plan["entries_skipped"].asLongInt(), 0);
+    EXPECT_EQ(plan["clusters"].asLongInt(), 2);
+    EXPECT_EQ(plan["trigger"].asString(), "sleep");
+    EXPECT_EQ(plan["session"].asString(), session.id);
+
+    // one line per digest: outcome built, the link counters tell the model's links from the code's
+    for (const auto& digest : eventsOf(events, "pyramid.digest")) {
+        EXPECT_EQ(digest["outcome"].asString(), "built");
+        EXPECT_EQ(digest["attempts"].asLongInt(), 1);
+        EXPECT_EQ(digest["links_model"].asLongInt(), 1);   // the [[Лиса]] the model wrote itself
+        EXPECT_EQ(digest["links_code"].asLongInt(), 1);    // Белка Хитрюга was bare: added by code
+        EXPECT_EQ(digest["links_repaired"].asLongInt(), 0);
+        EXPECT_TRUE(digest["seconds"].isNumber());
+    }
+
+    const auto levelDones = eventsOf(events, "pyramid.level_done");
+    ASSERT_EQ(levelDones.size(), 2u);
+    EXPECT_EQ(levelDones[0]["level"].asLongInt(), 1);
+    EXPECT_EQ(levelDones[0]["built"].asLongInt(), 2);
+    EXPECT_EQ(levelDones[0]["failed"].asLongInt(), 0);
+    EXPECT_EQ(levelDones[0]["kept"].asLongInt(), 0);
+    EXPECT_EQ(levelDones[0]["digests"].asLongInt(), 2);
+    EXPECT_EQ(levelDones[1]["level"].asLongInt(), 2);
+    EXPECT_EQ(levelDones[1]["built"].asLongInt(), 1);
+    EXPECT_EQ(levelDones[1]["digests"].asLongInt(), 1);
+
+    const auto done = eventsOf(events, "pyramid.done");
+    ASSERT_EQ(done.size(), 1u);
+    EXPECT_EQ(done.first()["built"].asLongInt(), 3);
+    EXPECT_EQ(done.first()["failed"].asLongInt(), 0);
+    EXPECT_EQ(done.first()["kept"].asLongInt(), 0);
+    EXPECT_EQ(done.first()["levels"].asLongInt(), 2);
+    EXPECT_EQ(done.first()["entries_used"].asLongInt(), 10);
+    EXPECT_EQ(done.first()["entries_skipped"].asLongInt(), 0);
+    EXPECT_EQ(done.first()["stopped_by"].asString(), "complete");
+    EXPECT_TRUE(done.first()["seconds"].isNumber());
+}
+
+// A dry run journals the plan only: no digest events, no pyramid.done.
+TEST(PyramidBuildTest, DryRunJournalsPlanOnly) {
+    MaintenanceJournalGuard guard("maintenance_log/pyramid_dry.jsonl");
+    Fixture f("pyramid_journals_dry_diary");
+    f.saveEntries();
+
+    EXPECT_CALL(*f.openAI, chatStreaming(testing::_, testing::_)).Times(0);
+    EXPECT_CALL(*f.openAI, embedding(testing::_, testing::_)).Times(0);
+
+    const auto session = maintenance_log::begin("cli");
+    auto options = pyramid::BuildOptions {};
+    options.dryRun = true;
+    options.session = session;
+    const auto result = f.run(std::move(options));
+    EXPECT_EQ(result.entriesUsed, 10);
+    maintenance_log::end(session, { .outcome = "done", .seconds = 0.1 });
+
+    const auto events = journalEvents(guard);
+    ASSERT_EQ(events.size(), 2u);
+    EXPECT_EQ(events[0]["event"].asString(), "pyramid.plan");
+    EXPECT_EQ(events[0]["clusters"].asLongInt(), 2);
+    EXPECT_EQ(events[1]["event"].asString(), "session.end");
+    EXPECT_EQ(events[1]["outcome"].asString(), "done");
+}
+
+// Without a session the events still go out: an empty session, trigger "pyramid-build".
+TEST(PyramidBuildTest, NoSessionStillJournalsUnderPyramidBuildTrigger) {
+    MaintenanceJournalGuard guard("maintenance_log/pyramid_no_session.jsonl");
+    Fixture f("pyramid_journals_bare_diary");
+    f.saveEntries();
+
+    EXPECT_CALL(*f.openAI, chatStreaming(testing::_, testing::_))
+        .Times(2)
+        .WillRepeatedly(Invoke([&](auto, IOpenAIChat::Session messages) {
+            return makeStreamingResponse(digestAnswerFor(messages));
+        }));
+    EXPECT_CALL(*f.openAI, embedding(testing::_, testing::_)).WillRepeatedly(Invoke([](auto&&...) {
+        return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0 });
+    }));
+
+    const auto result = f.run({});
+    ASSERT_EQ(result.built, 2);
+
+    const auto events = journalEvents(guard);
+    ASSERT_GE(events.size(), 2u);
+    for (const auto& event : events) {
+        EXPECT_EQ(event["trigger"].asString(), "pyramid-build");
+        EXPECT_EQ(event["session"].asString(), "");
+    }
+}
+
+// A digest whose answer never parses journals as failed, with the attempts it burned.
+TEST(PyramidBuildTest, JournalsFailedDigests) {
+    MaintenanceJournalGuard guard("maintenance_log/pyramid_failed.jsonl");
+    Fixture f("pyramid_journals_failed_diary");
+    f.saveEntries();
+
+    int chatCalls = 0;
+    EXPECT_CALL(*f.openAI, chatStreaming(testing::_, testing::_))
+        .WillRepeatedly(Invoke([&](auto, IOpenAIChat::Session messages) {
+            return makeStreamingResponse(++chatCalls <= 3 ? AString("просто текст без заголовка и без пунктов")
+                                                          : digestAnswerFor(messages));
+        }));
+    EXPECT_CALL(*f.openAI, embedding(testing::_, testing::_)).WillRepeatedly(Invoke([](auto&&...) {
+        return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0 });
+    }));
+
+    const auto session = maintenance_log::begin("sleep");
+    auto options = pyramid::BuildOptions {};
+    options.session = session;
+    const auto result = f.run(std::move(options));
+    ASSERT_EQ(result.built, 1);
+    ASSERT_EQ(result.failed, 1);
+
+    const auto events = journalEvents(guard);
+    const auto digests = eventsOf(events, "pyramid.digest");
+    ASSERT_EQ(digests.size(), 2u);
+    // the first digest burned its three temperature-0 attempts and failed
+    EXPECT_EQ(digests[0]["outcome"].asString(), "failed");
+    EXPECT_EQ(digests[0]["attempts"].asLongInt(), 3);
+    EXPECT_EQ(digests[0]["id"].asString(), "digest-L1-0001");
+    EXPECT_EQ(digests[1]["outcome"].asString(), "built");
+
+    const auto done = eventsOf(events, "pyramid.done");
+    ASSERT_EQ(done.size(), 1u);
+    EXPECT_EQ(done.first()["built"].asLongInt(), 1);
+    EXPECT_EQ(done.first()["failed"].asLongInt(), 1);
+    EXPECT_EQ(done.first()["stopped_by"].asString(), "complete");
+}

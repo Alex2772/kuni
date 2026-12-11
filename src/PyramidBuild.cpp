@@ -205,6 +205,18 @@ AVector<AString> brokenLinks(AStringView text) {
     return problems;
 }
 
+/**
+ * @brief How many `[[…]]` links a text carries (any target).
+ */
+std::size_t countWikilinks(AStringView text) {
+    std::size_t count = 0;
+    for (auto pos = text.bytes().find("[["); pos != std::string_view::npos;
+         pos = text.bytes().find("[[", pos + 2)) {
+        ++count;
+    }
+    return count;
+}
+
 bool isOneToken(std::string_view s) {
     if (s.empty()) {
         return false;
@@ -740,8 +752,32 @@ std::valarray<double> normalized(std::valarray<double> vector) {
 struct DigestOutcome {
     bool ok = false;
     bool budgetStopped = false;
-    bool linksRetried = false;
-    bool linksRepaired = false;
+
+    /**
+     * @brief Requests spent on the digest, the heated retry included; 0 when the budget stop landed before it.
+     */
+    int attempts = 0;
+
+    /**
+     * @brief The kept text came from the heated retry (0/1) — temperature 0 kept reproducing the breakage.
+     */
+    int linksRetried = 0;
+
+    /**
+     * @brief Links the model wrote (after the normalization against the pages).
+     */
+    int linksModel = 0;
+
+    /**
+     * @brief Links the code added over the model's (every bare occurrence of an existing page's title).
+     */
+    int linksCode = 0;
+
+    /**
+     * @brief Broken fragments the mechanical repair fixed; 0 when the markup was clean or the retry saved it.
+     */
+    int linksRepaired = 0;
+
     double seconds = 0.0;
     AString id;
     AString fileName;
@@ -764,6 +800,7 @@ AFuture<DigestOutcome> buildOne(Ctx& ctx, int level, int n, const AVector<Item>&
     for (;;) {
         if (ctx.budget.exhausted()) {
             if (attempts == 0) {
+                outcome.attempts = attempts;
                 outcome.budgetStopped = true;   // nothing spent: the budget stop lands before this digest
                 co_return outcome;
             }
@@ -794,7 +831,7 @@ AFuture<DigestOutcome> buildOne(Ctx& ctx, int level, int n, const AVector<Item>&
             if (retried.hasValue()) {
                 kept = std::move(*retried);
                 if (brokenLinks(retry.content).empty()) {
-                    outcome.linksRetried = true;
+                    outcome.linksRetried = 1;
                     break;
                 }
             }
@@ -803,6 +840,7 @@ AFuture<DigestOutcome> buildOne(Ctx& ctx, int level, int n, const AVector<Item>&
     }
 
     if (!kept.hasValue()) {
+        outcome.attempts = attempts;
         ALogger::warn(LOG_TAG)
           << "L{} {:04} failed after {} attempts ({:.1f}s)"_format(level, n, attempts, outcome.seconds);
         co_return outcome;
@@ -813,7 +851,7 @@ AFuture<DigestOutcome> buildOne(Ctx& ctx, int level, int n, const AVector<Item>&
     AString markedUp = title;
     markedUp += "\n";
     markedUp += body;
-    if (!brokenLinks(markedUp).empty()) {
+    if (const auto broken = brokenLinks(markedUp); !broken.empty()) {
         auto repairedTitle = repairLinks(title);
         auto repairedBody = repairLinks(body);
         AString repaired = repairedTitle;
@@ -825,7 +863,7 @@ AFuture<DigestOutcome> buildOne(Ctx& ctx, int level, int n, const AVector<Item>&
         }
         title = std::move(repairedTitle);
         body = std::move(repairedBody);
-        outcome.linksRepaired = true;
+        outcome.linksRepaired = static_cast<int>(broken.size());
     }
 
     // the links of the text: what the model wrote is normalized against the pages, and then code links every
@@ -833,7 +871,11 @@ AFuture<DigestOutcome> buildOne(Ctx& ctx, int level, int n, const AVector<Item>&
     // links must not depend on the model alone. The text is applied to the body only: the title line and the
     // `## Sources` section stay as they are.
     body = page_tools::normalizeLinks(ctx.diary, body);
+    const auto modelLinks = countWikilinks(title) + countWikilinks(body);
     body = page_tools::linkifyPageTitles(body, ctx.pages, config().linkifyPageAliases);
+    outcome.linksModel = static_cast<int>(modelLinks);
+    outcome.linksCode =
+      static_cast<int>(countWikilinks(title) + countWikilinks(body)) - static_cast<int>(modelLinks);
 
     // the vector is computed from what a reader sees: the [[…]] markup stripped
     AString embeddingText = util::visibleText(title);
@@ -853,6 +895,7 @@ AFuture<DigestOutcome> buildOne(Ctx& ctx, int level, int n, const AVector<Item>&
     outcome.title = std::move(title);
     outcome.body = std::move(body);
     outcome.ok = true;
+    outcome.attempts = attempts;
     co_return outcome;
 }
 
@@ -1044,6 +1087,9 @@ EndpointAndModel effectiveLlm(const BuildOptions& options) {
 AFuture<BuildResult> build(BuildOptions options, Diary& diary) {
     BuildResult result;
     const auto startedAt = std::chrono::steady_clock::now();
+    // the run journals through the session it was given; a bare build() call still leaves its trace
+    const maintenance_log::Session fallbackSession { .trigger = "pyramid-build" };
+    const auto& session = options.session ? *options.session : fallbackSession;
     APath digestsDir = options.digestsDir.empty() ? options.diaryDir / "digests" : APath(options.digestsDir);
     EmbeddingStore store(options.diaryDir / ".kuni" / "embeddings");
     const auto pages = diary.pages().list();
@@ -1118,6 +1164,9 @@ AFuture<BuildResult> build(BuildOptions options, Diary& diary) {
         result.levels = 1;
         ALogger::info(LOG_TAG) << "dry run, level 1: {} entries -> {} clusters | {}"_format(
           entries.size(), clusters.size(), pyramid_cluster::sizeReport(clusters));
+        maintenance_log::log(session, "pyramid.plan", { .entriesUsed = result.entriesUsed,
+                                                        .entriesSkipped = result.entriesSkipped,
+                                                        .clusters = static_cast<int>(clusters.size()) });
         co_return result;
     }
 
@@ -1147,6 +1196,13 @@ AFuture<BuildResult> build(BuildOptions options, Diary& diary) {
         result.levels = level;
         ALogger::info(LOG_TAG) << "level {}: {} items -> {} clusters | {}"_format(
           level, items.size(), clusters.size(), pyramid_cluster::sizeReport(clusters));
+        if (level == 1) {
+            maintenance_log::log(session, "pyramid.plan", { .entriesUsed = result.entriesUsed,
+                                                            .entriesSkipped = result.entriesSkipped,
+                                                            .clusters = static_cast<int>(clusters.size()) });
+        }
+        int builtLevel = 0;
+        int failedLevel = 0;
 
         verifyResumedLevel(diary, level, clusters, items, resumed);
 
@@ -1212,6 +1268,7 @@ AFuture<BuildResult> build(BuildOptions options, Diary& diary) {
             if (outcome.ok) {
                 consecutiveFailures = 0;
                 ++builtThisRun;
+                ++builtLevel;
                 ++result.built;
                 allDigests[outcome.id] = DigestRow { .id = outcome.id,
                                                      .fileName = outcome.fileName,
@@ -1221,10 +1278,27 @@ AFuture<BuildResult> build(BuildOptions options, Diary& diary) {
                 ALogger::info(LOG_TAG) << "L{} {}/{} done {} ({:.1f}s, {}cp){}"_format(
                   level, done, total, outcome.id, outcome.seconds,
                   codepointLength(outcome.title) + codepointLength(outcome.body), flags);
+                maintenance_log::log(session, "pyramid.digest",
+                                     { .level = level,
+                                       .id = outcome.id,
+                                       .outcome = "built",
+                                       .attempts = outcome.attempts,
+                                       .linksRetried = outcome.linksRetried,
+                                       .linksModel = outcome.linksModel,
+                                       .linksCode = outcome.linksCode,
+                                       .linksRepaired = outcome.linksRepaired,
+                                       .seconds = outcome.seconds });
             } else if (!outcome.budgetStopped) {
                 ++consecutiveFailures;
+                ++failedLevel;
                 ++result.failed;
                 ALogger::warn(LOG_TAG) << "L{} {}/{} failed {}"_format(level, done, total, outcome.id);
+                maintenance_log::log(session, "pyramid.digest",
+                                     { .level = level,
+                                       .id = outcome.id,
+                                       .outcome = "failed",
+                                       .attempts = outcome.attempts,
+                                       .seconds = outcome.seconds });
             }
         }
         if (next < todo.size() && budget.exhausted()) {
@@ -1239,6 +1313,11 @@ AFuture<BuildResult> build(BuildOptions options, Diary& diary) {
                 levelRows << it->second;
             }
         }
+        maintenance_log::log(session, "pyramid.level_done", { .level = level,
+                                                              .built = builtLevel,
+                                                              .failed = failedLevel,
+                                                              .kept = keptHere,
+                                                              .digests = static_cast<int>(levelRows.size()) });
 
         if (result.budgetStopped || aborted || (options.limit > 0 && builtThisRun >= options.limit)) {
             result.limitReached = !result.budgetStopped && !aborted;
@@ -1285,9 +1364,30 @@ AFuture<BuildResult> build(BuildOptions options, Diary& diary) {
         level += 1;
     }
 
+    const auto wallSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - startedAt).count();
+    const auto stoppedBy = [&] -> const char* {
+        if (result.budgetStopped) {
+            return "budget";
+        }
+        if (result.abortedAfterFailures > 0) {
+            return "aborted";
+        }
+        if (result.limitReached) {
+            return "limit";
+        }
+        return "complete";
+    }();
+    maintenance_log::log(session, "pyramid.done",
+                         { .built = result.built,
+                           .failed = result.failed,
+                           .kept = result.kept,
+                           .levels = result.levels,
+                           .entriesUsed = result.entriesUsed,
+                           .entriesSkipped = result.entriesSkipped,
+                           .stoppedBy = AString(stoppedBy),
+                           .seconds = wallSeconds });
     ALogger::info(LOG_TAG) << "pyramid build finished in {:.1f}s: {} built, {} kept, {} failed"_format(
-      std::chrono::duration<double>(std::chrono::steady_clock::now() - startedAt).count(), result.built,
-      result.kept, result.failed);
+      wallSeconds, result.built, result.kept, result.failed);
     co_return result;
 }
 

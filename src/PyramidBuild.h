@@ -1,6 +1,7 @@
 #pragma once
 
 #include "IOpenAIChat.h"
+#include "MaintenanceLog.h"
 #include "PyramidCluster.h"
 
 #include <AUI/Common/AString.h>
@@ -79,6 +80,12 @@ struct BuildOptions {
      * @brief The desired cluster size (see pyramid_cluster::TARGET).
      */
     int target = pyramid_cluster::TARGET;
+
+    /**
+     * @brief The maintenance journal session of the run (`kuni pyramid-build` and the sleep pass their session here).
+     *       Without one the pyramid events go out with an empty session and `trigger = "pyramid-build"`.
+     */
+    AOptional<maintenance_log::Session> session;
 };
 
 /**
