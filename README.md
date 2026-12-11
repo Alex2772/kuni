@@ -122,10 +122,10 @@ same two functions run over the vault — entries by default, `--digests` adds t
 nothing until `--apply`. The headers (frontmatter, a digest's title heading and `## Sources` section, a page's
 `# <title>` line) stay byte for byte, the newline style survives, and a second `--apply` changes nothing. The run
 also prints the declension measurement: per page, the words that start with the title or an alias minus its last one
-or two letters (a stem of at least three codepoints) and are not the name itself — what the exact matching misses,
-to decide on stem matching by numbers first.
+or two letters (a stem of at least three codepoints) and are not the name itself — what the exact matching misses.
 
-Declension is deliberately not handled yet: names match in exact forms only («Пётр» matches, «Петра» does not).
+Links are made for exact forms only («Пётр» matches, «Петра» does not); the owner decided against a stem rule
+(2026-12-11).
 
 ## Sleeping
 
