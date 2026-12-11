@@ -161,9 +161,11 @@ diarySaveEntries(Diary& diary, AString llmSummartization, ASet<std::int64_t> con
                 ALogger::info("diarySaveEntries") << "a page piece was rejected and is not stored";
                 continue;
             }
-            // the note links every occurrence of an existing page's name too; the page does not link itself, and
-            // the header lines (Page:, ID:, Aliases:) are parsed away by fromPiece and stay as they are
-            page->note = page_tools::linkifyPageOwnNote(page->note, diary.pages().list(), *page);
+            // the note links every occurrence of an existing page's title too (aliases behind
+            // misc.linkify_page_aliases); the page does not link itself, and the header lines (Page:, ID:, Aliases:)
+            // are parsed away by fromPiece and stay as they are
+            page->note = page_tools::linkifyPageOwnNote(page->note, diary.pages().list(), *page,
+                                                        config().linkifyPageAliases);
             diary.pages().save(*page);
             continue;
         }
@@ -172,10 +174,11 @@ diarySaveEntries(Diary& diary, AString llmSummartization, ASet<std::int64_t> con
         if (usersLine.body.length() < 20) {
             continue;   // random shit
         }
-        // Alex2772 (11 Dec 2026): every occurrence of an existing page's name in the body becomes a link, in code —
-        // the same rule the digest builder applies to its texts. The Users: line is already off the body (it is not
-        // prose and never links), and the embedding is computed from the visible text, so the links never shift it.
-        auto body = page_tools::linkifyPageTitles(usersLine.body, diary.pages().list());
+        // Alex2772 (11 Dec 2026): every occurrence of an existing page's title in the body becomes a link, in code —
+        // the same rule the digest builder applies to its texts (aliases behind misc.linkify_page_aliases). The
+        // Users: line is already off the body (it is not prose and never links), and the embedding is computed from
+        // the visible text, so the links never shift it.
+        auto body = page_tools::linkifyPageTitles(usersLine.body, diary.pages().list(), config().linkifyPageAliases);
         auto embedding = co_await diary.openAI()->embedding({ .config = config().embedding }, util::visibleText(body));
         Diary::EntryEx entry{
             .id = "{}"_format(id++),

@@ -230,7 +230,8 @@ TEST(PageReadTest, OpensByAliasAndFileName) {
 }
 
 // =====================================================================
-// linkifyPageTitles: every occurrence of an existing page's name becomes a link, in code
+// linkifyPageTitles: every occurrence of an existing page's title becomes a link, in code
+// (aliases only when the caller asks for them)
 // =====================================================================
 
 namespace {
@@ -246,29 +247,46 @@ AVector<Pages::Page> castOfPages() {
 
 }   // namespace
 
+TEST(LinkifyPageTitlesTest, TitlesByDefaultAliasesUntouched) {
+    // the default: titles only. Aliases are for resolving, not for wrapping — pages carry role words and lowercase
+    // spellings as aliases, and wrapping them links wrong (a lowercase alias can be a common word)
+    auto text = page_tools::linkifyPageTitles(
+      "Лиса гуляла, Пётр Смирнов зашёл, FoxRunner писал, а белка мурлыкала.", castOfPages());
+    EXPECT_EQ(text, "[[Лиса]] гуляла, Пётр Смирнов зашёл, FoxRunner писал, а белка мурлыкала.") << text;
+}
+
+TEST(LinkifyPageTitlesTest, AliasesWrappedOnlyWhenRequested) {
+    const AString note = "Лиса гуляла, Пётр Смирнов зашёл, FoxRunner писал, а белка мурлыкала.";
+    auto text = page_tools::linkifyPageTitles(note, castOfPages(), true);
+    EXPECT_EQ(text,
+              "[[Лиса]] гуляла, [[Лиса|Пётр Смирнов]] зашёл, [[Лиса|FoxRunner]] писал, "
+              "а [[Белка Хитрюга|белка]] мурлыкала.")
+      << text;
+}
+
 TEST(LinkifyPageTitlesTest, TitleAndAliasWrapped) {
     auto text = page_tools::linkifyPageTitles(
-      "Лиса гуляла, а Пётр Смирнов заходил в чат и FoxRunner писал в личку.", castOfPages());
+      "Лиса гуляла, а Пётр Смирнов заходил в чат и FoxRunner писал в личку.", castOfPages(), true);
     EXPECT_EQ(text, "[[Лиса]] гуляла, а [[Лиса|Пётр Смирнов]] заходил в чат и [[Лиса|FoxRunner]] писал в личку.")
       << text;
 }
 
 TEST(LinkifyPageTitlesTest, WordBoundaries) {
     // a title inside a longer word is not a mention: neither Cyrillic inflection nor Latin compounds
-    auto text = page_tools::linkifyPageTitles("Лисаведение изучает лису; FoxRunner2024 — ник.", castOfPages());
+    auto text = page_tools::linkifyPageTitles("Лисаведение изучает лису; FoxRunner2024 — ник.", castOfPages(), true);
     EXPECT_EQ(text, "Лисаведение изучает лису; FoxRunner2024 — ник.") << text;
 }
 
 TEST(LinkifyPageTitlesTest, LongestCandidateWins) {
     // "Белка" alone is no candidate, but even if it were one, the multi-word title would win
-    auto text = page_tools::linkifyPageTitles("Белка Хитрюга опять утащила корм.", castOfPages());
+    auto text = page_tools::linkifyPageTitles("Белка Хитрюга опять утащила корм.", castOfPages(), true);
     EXPECT_EQ(text, "[[Белка Хитрюга]] опять утащила корм.") << text;
 }
 
 TEST(LinkifyPageTitlesTest, AtSignIsPartOfAWord) {
     AVector<Pages::Page> pages { Pages::Page { .title = "Незнакомец", .aliases = AStringVector { "FoxRunner" } } };
     // an @handle is not a mention of the alias behind it
-    auto text = page_tools::linkifyPageTitles("писал @FoxRunner и FoxRunner лично", pages);
+    auto text = page_tools::linkifyPageTitles("писал @FoxRunner и FoxRunner лично", pages, true);
     EXPECT_EQ(text, "писал @FoxRunner и [[Незнакомец|FoxRunner]] лично") << text;
 }
 
@@ -278,7 +296,7 @@ TEST(LinkifyPageTitlesTest, AmbiguousAliasSkipped) {
       Pages::Page { .title = "Белка", .aliases = AStringVector { "Хитрюга" } },
     };
     // two pages claim the alias: linking it would choose for the reader
-    auto text = page_tools::linkifyPageTitles("Хитрюга опять без обеда.", pages);
+    auto text = page_tools::linkifyPageTitles("Хитрюга опять без обеда.", pages, true);
     EXPECT_EQ(text, "Хитрюга опять без обеда.") << text;
 }
 

@@ -37,4 +37,11 @@ TEST(ConfigTolerance, MissingKeysFallBackToDefaults) {
     EXPECT_EQ(cfg.diaryInjectionCooldown, 20u);
     EXPECT_EQ(cfg.diaryInjectionMaxChars, 500u);
     EXPECT_FLOAT_EQ(cfg.diaryInjectionMinRelatedness, 0.7f);
+    // code-added links wrap titles only unless the config says otherwise
+    EXPECT_FALSE(cfg.linkifyPageAliases);
+}
+
+TEST(ConfigTolerance, LinkifyPageAliasesIsRead) {
+    auto cfg = configLoadFromString("[misc]\nlinkify_page_aliases = true\n");
+    EXPECT_TRUE(cfg.linkifyPageAliases);
 }

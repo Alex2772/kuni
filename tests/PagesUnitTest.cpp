@@ -7,6 +7,7 @@
 #include "Diary.h"
 #include "OpenAIMock.h"
 #include "common.h"
+#include "config.h"
 #include "tools/page_common.h"
 #include "util/await_synchronously.h"
 #include "util/diary_save_entries.h"
@@ -457,6 +458,21 @@ TEST(PagesUnit, SavedEntryLinksAreNormalized) {
 // Save-time linking: every bare occurrence of a page's name becomes a link, in code
 // =====================================================================
 
+namespace {
+
+/**
+ * @brief Flips `misc.linkify_page_aliases` for the test and restores the previous value on scope exit:
+ *       `config()` is a process-wide singleton shared by all suites.
+ */
+struct AliasKnobGuard {
+    bool saved = config().linkifyPageAliases;
+
+    explicit AliasKnobGuard(bool value) { const_cast<Config&>(config()).linkifyPageAliases = value; }
+    ~AliasKnobGuard() { const_cast<Config&>(config()).linkifyPageAliases = saved; }
+};
+
+}   // namespace
+
 TEST(PagesUnit, SavedEntryBodyGetsLinksAndEmbeddingGetsVisibleText) {
     auto diaryDir = makePagesDiaryDir("pages_linkify_save_diary");
     auto openAI = _new<OpenAIMock>();
@@ -483,13 +499,39 @@ TEST(PagesUnit, SavedEntryBodyGetsLinksAndEmbeddingGetsVisibleText) {
         {}));
 
     ASSERT_EQ(entries.size(), 1);
-    // the alias and the title, bare in the model's answer, are linked by code, longest candidate first
+    // the default links titles only: the alias stays bare, the title is linked by code
     EXPECT_EQ(entries.front().freeformBody,
-              "[[Лиса|Пётр Смирнов]] зашёл сверху; [[Лиса]] кормит кота. Длинная запись про вечер и про кота");
+              "Пётр Смирнов зашёл сверху; [[Лиса]] кормит кота. Длинная запись про вечер и про кота");
     ASSERT_EQ(embeddedInputs.size(), 1);
     EXPECT_EQ(embeddedInputs.front(),
               "Пётр Смирнов зашёл сверху; Лиса кормит кота. Длинная запись про вечер и про кота");
     EXPECT_FALSE(embeddedInputs.front().contains("[[")) << embeddedInputs.front();
+}
+
+TEST(PagesUnit, SavedEntryBodyLinksAliasesWhenTheKnobAsks) {
+    AliasKnobGuard guard(true);
+    auto diaryDir = makePagesDiaryDir("pages_linkify_aliases_diary");
+    auto openAI = _new<OpenAIMock>();
+    Diary diary({ .diaryDir = diaryDir, .openAI = openAI });
+    diary.pages().save(Pages::Page {
+      .title = "Лиса",
+      .id = 123456789,
+      .aliases = {"Пётр Смирнов"},
+      .note = "соседка сверху",
+    });
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_))
+        .Times(1)
+        .WillRepeatedly([](auto&&...) { return AFuture<std::valarray<double>>(std::valarray<double>(0.0, 3)); });
+
+    auto entries = util::await_synchronously(util::diarySaveEntries(
+        diary,
+        "Пётр Смирнов зашёл сверху; Лиса кормит кота. Длинная запись про вечер и про кота",
+        {}));
+
+    ASSERT_EQ(entries.size(), 1);
+    // misc.linkify_page_aliases = true: the alias is wrapped too, longest candidate first
+    EXPECT_EQ(entries.front().freeformBody,
+              "[[Лиса|Пётр Смирнов]] зашёл сверху; [[Лиса]] кормит кота. Длинная запись про вечер и про кота");
 }
 
 TEST(PagesUnit, UsersLineIsOffTheLinkifiedBody) {

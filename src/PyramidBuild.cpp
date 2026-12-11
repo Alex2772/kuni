@@ -823,10 +823,11 @@ AFuture<DigestOutcome> buildOne(Ctx& ctx, int level, int n, const AVector<Item>&
     }
 
     // the links of the text: what the model wrote is normalized against the pages, and then code links every
-    // occurrence of an existing page's name the model left bare — the links must not depend on the model alone.
-    // The text is applied to the body only: the title line and the `## Sources` section stay as they are.
+    // occurrence of an existing page's title the model left bare (aliases behind misc.linkify_page_aliases) — the
+    // links must not depend on the model alone. The text is applied to the body only: the title line and the
+    // `## Sources` section stay as they are.
     body = page_tools::normalizeLinks(ctx.diary, body);
-    body = page_tools::linkifyPageTitles(body, ctx.pages);
+    body = page_tools::linkifyPageTitles(body, ctx.pages, config().linkifyPageAliases);
 
     // the vector is computed from what a reader sees: the [[…]] markup stripped
     AString embeddingText = util::visibleText(title);

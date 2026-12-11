@@ -8,6 +8,7 @@
 #include <Diary.h>
 #include <EmbeddingStore.h>
 #include <PyramidBuild.h>
+#include <config.h>
 
 #include "OpenAIMock.h"
 #include "common.h"
@@ -34,6 +35,17 @@ APath makePyramidDiaryDir(AStringView name) {
     }
     return dir;
 }
+
+/**
+ * @brief Flips `misc.linkify_page_aliases` for the test and restores the previous value on scope exit:
+ *       `config()` is a process-wide singleton shared by all suites.
+ */
+struct AliasKnobGuard {
+    bool saved = config().linkifyPageAliases;
+
+    explicit AliasKnobGuard(bool value) { const_cast<Config&>(config()).linkifyPageAliases = value; }
+    ~AliasKnobGuard() { const_cast<Config&>(config()).linkifyPageAliases = saved; }
+};
 
 AArc<IOpenAIChat::StreamingResponse> makeStreamingResponse(AString content) {
     auto result = _new<IOpenAIChat::StreamingResponse>();
@@ -440,7 +452,8 @@ TEST(PyramidBuildTest, OutputDirOverride) {
     EXPECT_FALSE((f.diaryDir / "digests").isDirectoryExists());
 }
 
-// Code links every occurrence of an existing page's name the model left bare.
+// Code links every occurrence of an existing page's title the model left bare (aliases behind
+// misc.linkify_page_aliases).
 TEST(PyramidBuildTest, RealLoopLinksAPageTheModelLeftUnlinked) {
     Fixture f("pyramid_linkify_diary");
     f.saveEntries();
@@ -468,9 +481,42 @@ TEST(PyramidBuildTest, RealLoopLinksAPageTheModelLeftUnlinked) {
     Digests digests({ .diaryDir = f.diaryDir });
     const auto digest = digests.find("digest-L1-0001");
     ASSERT_TRUE(digest.hasValue());
-    EXPECT_TRUE(digest->text.contains("[[Лиса]] и [[Лиса|Пётр Смирнов]] гуляли, [[Белка Хитрюга]] воровала корм"))
+    // the default links titles only: the alias stays bare
+    EXPECT_TRUE(digest->text.contains("[[Лиса]] и Пётр Смирнов гуляли, [[Белка Хитрюга]] воровала корм"))
       << digest->text;
     EXPECT_TRUE(digest->text.contains("- Лисаведение пока не в списке")) << digest->text;   // inside a word: no
+}
+
+TEST(PyramidBuildTest, RealLoopLinksAliasesWhenTheKnobAsks) {
+    AliasKnobGuard guard(true);
+    Fixture f("pyramid_linkify_aliases_diary");
+    f.saveEntries();
+    f.savePages();
+
+    EXPECT_CALL(*f.openAI, chatStreaming(testing::_, testing::_))
+        .Times(2)
+        .WillRepeatedly(Invoke([&](auto, IOpenAIChat::Session messages) {
+            AString answer = "# Тестовая тема\n";
+            for (const auto& id : idsFromPrompt(messages)) {
+                answer += "- источник {} помнится хорошо\n"_format(id);
+            }
+            answer += "- Лиса и Пётр Смирнов гуляли, Белка Хитрюга воровала корм\n";
+            answer += "- Лисаведение пока не в списке\n";
+            return makeStreamingResponse(std::move(answer));
+        }));
+    EXPECT_CALL(*f.openAI, embedding(testing::_, testing::_)).WillRepeatedly(Invoke([](auto&&...) {
+        return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0 });
+    }));
+
+    const auto result = f.run({});
+    EXPECT_EQ(result.built, 2);
+
+    Digests digests({ .diaryDir = f.diaryDir });
+    const auto digest = digests.find("digest-L1-0001");
+    ASSERT_TRUE(digest.hasValue());
+    // misc.linkify_page_aliases = true: the alias is wrapped too
+    EXPECT_TRUE(digest->text.contains("[[Лиса]] и [[Лиса|Пётр Смирнов]] гуляли, [[Белка Хитрюга]] воровала корм"))
+      << digest->text;
 }
 
 // An entry without a stored embedding is skipped (the builder never embeds entries).

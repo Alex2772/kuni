@@ -4,6 +4,7 @@
 
 #include "DiaryLinkify.h"
 #include "Pages.h"
+#include "config.h"
 
 #include "AUI/Common/AByteBuffer.h"
 #include "AUI/IO/AFileInputStream.h"
@@ -52,12 +53,14 @@ struct Fixture {
         });
     }
 
-    diary_linkify::Report run(bool digests = false, bool pagesScope = false, bool apply = false) {
+    diary_linkify::Report run(bool digests = false, bool pagesScope = false, bool apply = false,
+                              bool linkAliases = false) {
         return diary_linkify::run(diary_linkify::Options {
           .diaryDir = dir,
           .digests = digests,
           .pages = pagesScope,
           .apply = apply,
+          .linkAliases = linkAliases,
         });
     }
 
@@ -245,4 +248,52 @@ TEST(DiaryLinkifyTest, DeclensionStemIsAtLeastThreeCodepoints) {
 
     // a 3-codepoint name has no stem of 3+ codepoints minus its last 1-2 letters, so nothing is counted
     EXPECT_EQ(statOf(report, "Кот").declensions, 0);
+}
+
+TEST(DiaryLinkifyTest, AliasesNotWrappedByDefault) {
+    Fixture f;
+    writeNote(f.entry("2026-04-16 12-59-21 вечер"),
+              "---\nid: 1739000001\nscore: 0\nlastUsed: \"never\"\nusageCount: 3\n---\n"
+              "Лиса кормит кота, Хвостачка дремлет, запись довольно длинная для теста");
+
+    const auto report = f.run(false, false, true);
+    EXPECT_FALSE(report.linkAliases);
+    EXPECT_EQ(report.links, 1);   // the title only
+    EXPECT_EQ(readNote(f.entry("2026-04-16 12-59-21 вечер")),
+              "---\nid: 1739000001\nscore: 0\nlastUsed: \"never\"\nusageCount: 3\n---\n"
+              "[[Лиса]] кормит кота, Хвостачка дремлет, запись довольно длинная для теста");
+}
+
+TEST(DiaryLinkifyTest, AliasesWrappedWithTheFlag) {
+    Fixture f;
+    writeNote(f.entry("2026-04-16 12-59-21 вечер"),
+              "---\nid: 1739000001\nscore: 0\nlastUsed: \"never\"\nusageCount: 3\n---\n"
+              "Лиса кормит кота, Хвостачка дремлет, запись довольно длинная для теста");
+
+    // --with-aliases measures the alias mode for one run
+    const auto report = f.run(false, false, true, true);
+    EXPECT_TRUE(report.linkAliases);
+    EXPECT_EQ(report.links, 2);
+    EXPECT_EQ(readNote(f.entry("2026-04-16 12-59-21 вечер")),
+              "---\nid: 1739000001\nscore: 0\nlastUsed: \"never\"\nusageCount: 3\n---\n"
+              "[[Лиса]] кормит кота, [[Лиса|Хвостачка]] дремлет, запись довольно длинная для теста");
+}
+
+TEST(DiaryLinkifyTest, AliasesWrappedWithTheKnob) {
+    // config() is a process-wide singleton shared by all suites, so the mutation is restored right after the run
+    const bool savedKnob = config().linkifyPageAliases;
+    const_cast<Config&>(config()).linkifyPageAliases = true;
+
+    Fixture f;
+    writeNote(f.entry("2026-04-16 12-59-21 вечер"),
+              "---\nid: 1739000001\nscore: 0\nlastUsed: \"never\"\nusageCount: 3\n---\n"
+              "Лиса кормит кота, Хвостачка дремлет, запись довольно длинная для теста");
+    const auto report = f.run(false, false, true);
+    const_cast<Config&>(config()).linkifyPageAliases = savedKnob;
+
+    EXPECT_TRUE(report.linkAliases);
+    EXPECT_EQ(report.links, 2);
+    EXPECT_EQ(readNote(f.entry("2026-04-16 12-59-21 вечер")),
+              "---\nid: 1739000001\nscore: 0\nlastUsed: \"never\"\nusageCount: 3\n---\n"
+              "[[Лиса]] кормит кота, [[Лиса|Хвостачка]] дремлет, запись довольно длинная для теста");
 }
