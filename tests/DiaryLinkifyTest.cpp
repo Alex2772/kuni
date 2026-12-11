@@ -4,6 +4,7 @@
 
 #include "DiaryLinkify.h"
 #include "Pages.h"
+#include "common.h"
 #include "config.h"
 
 #include "AUI/Common/AByteBuffer.h"
@@ -296,4 +297,77 @@ TEST(DiaryLinkifyTest, AliasesWrappedWithTheKnob) {
     EXPECT_EQ(readNote(f.entry("2026-04-16 12-59-21 вечер")),
               "---\nid: 1739000001\nscore: 0\nlastUsed: \"never\"\nusageCount: 3\n---\n"
               "[[Лиса]] кормит кота, [[Лиса|Хвостачка]] дремлет, запись довольно длинная для теста");
+}
+
+// ---------------------------------------------------------------- the maintenance journal
+
+/**
+ * @brief The single journal event of the guard's file (the session.begin line skipped).
+ */
+AJson journalEvent(const MaintenanceJournalGuard& guard) {
+    auto lines = readMaintenanceJournal(guard.file);
+    if (!lines.empty() && lines.first()["event"].asString() == "session.begin") {
+        lines.erase(lines.begin());
+    }
+    EXPECT_EQ(lines.size(), 1u);
+    return lines.first();
+}
+
+// A dry run journals linkify.done with applied=false — the migration day must be verifiable step by step; the
+// per-scope counters are there all the same (they are what --apply would write).
+TEST(DiaryLinkifyTest, DryRunJournalsAppliedFalse) {
+    MaintenanceJournalGuard guard("maintenance_log/linkify_dry.jsonl");
+    Fixture f;
+    writeNote(f.entry("2026-04-16 12-59-21 вечер"),
+              "---\nid: 1739000001\nscore: 0\nlastUsed: \"never\"\nusageCount: 3\n---\n"
+              "Лиса кормит кота у соседки, запись довольно длинная для теста");
+
+    const auto session = maintenance_log::begin("cli");
+    diary_linkify::Options options { .diaryDir = f.dir, .session = session };
+    const auto report = diary_linkify::run(options);
+    EXPECT_EQ(report.changed, 1);
+    EXPECT_EQ(report.links, 1);
+
+    const auto event = journalEvent(guard);
+    EXPECT_EQ(event["event"].asString(), "linkify.done");
+    EXPECT_EQ(event["applied"].asBool(), false);
+    EXPECT_EQ(event["mode"].asString(), "titles");
+    EXPECT_EQ(event["scanned_entries"].asLongInt(), 1);
+    EXPECT_EQ(event["changed_entries"].asLongInt(), 1);
+    EXPECT_EQ(event["links_entries"].asLongInt(), 1);
+    EXPECT_EQ(event["scanned_digests"].asLongInt(), 0);
+    EXPECT_EQ(event["scanned_pages"].asLongInt(), 0);
+    EXPECT_TRUE(event["seconds"].isNumber());
+    EXPECT_EQ(event["trigger"].asString(), "cli");
+}
+
+// --apply journals the same event with applied=true; a bare run() without a session still journals, under the
+// "diary-linkify" trigger.
+TEST(DiaryLinkifyTest, ApplyJournalsAppliedTrueAndBareRunJournalsUnderItsOwnTrigger) {
+    MaintenanceJournalGuard guard("maintenance_log/linkify_apply.jsonl");
+    Fixture f;
+    writeNote(f.entry("2026-04-16 12-59-21 вечер"),
+              "---\nid: 1739000001\nscore: 0\nlastUsed: \"never\"\nusageCount: 3\n---\n"
+              "Лиса кормит кота, Хвостачка дремлет, запись довольно длинная для теста");
+
+    const auto session = maintenance_log::begin("cli");
+    diary_linkify::Options options { .diaryDir = f.dir, .apply = true, .linkAliases = true, .session = session };
+    const auto report = diary_linkify::run(options);
+    EXPECT_EQ(report.links, 2);
+
+    const auto event = journalEvent(guard);
+    EXPECT_EQ(event["applied"].asBool(), true);
+    EXPECT_EQ(event["mode"].asString(), "titles+aliases");
+    EXPECT_EQ(event["links_entries"].asLongInt(), 2);
+
+    // the bare run (no session): the event survives with the command's own trigger
+    diary_linkify::run(diary_linkify::Options { .diaryDir = f.dir });
+    auto lines = readMaintenanceJournal(guard.file);
+    lines.erase(lines.begin());   // session.begin
+    lines.erase(lines.begin());   // the applied run's linkify.done
+    ASSERT_EQ(lines.size(), 1u);
+    EXPECT_EQ(lines.first()["trigger"].asString(), "diary-linkify");
+    EXPECT_EQ(lines.first()["session"].asString(), "");
+    // the second run changed nothing (idempotent), its journal line says so
+    EXPECT_EQ(lines.first()["changed_entries"].asLongInt(), 0);
 }

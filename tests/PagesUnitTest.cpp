@@ -598,3 +598,77 @@ TEST(PagesUnit, PagePieceLinksOtherPagesButNotItselfAndKeepsHeaderLines) {
     EXPECT_TRUE(fileText.contains("aliases:\n  - Пётр Смирнов\n  - Лисичка\n")) << fileText;
     EXPECT_TRUE(fileText.contains("# Лиса\n")) << fileText;
 }
+
+// =====================================================================
+// The save path journals the dump (page.written, dump.saved)
+// =====================================================================
+
+// Each page the dump writes journals page.written — created=true the first time, false when the same title is
+// written again — and the dump ends with one dump.saved carrying the counters.
+TEST(PagesUnit, SavePathJournalsPageWrittenAndDumpSaved) {
+    MaintenanceJournalGuard guard("maintenance_log/save_path.jsonl");
+    auto diaryDir = makePagesDiaryDir("pages_journal_diary");
+    auto openAI = _new<OpenAIMock>();
+    Diary diary({ .diaryDir = diaryDir, .openAI = openAI });
+
+    // every saved entry costs one embedding; pages are stored without one
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(2).WillRepeatedly([](auto&&...) {
+        return AFuture<std::valarray<double>>(std::valarray<double>(0.0, 3));
+    });
+
+    const AString dump =
+      "Page: Лиса\n"
+      "ID: 123456789\n"
+      "Aliases: Пётр Смирнов\n"
+      "Заметка про соседку сверху, для соседей она же Лисичка\n"
+      "---\n"
+      "Обычная запись про прогулку по вечернему парку и разговоры о будущем\n"
+      "---\n"
+      "коротко";   // a junk piece: rejected, counted in pieces_rejected
+
+    const auto session = maintenance_log::begin("sleep");
+    auto first = util::await_synchronously(util::diarySaveEntries(diary, dump, ASet<std::int64_t> {}));
+    ASSERT_EQ(first.size(), 1u);
+
+    // the same page again: an update, not a creation
+    auto second = util::await_synchronously(util::diarySaveEntries(diary, dump, ASet<std::int64_t> {}));
+    ASSERT_EQ(second.size(), 1u);
+    maintenance_log::end(session, { .outcome = "done", .seconds = 1.0 });
+
+    const auto lines = readMaintenanceJournal(guard.file);
+    const AVector<AJson> pages = [&] {
+        AVector<AJson> result;
+        for (const auto& line : lines) {
+            if (line["event"].asString() == "page.written") {
+                result << line;
+            }
+        }
+        return result;
+    }();
+    ASSERT_EQ(pages.size(), 2u);
+    EXPECT_EQ(pages[0]["title"].asString(), "Лиса");
+    EXPECT_EQ(pages[0]["created"].asBool(), true);
+    EXPECT_EQ(pages[0]["trigger"].asString(), "dump");
+    EXPECT_EQ(pages[1]["created"].asBool(), false);
+    // the page links no entry here: the note names pages only
+    EXPECT_EQ(pages[0]["entries_linked"].asLongInt(), 0);
+
+    const AVector<AJson> saved = [&] {
+        AVector<AJson> result;
+        for (const auto& line : lines) {
+            if (line["event"].asString() == "dump.saved") {
+                result << line;
+            }
+        }
+        return result;
+    }();
+    ASSERT_EQ(saved.size(), 2u);   // one per dump
+    EXPECT_EQ(saved[0]["entries"].asLongInt(), 1);
+    EXPECT_EQ(saved[0]["pages_created"].asLongInt(), 1);
+    EXPECT_EQ(saved[0]["pages_updated"].asLongInt(), 0);
+    EXPECT_EQ(saved[0]["pieces_rejected"].asLongInt(), 1);
+    EXPECT_EQ(saved[1]["pages_created"].asLongInt(), 0);
+    EXPECT_EQ(saved[1]["pages_updated"].asLongInt(), 1);
+    EXPECT_EQ(saved[1]["pieces_rejected"].asLongInt(), 1);
+    EXPECT_TRUE(saved[0]["seconds"].isNumber());
+}

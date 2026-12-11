@@ -2,6 +2,7 @@
 
 #include <IOpenAIChat.h>
 #include <Diary.h>
+#include <MaintenanceLog.h>
 #include <config.h>
 #include "AUI/Logging/ALogger.h"
 #include <prompts.h>
@@ -129,9 +130,54 @@ inline UsersLine extractUsersLine(AStringView piece, const ASet<std::int64_t>& c
     return result;
 }
 
+/**
+ * @brief How many of the note's `[[wikilinks]]` name an existing entry — the `entries_linked` field of
+ *       `page.written` (the entry links of a page note are what the diary tools follow from a page).
+ */
+inline int countEntryLinks(Diary& diary, AStringView note) {
+    int count = 0;
+    const auto bytes = note.bytes();
+    for (auto pos = bytes.find("[["); pos != std::string_view::npos; pos = bytes.find("[[", pos + 2)) {
+        const auto end = bytes.find("]]", pos + 2);
+        if (end == std::string_view::npos) {
+            break;
+        }
+        auto target = bytes.substr(pos + 2, end - pos - 2);
+        if (const auto bar = target.find('|'); bar != std::string_view::npos) {
+            target = target.substr(0, bar);
+        }
+        if (diary.entryByNoteName(util::trimAscii(target))) {
+            ++count;
+        }
+        pos = end;
+    }
+    return count;
+}
+
+/**
+ * @brief True when a page with that title or id already exists (the save would replace it, not create).
+ */
+inline bool pageExists(Diary& diary, const Pages::Page& page) {
+    for (const auto& existing : diary.pages().list()) {
+        const bool sameTitle = existing.title == page.title;
+        const bool sameId = page.id && existing.id == *page.id;
+        if (sameTitle || sameId) {
+            return true;
+        }
+    }
+    return false;
+}
+
 inline AFuture<AVector<Diary::EntryEx>>
 diarySaveEntries(Diary& diary, AString llmSummartization, ASet<std::int64_t> contextIds) {
     auto id = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+
+    // the dump events sit outside every maintenance run: an empty session, trigger "dump"
+    const maintenance_log::Session session { .trigger = "dump" };
+    const auto startedAt = std::chrono::steady_clock::now();
+    int pagesCreated = 0;
+    int pagesUpdated = 0;
+    int piecesRejected = 0;
 
     // stupid AI sometimes messes up with separators
     llmSummartization.replaceAll("- --", "---");
@@ -159,19 +205,30 @@ diarySaveEntries(Diary& diary, AString llmSummartization, ASet<std::int64_t> con
             auto page = Pages::fromPiece(sanitized.text);
             if (!page) {
                 ALogger::info("diarySaveEntries") << "a page piece was rejected and is not stored";
+                ++piecesRejected;
                 continue;
             }
+            const bool created = !pageExists(diary, *page);
             // the note links every occurrence of an existing page's title too (aliases behind
             // misc.linkify_page_aliases); the page does not link itself, and the header lines (Page:, ID:, Aliases:)
             // are parsed away by fromPiece and stay as they are
             page->note = page_tools::linkifyPageOwnNote(page->note, diary.pages().list(), *page,
                                                         config().linkifyPageAliases);
             diary.pages().save(*page);
+            if (created) {
+                ++pagesCreated;
+            } else {
+                ++pagesUpdated;
+            }
+            maintenance_log::log(session, "page.written", { .title = page->title,
+                                                            .created = created,
+                                                            .entriesLinked = countEntryLinks(diary, page->note) });
             continue;
         }
 
         auto usersLine = extractUsersLine(sanitized.text, contextIds);
         if (usersLine.body.length() < 20) {
+            ++piecesRejected;
             continue;   // random shit
         }
         // Alex2772 (11 Dec 2026): every occurrence of an existing page's title in the body becomes a link, in code —
@@ -196,6 +253,7 @@ diarySaveEntries(Diary& diary, AString llmSummartization, ASet<std::int64_t> con
             if (query.first().relatedness > config().diaryPlagiarismThreshold) {
                 ALogger::info("diarySaveEntries")
                     << Diary::displayName(entry) << ": won't store because it's plagiarism other_id=\"" << query.first().entry->id << "\"";
+                ++piecesRejected;
                 continue;
             }
         }
@@ -203,6 +261,13 @@ diarySaveEntries(Diary& diary, AString llmSummartization, ASet<std::int64_t> con
         diary.save(entry);
         result << std::move(entry);
     }
+    maintenance_log::log(session, "dump.saved",
+                         { .entries = static_cast<int>(result.size()),
+                           .pagesCreated = pagesCreated,
+                           .pagesUpdated = pagesUpdated,
+                           .piecesRejected = piecesRejected,
+                           .seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - startedAt)
+                                        .count() });
     co_return result;
 }
 

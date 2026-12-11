@@ -19,6 +19,7 @@
 #include "AUI/IO/AFileOutputStream.h"
 
 #include <algorithm>
+#include <chrono>
 
 namespace diary_linkify {
 
@@ -274,36 +275,50 @@ AVector<APath> mdFiles(const APath& dir) {
 }
 
 /**
- * @brief The rewritten note, or nullopt when nothing changed.
+ * @brief The result of one note: the rewritten text, or nullopt when nothing changed, and how many links the
+ *       linking added (counted for a dry run too — the report is what `--apply` would write).
+ */
+struct ProcessedNote {
+    AOptional<AString> rewritten;
+    std::size_t linksAdded = 0;
+};
+
+/**
+ * @brief The processed note.
  * @details
  * `prose` is the part the save-time linking applies to (the whole body of an entry, the text part of a digest);
  * `header` and `tail` bracket it unchanged, byte for byte. The same two functions the save path applies, in the
  * same order: the links the note already carries are normalized first, then every bare occurrence of an existing
- * page's title is linked.
+ * page's title is linked. The per-scope accounting of the links is left to the caller (it knows the scope).
  */
-AOptional<AString> processNote(const AVector<Pages::Page>& pageList, Report& report, AVector<PageCounter>& counters,
-                               bool apply, bool linkAliases, AStringView prose, AStringView header,
-                               AStringView tail) {
+ProcessedNote processNote(const AVector<Pages::Page>& pageList, AVector<PageCounter>& counters, bool apply,
+                          bool linkAliases, AStringView prose, AStringView header, AStringView tail) {
     const auto normalized = page_tools::normalizeLinks(pageList, prose);
     const auto linked = page_tools::linkifyPageTitles(normalized, pageList, linkAliases);
     countDeclensions(counters, prose);
     if (linked == AString(prose)) {
-        return std::nullopt;
+        return {};
     }
-    report.links += countLinksAdded(counters, normalized, linked);
+    ProcessedNote result { .linksAdded = countLinksAdded(counters, normalized, linked) };
     if (!apply) {
-        return AString(prose);   // changed, but a dry run writes nothing
+        result.rewritten = AString(prose);   // changed, but a dry run writes nothing
+        return result;
     }
     AString out;
     out += AString(header);
     out += linked;
     out += AString(tail);
-    return out;
+    result.rewritten = std::move(out);
+    return result;
 }
 
 }   // namespace
 
 Report run(const Options& options) {
+    const auto startedAt = std::chrono::steady_clock::now();
+    // the run journals through the session it was given; a bare run() call still leaves its trace
+    const maintenance_log::Session fallbackSession { .trigger = "diary-linkify" };
+    const auto& session = options.session ? *options.session : fallbackSession;
     const Pages pages({ .diaryDir = options.diaryDir });
     const auto pageList = pages.list();
 
@@ -338,13 +353,15 @@ Report run(const Options& options) {
         auto text = readNote(path);
         const auto headerEnd = bodyOffsetOf(text);
         ++report.scanned;
-        const auto rewritten = processNote(pageList, report, counters, options.apply, linkAliases,
+        const auto processed = processNote(pageList, counters, options.apply, linkAliases,
                                            AStringView(text).substr(headerEnd),
                                            AStringView(text).substr(0, headerEnd), {});
-        if (rewritten) {
+        if (processed.rewritten) {
             ++report.changed;
+            report.links += processed.linksAdded;
+            report.linksEntries += processed.linksAdded;
             if (options.apply) {
-                AFileOutputStream(path) << *rewritten;
+                AFileOutputStream(path) << *processed.rewritten;
             }
         }
     }
@@ -357,14 +374,16 @@ Report run(const Options& options) {
             const auto sourcesStart = sourcesHeadingStart(text, headerEnd);
             const auto titleEnd = titleHeadingEnd(text, headerEnd, sourcesStart);
             ++report.scannedDigests;
-            const auto rewritten = processNote(pageList, report, counters, options.apply, linkAliases,
+            const auto processed = processNote(pageList, counters, options.apply, linkAliases,
                                                AStringView(text).substr(titleEnd, sourcesStart - titleEnd),
                                                AStringView(text).substr(0, titleEnd),
                                                AStringView(text).substr(sourcesStart));
-            if (rewritten) {
+            if (processed.rewritten) {
                 ++report.changedDigests;
+                report.links += processed.linksAdded;
+                report.linksDigests += processed.linksAdded;
                 if (options.apply) {
-                    AFileOutputStream(path) << *rewritten;
+                    AFileOutputStream(path) << *processed.rewritten;
                 }
             }
         }
@@ -385,7 +404,9 @@ Report run(const Options& options) {
             countDeclensions(counters, prose);
             if (linked != AString(prose)) {
                 ++report.changedPages;
-                report.links += countLinksAdded(counters, normalized, linked);
+                const auto added = countLinksAdded(counters, normalized, linked);
+                report.links += added;
+                report.linksPages += added;
                 if (options.apply) {
                     AString out;
                     out += AString(AStringView(text).substr(0, titleEnd));
@@ -413,6 +434,22 @@ Report run(const Options& options) {
         counter.stat.topForms = std::move(forms);
         report.pageStats << std::move(counter.stat);
     }
+
+    maintenance_log::log(session,
+                         "linkify.done",
+                         { .applied = options.apply,
+                           .mode = report.linkAliases ? "titles+aliases" : "titles",
+                           .scannedEntries = static_cast<int>(report.scanned),
+                           .changedEntries = static_cast<int>(report.changed),
+                           .linksEntries = static_cast<int>(report.linksEntries),
+                           .scannedDigests = static_cast<int>(report.scannedDigests),
+                           .changedDigests = static_cast<int>(report.changedDigests),
+                           .linksDigests = static_cast<int>(report.linksDigests),
+                           .scannedPages = static_cast<int>(report.scannedPages),
+                           .changedPages = static_cast<int>(report.changedPages),
+                           .linksPages = static_cast<int>(report.linksPages),
+                           .seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - startedAt)
+                                        .count() });
     return report;
 }
 

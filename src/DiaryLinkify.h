@@ -1,5 +1,7 @@
 #pragma once
 
+#include "MaintenanceLog.h"
+
 #include <AUI/Common/AString.h>
 #include <AUI/Common/AStringVector.h>
 #include <AUI/Common/AVector.h>
@@ -55,6 +57,12 @@ struct Options {
      *       which the command reads on top of this flag.
      */
     bool linkAliases = false;
+
+    /**
+     * @brief The maintenance journal session of the run (`kuni diary-linkify` passes its `cli` session here).
+     *       Without one the `linkify.done` event goes out with an empty session and `trigger = "diary-linkify"`.
+     */
+    AOptional<maintenance_log::Session> session;
 };
 
 /**
@@ -113,6 +121,13 @@ struct Report {
      * @brief Links to add in total, over all scopes.
      */
     std::size_t links = 0;
+
+    /**
+     * @brief The same links broken out per scope (`links` is their sum), for the maintenance journal.
+     */
+    std::size_t linksEntries = 0;
+    std::size_t linksDigests = 0;
+    std::size_t linksPages = 0;
 
     /**
      * @brief Per-page counters, in the pages-folder order.
