@@ -600,6 +600,104 @@ AFuture<Diary::EmbedMissingResult> Diary::embedMissing(AVector<AString> ids) {
     co_return result;
 }
 
+Diary::MissingEmbeddings Diary::findEmbeddingsMissing(bool scanEntries, bool scanDigests) {
+    ALOG_TRACE(LOG_TAG) << "findEmbeddingsMissing: entries " << scanEntries << ", digests " << scanDigests;
+    MissingEmbeddings result;
+
+    if (scanEntries) {
+        for (const auto& entry : *mCachedDiary) {
+            ++result.scannedEntries;
+            if (entry.freeformBody.empty()) {
+                // an empty body is scored without an embedding request (entryIsRelated): it never needs one
+                ++result.currentEntries;
+                continue;
+            }
+            if (auto stored = mEmbeddingStore.load(entry.id);
+                stored && EmbeddingStore::isCurrent(*stored,
+                                                    EmbeddingStore::fingerprint(embeddingInput(entry.freeformBody)),
+                                                    stored->inputFingerprint == 0
+                                                      ? util::modifiedAt(pathTo(entry.fileStemOrId()))
+                                                      : 0)) {
+                ++result.currentEntries;
+                continue;
+            }
+            result.entryIds << entry.id;
+        }
+    }
+
+    if (scanDigests) {
+        for (const auto& digest : mDigests.list()) {
+            ++result.scannedDigests;
+            if (auto stored = mEmbeddingStore.load(digest.id);
+                stored && EmbeddingStore::isCurrent(*stored,
+                                                    EmbeddingStore::fingerprint(
+                                                      Digests::embeddingInput(digest.title, digest.text)),
+                                                    stored->inputFingerprint == 0
+                                                      ? util::modifiedAt(mDigests.directory() /
+                                                                         (digest.fileName + ".md"))
+                                                      : 0)) {
+                ++result.currentDigests;
+                continue;
+            }
+            result.digests << digest;
+        }
+    }
+    return result;
+}
+
+AFuture<Diary::EmbedMissingResult> Diary::embedMissingDigests(AVector<Digests::Digest> digests) {
+    ALOG_TRACE(LOG_TAG) << "embedMissingDigests: " << digests.size() << " digests";
+
+    // the same shape as embedMissing: one task per digest, the tasks run all at once and the shared gate bounds
+    // how many embedding requests are in flight
+    auto embedOne = [this](Digests::Digest digest) -> AFuture<bool> {
+        auto slot = co_await mEmbeddingGate->acquire();
+        try {
+            const auto input = Digests::embeddingInput(digest.title, digest.text);
+            // the same rule the scan applied: a current record appeared since it (a concurrent run, a retry), so
+            // a request would be wasted
+            if (auto stored = mEmbeddingStore.load(digest.id);
+                stored && EmbeddingStore::isCurrent(*stored, EmbeddingStore::fingerprint(input),
+                                                    stored->inputFingerprint == 0
+                                                      ? util::modifiedAt(mDigests.directory() /
+                                                                         (digest.fileName + ".md"))
+                                                      : 0)) {
+                co_return true;
+            }
+            auto embedding = co_await openAI()->embedding({ .config = config().embedding }, input);
+            mEmbeddingStore.store(digest.id, embedding, EmbeddingStore::fingerprint(input));
+            co_return true;
+        } catch (const AException& e) {
+            // the digest stays without an embedding and is retried by the next run; never fail the whole run.
+            ALogger::warn(LOG_TAG) << "embedMissingDigests: can't generate embedding for " << digest.id << ": " << e;
+            co_return false;
+        }
+    };
+
+    EmbedMissingResult result;
+    AVector<AFuture<bool>> tasks;
+    for (auto& digest : digests) {
+        tasks << embedOne(std::move(digest));
+    }
+    if (!tasks.empty()) {
+        ALogger::info(LOG_TAG) << "embedMissingDigests: embedding " << tasks.size()
+                               << " digests without a current record";
+    }
+
+    std::size_t done = 0;
+    for (const auto& task : tasks) {
+        if (co_await task) {
+            ++result.embedded;
+        } else {
+            ++result.failed;
+        }
+        if (++done % EMBEDDING_PROGRESS_STEP == 0) {
+            ALogger::info(LOG_TAG) << "embedMissingDigests: " << done << "/" << tasks.size() << " embeddings";
+        }
+    }
+    co_return result;
+}
+
 std::list<Diary::EntryEx> Diary::parse(AVector<Entry> diary) {
     ALOG_TRACE(LOG_TAG) << "Diary::parse";
     auto futures = diary

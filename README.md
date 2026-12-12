@@ -82,6 +82,13 @@ new header on their next save, keeping their old file name. `kuni diary-migrate 
 names (titles from `--titles` — a flat `{"<id>": "<title>"}` object, or the same object as a file, for a diary too
 large for one command-line argument — else from the first line of the body). Idempotent and safe to re-run.
 
+The sidecar store is a cache, and `kuni diary-embed [--dry-run] [--entries|--digests|--all]` is how it is rebuilt: it
+embeds every entry and digest that has no current record (missing, unreadable, or computed over an older text of the
+note), by default both kinds, at most 4 requests in flight, with a scanned/current/embedded/failed summary. `--dry-run`
+scans and reports, sends nothing. Failed requests are counted, not retried — a second run picks them up. This is the
+way out of a mass invalidation (an old-format store whose notes changed since, a switch of the embedding model): one
+bulk run instead of the first query paying for tens of thousands of lazy embeddings.
+
 ### Pages and digests
 
 Two more kinds of notes live in the same vault, both written outside the diary entries:

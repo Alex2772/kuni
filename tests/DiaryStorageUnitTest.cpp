@@ -18,6 +18,7 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstring>
 #include <ctime>
@@ -730,6 +731,95 @@ TEST(DiaryStorageUnit, EmbedMissingReembedsStaleRecord) {
     const auto second = util::await_synchronously(diary.embedMissing(AVector<AString> { "1792838400" }));
     EXPECT_EQ(second.embedded, 1);
     EXPECT_EQ(requests, 1);
+}
+
+// =====================================================================
+// diary-embed: the scan (which notes lack a current record) and the bulk embedding
+// =====================================================================
+
+// The selection step of kuni diary-embed: exactly the notes without a current record are collected, and the scan
+// makes no request of any kind.
+TEST(DiaryStorageUnit, EmbedScanSelectsMissingStaleAndCurrentEntries) {
+    resetTestDir(TEST_DIR);
+    auto openAI = _new<OpenAIMock>();
+    EXPECT_CALL(*openAI, embedding).Times(0);   // the scan never talks to the endpoint
+    Diary diary(Diary::Init { .diaryDir = TEST_DIR, .openAI = openAI });
+    const auto now = std::time(nullptr);
+    EmbeddingStore store(TEST_DIR / ".kuni" / "embeddings");
+
+    // missing: no record at all
+    AFileOutputStream(TEST_DIR / "missing.md") << AString("a note without any record\n");
+    // current: a record of the current format over the note's exact text
+    const auto currentBody = AString("a record over this exact text");
+    AFileOutputStream(TEST_DIR / "current.md") << currentBody + "\n";
+    store.store("current", std::valarray<double> { 1.0, 0.0, 0.0 },
+                EmbeddingStore::fingerprint(Diary::embeddingInput(currentBody)));
+    // stale: a record of the current format, but over the text the note had before the edit
+    AFileOutputStream(TEST_DIR / "stale.md") << AString("the note says something else now\n");
+    store.store("stale", std::valarray<double> { 0.0, 1.0, 0.0 },
+                EmbeddingStore::fingerprint(Diary::embeddingInput(AString("the text the vector was computed over"))));
+    // old format: current while the note is not newer than the record
+    AFileOutputStream(TEST_DIR / "old-current.md") << AString("an old-format record over an unchanged note\n");
+    writeLegacyRecord(TEST_DIR / ".kuni" / "embeddings", "old-current", std::valarray<double> { 1.0, 0.0, 0.0 });
+    // old format: the note edited after its record was written
+    AFileOutputStream(TEST_DIR / "old-stale.md") << AString("an old-format record of an edited note\n");
+    writeLegacyRecord(TEST_DIR / ".kuni" / "embeddings", "old-stale", std::valarray<double> { 0.0, 1.0, 0.0 });
+    setMtimeSeconds(TEST_DIR / ".kuni" / "embeddings" / "old-stale.bin", now - 120);
+
+    const auto missing = diary.findEmbeddingsMissing(true, false);
+    EXPECT_EQ(missing.scannedEntries, 5);
+    EXPECT_EQ(missing.currentEntries, 2);
+    auto ids = missing.entryIds;
+    std::sort(ids.begin(), ids.end());
+    ASSERT_EQ(ids.size(), 3);
+    EXPECT_EQ(ids[0], "missing");
+    EXPECT_EQ(ids[1], "old-stale");
+    EXPECT_EQ(ids[2], "stale");
+}
+
+// The same selection over the digests, and the bulk embedding behind it: exactly the stale and missing digests
+// are embedded, the records know their inputs, the re-scan is clean.
+TEST(DiaryStorageUnit, EmbedScanSelectsDigestsAndBulkEmbedsThem) {
+    resetTestDir(TEST_DIR);
+    (TEST_DIR / "digests").makeDirs();
+    AFileOutputStream(TEST_DIR / "digests" / "digest-L1-0001 Alpha summary.md") << AString("# Alpha\nalpha text\n");
+    AFileOutputStream(TEST_DIR / "digests" / "digest-L1-0002 Beta summary.md") << AString("# Beta\nbeta text\n");
+    AFileOutputStream(TEST_DIR / "digests" / "digest-L1-0003 Gamma summary.md")
+        << AString("# Gamma\ngamma text, rewritten\n");
+    EmbeddingStore store(TEST_DIR / ".kuni" / "embeddings");
+    // a current record for Beta, a stale one for Gamma (over the text the note had before the rewrite)
+    store.store("digest-L1-0002", std::valarray<double> { 0.0, 1.0, 0.0 },
+                EmbeddingStore::fingerprint("Beta\nbeta text"));
+    store.store("digest-L1-0003", std::valarray<double> { 1.0, 0.0, 0.0 },
+                EmbeddingStore::fingerprint("Gamma\nthe old text"));
+
+    auto openAI = _new<OpenAIMock>();
+    AVector<AString> embeddedInputs;
+    EXPECT_CALL(*openAI, embedding)
+        .Times(2)   // exactly the digest without a record and the stale one
+        .WillRepeatedly(testing::Invoke([&](IOpenAIChat::Params, AString input) {
+            embeddedInputs << input;
+            return AFuture<std::valarray<double>>::fromValue(std::valarray<double> { 1.0, 0.0, 0.0 });
+        }));
+    Diary diary(Diary::Init { .diaryDir = TEST_DIR, .openAI = openAI });
+
+    const auto missing = diary.findEmbeddingsMissing(false, true);
+    EXPECT_EQ(missing.scannedDigests, 3);
+    EXPECT_EQ(missing.currentDigests, 1);
+    ASSERT_EQ(missing.digests.size(), 2);
+
+    const auto result = util::await_synchronously(diary.embedMissingDigests(missing.digests));
+    EXPECT_EQ(result.embedded, 2);
+    EXPECT_EQ(result.failed, 0);
+    ASSERT_EQ(embeddedInputs.size(), 2);
+    EXPECT_EQ(embeddedInputs[0], "Alpha\nalpha text");
+    EXPECT_EQ(embeddedInputs[1], "Gamma\ngamma text, rewritten");
+
+    // the records know their inputs now: the re-scan finds everything current
+    const auto again = diary.findEmbeddingsMissing(false, true);
+    EXPECT_EQ(again.scannedDigests, 3);
+    EXPECT_EQ(again.currentDigests, 3);
+    EXPECT_TRUE(again.digests.empty());
 }
 
 // =====================================================================

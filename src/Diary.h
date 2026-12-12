@@ -464,6 +464,63 @@ public:
     AFuture<EmbedMissingResult> embedMissing(AVector<AString> ids);
 
     /**
+     * @brief What {@link findEmbeddingsMissing} found: the notes of the requested kinds that have no current
+     *       sidecar record ({@link EmbeddingStore::isCurrent}) and are to be embedded, next to the scan counts.
+     * @details
+     * `currentEntries` counts the notes that need no embedding request: a current record, or an empty body (such
+     * an entry is scored without an embedding and never sent to the endpoint). Digests always have an input (the
+     * title at least), so `currentDigests` counts only the current records. `scanned` is the sum on both sides:
+     * `scannedEntries == currentEntries + entryIds.size()` and the same for digests.
+     */
+    struct MissingEmbeddings {
+        int scannedEntries = 0;
+        int currentEntries = 0;
+
+        /**
+         * @brief Ids of the entries without a current record, in listing order.
+         */
+        AVector<AString> entryIds;
+
+        int scannedDigests = 0;
+        int currentDigests = 0;
+
+        /**
+         * @brief The digests without a current record, in listing order.
+         */
+        AVector<Digests::Digest> digests;
+    };
+
+    /**
+     * @brief Scans the cached diary and the digest pyramid for the notes whose sidecar record is missing, stale
+     *       (the note's text changed since the vector was computed) or unreadable — everything {@link
+     *       EmbeddingStore::isCurrent} treats as a miss.
+     * @details
+     * The selection step of `kuni diary-embed`: the command embeds what this returns through {@link
+     * embedMissing} and {@link embedMissingDigests}. Makes no request of any kind: the embedding endpoint is
+     * never touched, the store is only read.
+     *
+     * @param scanEntries count and collect the entries of the vault root.
+     * @param scanDigests count and collect the digests of the pyramid.
+     * @return the counts and the notes to embed. The listing the scan runs over is the cached one: the first call
+     *       parses the vault, {@link embedMissing} then reuses it instead of reading the folder a second time.
+     */
+    [[nodiscard]]
+    MissingEmbeddings findEmbeddingsMissing(bool scanEntries, bool scanDigests);
+
+    /**
+     * @brief Generates and stores the embeddings of the named digests, so a rebuild of the store leaves the
+     *       pyramid query-ready, the way {@link embedMissing} does it for the entries.
+     * @details
+     * The input of each digest is {@link Digests::embeddingInput} of its parsed note — the exact string the
+     * search embeds it by — and the record is stored with the fingerprint of that input. A digest that gained a
+     * current record since the scan is not sent (a request would be wasted); a failure leaves the digest without
+     * an embedding and never fails the whole run — a second run picks it up. At most {@link
+     * MAX_LAZY_EMBEDDINGS_IN_FLIGHT} requests are in flight, through the same gate as every other lazy
+     * embedding.
+     */
+    AFuture<EmbedMissingResult> embedMissingDigests(AVector<Digests::Digest> digests);
+
+    /**
      * @brief Stamps the fingerprint of each note's current embedding input into its fingerprintless sidecar record,
      *       keeping the stored vector: the adoption of the old-format records without a single embedding request.
      * @details

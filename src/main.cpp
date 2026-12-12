@@ -180,6 +180,106 @@ static int diaryMigrateCmd(AStringVector args) {
 }
 
 /**
+ * @brief "diary-embed" mode: rebuilds the embedding sidecar store — embeds every entry and every digest that has
+ *       no current record ({@link EmbeddingStore::isCurrent}: a record is missing, unreadable, or was computed
+ *       over an older text of the note).
+ * @details
+ * The store is a rebuildable cache; this command is the rebuild. The migration re-embeds only the entries it
+ * cleaned in that run, and the lazy path embeds a note only when a query touches it — after a mass invalidation
+ * (the migration of an old-format store whose notes changed since, a switch of the embedding model) the first
+ * query would otherwise pay for tens of thousands of embeddings at once. Entries go through the same {@link
+ * Diary::embedMissing} the migration runs for its cleaned entries; digests through {@link
+ * Diary::embedMissingDigests}; at most 4 requests are in flight (the shared gate). Writes only the embedding
+ * sidecar: the notes of the vault are rewritten byte for byte (what a save does), digest notes are not touched.
+ * Failed requests are counted, not retried — a second run picks them up. `--dry-run` scans and reports, sends
+ * nothing. `--entries` / `--digests` restrict the kinds; `--all` and the default (no flag) mean both.
+ */
+static int diaryEmbedCmd(AStringVector args) {
+    bool dryRun = false;
+    bool doEntries = false;
+    bool doDigests = false;
+    for (size_t i = 0; i < args.size(); ++i) {
+        if (args[i] == "--dry-run") {
+            dryRun = true;
+        } else if (args[i] == "--entries") {
+            doEntries = true;
+        } else if (args[i] == "--digests") {
+            doDigests = true;
+        } else if (args[i] == "--all") {
+            doEntries = true;
+            doDigests = true;
+        } else {
+            std::cerr << "unknown option: " << args[i].toStdString() << "\n"
+                      << "usage: kuni diary-embed [--dry-run] [--entries|--digests|--all]" << std::endl;
+            return 2;
+        }
+    }
+    if (!doEntries && !doDigests) {
+        doEntries = true;
+        doDigests = true;   // by default both kinds
+    }
+    IEventLoop::Handle h(&gEventLoop);
+    try {
+        auto openAI = _new<OpenAIChatImpl>();
+        Diary diary(Diary::Init { .diaryDir = "data/diary", .openAI = _<IOpenAIChat>(openAI) });
+
+        const auto missing = diary.findEmbeddingsMissing(doEntries, doDigests);
+        AString scanned;
+        if (doEntries) {
+            scanned += "{} entr{} ({} current)"_format(missing.scannedEntries,
+                                                       missing.scannedEntries == 1 ? "y" : "ies", missing.currentEntries);
+        }
+        if (doEntries && doDigests) {
+            scanned += " and ";
+        }
+        if (doDigests) {
+            scanned += "{} digest{} ({} current)"_format(missing.scannedDigests,
+                                                         missing.scannedDigests == 1 ? "" : "s", missing.currentDigests);
+        }
+        const auto toEmbed = missing.entryIds.size() + missing.digests.size();
+        std::cout << "diary-embed: scanned " << scanned << "\n";
+        if (dryRun) {
+            std::cout << "diary-embed (dry run): would embed " << toEmbed << ", nothing sent\n";
+            return 0;
+        }
+        if (toEmbed == 0) {
+            std::cout << "diary-embed: nothing to embed\n";
+            return 0;
+        }
+
+        Diary::EmbedMissingResult result;
+        if (!missing.entryIds.empty()) {
+            auto future = diary.embedMissing(missing.entryIds);
+            while (!future.hasResult()) {
+                gEventLoop.iteration();
+            }
+            const auto r = *future;
+            result.embedded += r.embedded;
+            result.failed += r.failed;
+        }
+        if (!missing.digests.empty()) {
+            auto future = diary.embedMissingDigests(std::move(missing.digests));
+            while (!future.hasResult()) {
+                gEventLoop.iteration();
+            }
+            const auto r = *future;
+            result.embedded += r.embedded;
+            result.failed += r.failed;
+        }
+
+        AString summary = "diary-embed: embedded {}, failed {}"_format(result.embedded, result.failed);
+        if (result.failed > 0) {
+            summary += " (a second run picks the failed ones up)";
+        }
+        std::cout << summary << "\n";
+        return result.failed > 0 && result.embedded == 0 ? 1 : 0;
+    } catch (const AException& e) {
+        std::cerr << "diary-embed failed: " << e.getMessage().toStdString() << std::endl;
+        return 1;
+    }
+}
+
+/**
  * @brief "pyramid-build" mode: the binary builds its own digest pyramid over the diary of the working directory.
  * @details
  * Level 1 from clusters of entries, level n+1 from clusters of the level-n digests (see PyramidBuild.h). Resumable:
@@ -612,6 +712,9 @@ AUI_ENTRY {
     }
     if (auto it = std::find(args.begin(), args.end(), "diary-migrate"); it != args.end()) {
         return diaryMigrateCmd({ it + 1, args.end() });
+    }
+    if (auto it = std::find(args.begin(), args.end(), "diary-embed"); it != args.end()) {
+        return diaryEmbedCmd({ it + 1, args.end() });
     }
     if (auto it = std::find(args.begin(), args.end(), "pyramid-build"); it != args.end()) {
         return pyramidBuildCmd({ it + 1, args.end() });
