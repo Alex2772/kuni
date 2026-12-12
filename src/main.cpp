@@ -187,19 +187,23 @@ static int diaryMigrateCmd(AStringVector args) {
  *
  * `--incremental` runs instead what one sleep consolidates (pyramid::buildIncremental): only what the existing
  * digests do not cover yet, always to the end, never rewriting an existing digest; `--hours` does not apply — the
- * night has no time budget of its own. With `--dry-run` it prints what is due: the uncovered entries, the
- * estimated level-1 digests, and per level the uncovered digests and whether a roll-up is due.
+ * night has no time budget of its own. A cluster that failed with a content failure three nights running
+ * (<diaryDir>/.kuni/pyramid_failed.json) is skipped as given up; `--retry-given-up` retries them once. With
+ * `--dry-run` it prints what is due: the uncovered entries, the estimated level-1 digests, which of them are
+ * given up, and per level the uncovered digests and whether a roll-up is due.
  */
 static int pyramidBuildCmd(AStringVector args) {
     bool dryRun = false;
     bool incremental = false;
+    bool retryGivenUp = false;
     int limit = 0;
     double hours = 0.0;
     AOptional<AString> digestsDir;
     AOptional<AString> llmBaseUrl;
     AOptional<AString> model;
-    // three failed digests in a row means nine dead requests in a row (every digest burns MAX_ATTEMPTS first):
-    // a transient hiccup survives this, a gone endpoint does not burn the whole budget
+    // three dead requests in a row means nine dead requests (every digest burns MAX_ATTEMPTS first): a transient
+    // hiccup survives this, a gone endpoint does not burn the whole budget. Rejected answers never stop the run:
+    // indigestible clusters are given up by the cache instead.
     constexpr int DEFAULT_ABORT_AFTER = 3;
     int abortAfter = DEFAULT_ABORT_AFTER;
     for (size_t i = 0; i < args.size(); ++i) {
@@ -207,6 +211,8 @@ static int pyramidBuildCmd(AStringVector args) {
             dryRun = true;
         } else if (args[i] == "--incremental") {
             incremental = true;
+        } else if (args[i] == "--retry-given-up") {
+            retryGivenUp = true;
         } else if (args[i] == "--limit" && i + 1 < args.size()) {
             limit = static_cast<int>(args[++i].toUInt().valueOr(0));
         } else if (args[i] == "--hours" && i + 1 < args.size()) {
@@ -223,7 +229,7 @@ static int pyramidBuildCmd(AStringVector args) {
             std::cerr << "unknown option: " << args[i].toStdString() << "\n"
                       << "usage: kuni pyramid-build [--incremental] [--dry-run] [--limit <n>] [--hours <h>]\n"
                          "                          [--digests-dir <path>] [--llm <base url>] [--model <model>]\n"
-                         "                          [--abort-after <n>]"
+                         "                          [--abort-after <n>] [--retry-given-up]"
                       << std::endl;
             return 2;
         }
@@ -250,6 +256,7 @@ static int pyramidBuildCmd(AStringVector args) {
           .budgetSeconds = incremental ? 0.0 : hours * 3600.0,
           .abortAfter = abortAfter,
           .dryRun = dryRun,
+          .retryGivenUp = retryGivenUp,
         };
         Diary diary(Diary::Init { .diaryDir = "data/diary", .openAI = _<IOpenAIChat>(openAI) });
         // the effective values of this run (the key is never printed)
@@ -266,6 +273,10 @@ static int pyramidBuildCmd(AStringVector args) {
         if (dryRun && incremental) {
             std::cout << "dry run: {} uncovered entr{}, {} level-1 digest(s) would be built\n"_format(
               result.entriesUsed, result.entriesUsed == 1 ? "y" : "ies", result.estimatedClusters);
+            if (result.givenUp > 0) {
+                std::cout << "         {} cluster{} would be skipped as given up (--retry-given-up retries "
+                             "them once)\n"_format(result.givenUp, result.givenUp == 1 ? "" : "s");
+            }
             for (const auto& due : result.dueByLevel) {
                 std::cout << "level {}: {} uncovered digest(s), {}{}\n"_format(
                   due.level, due.uncovered, due.rollUpDue ? "roll-up due" : "no roll-up due",
@@ -282,6 +293,9 @@ static int pyramidBuildCmd(AStringVector args) {
         if (result.failed > 0) {
             summary += ", {} failed ({} no answer, {} rejected)"_format(result.failed, result.failedTransport,
                                                                         result.failedFormat);
+        }
+        if (result.givenUp > 0) {
+            summary += ", {} given up (--retry-given-up retries)"_format(result.givenUp);
         }
         summary += "; entries used {}, skipped {}"_format(result.entriesUsed, result.entriesSkipped);
         const auto outcome = [&] -> const char* {

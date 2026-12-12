@@ -12,6 +12,7 @@
 #include <Diary.h>
 #include <EmbeddingStore.h>
 #include <PyramidBuild.h>
+#include <PyramidFailedCache.h>
 #include <config.h>
 
 #include "OpenAIMock.h"
@@ -1465,6 +1466,141 @@ TEST(PyramidIncrementalTest, ContentFailuresNeverStopTheNight) {
     EXPECT_EQ(result.failedTransport, 0);
     EXPECT_EQ(result.abortedAfterFailures, 0);
     EXPECT_EQ(f.noteCount(), 0);
+}
+
+/**
+ * @brief The give-up state on disk: the failed nights summed over every cluster of the vault.
+ */
+int sumFails(const APath& diaryDir) {
+    int sum = 0;
+    for (const auto& [key, record] : pyramid_failed::load(diaryDir).clusters) {
+        sum += record.fails;
+    }
+    return sum;
+}
+
+// Clusters that fail with a content failure three nights running are given up: journaled, counted, reported by
+// the dry run, no request goes out — until --retry-given-up retries them once, and a success clears the counter.
+TEST(PyramidIncrementalTest, GivenUpAfterThreeFailedNights) {
+    MaintenanceJournalGuard guard("maintenance_log/pyramid_give_up.jsonl");
+    Fixture f("pyramid_incremental_give_up_diary");
+    f.saveEntries();
+
+    // every re-arm also re-arms the embeddings: the digests that get built need their sidecar vectors
+    const auto rearmChat = [&](bool healthy, int* callCounter = nullptr) {
+        testing::Mock::VerifyAndClearExpectations(&*f.openAI);
+        EXPECT_CALL(*f.openAI, chatStreaming(testing::_, testing::_))
+            .WillRepeatedly(Invoke([&, healthy, callCounter](auto, IOpenAIChat::Session messages) {
+                if (callCounter != nullptr) {
+                    *callCounter += 1;
+                }
+                return healthy ? makeStreamingResponse(incrementalDigestAnswerFor(messages))
+                               : makeStreamingResponse(AString("просто текст без заголовка и без пунктов"));
+            }));
+        EXPECT_CALL(*f.openAI, embedding(testing::_, testing::_)).WillRepeatedly(Invoke([](auto&&...) {
+            return AFuture<std::valarray<double>>(std::valarray<double> { 3.0, 4.0 });
+        }));
+    };
+    rearmChat(false);
+
+    // three nights: every due cluster earns one content failure per night (the clustering is deterministic, so
+    // the same clusters come back night after night — exactly the rehearsal vault's situation)
+    for (int night = 1; night <= 3; ++night) {
+        const auto result = f.runIncremental({});
+        EXPECT_EQ(result.built, 0);
+        EXPECT_EQ(result.failed, 2);
+        EXPECT_EQ(result.failedFormat, 2);
+        EXPECT_EQ(result.givenUp, 0);
+        EXPECT_EQ(sumFails(f.diaryDir), 2 * night);
+    }
+
+    // the fourth night: the clusters are skipped without a single request
+    {
+        int chatCalls = 0;
+        rearmChat(false, &chatCalls);
+        const auto result = f.runIncremental({});
+        EXPECT_EQ(result.built, 0);
+        EXPECT_EQ(result.failed, 0);
+        EXPECT_EQ(result.givenUp, 2);
+        EXPECT_EQ(chatCalls, 0);           // given up: no request goes out
+        EXPECT_EQ(f.noteCount(), 0);
+
+        const auto digests = eventsOf(journalEvents(guard), "pyramid.digest");
+        int givenUpJournaled = 0;
+        for (const auto& digest : digests) {
+            if (digest["outcome"].asString() == "given_up") {
+                ++givenUpJournaled;
+                EXPECT_EQ(digest["attempts"].asLongInt(), 0);
+            }
+        }
+        EXPECT_EQ(givenUpJournaled, 2);
+    }
+
+    // --retry-given-up retries the written-off clusters once; still unhealthy, the counters grow past the
+    // threshold and later nights keep skipping
+    {
+        rearmChat(false);
+        const auto result = f.runIncremental({ .retryGivenUp = true });
+        EXPECT_EQ(result.failed, 2);
+        EXPECT_EQ(result.givenUp, 0);
+        EXPECT_EQ(sumFails(f.diaryDir), 8);
+    }
+
+    // the repair: the endpoint is healthy, the retry builds everything and clears the counters
+    {
+        rearmChat(true);
+        const auto result = f.runIncremental({ .retryGivenUp = true });
+        EXPECT_EQ(result.built, 2);
+        EXPECT_EQ(result.failed, 0);
+        EXPECT_EQ(f.noteCount(), 2);
+        EXPECT_EQ(sumFails(f.diaryDir), 0);   // a success clears the counter
+    }
+
+    // nothing is due anymore: not a single request
+    {
+        int calls = 0;
+        rearmChat(true, &calls);
+        const auto result = f.runIncremental({});
+        EXPECT_EQ(result.built, 0);
+        EXPECT_EQ(result.givenUp, 0);
+        EXPECT_EQ(calls, 0);
+    }
+}
+
+// A night whose requests get no answer leaves the give-up counters alone: a dead endpoint is nobody's fault,
+// and the nights it wasted do not push the clusters closer to being written off.
+TEST(PyramidIncrementalTest, TransportFailuresNeverTouchTheGiveUpCounter) {
+    Fixture f("pyramid_incremental_give_up_transport_diary");
+    f.saveEntries();
+
+    bool endpointDead = false;
+    EXPECT_CALL(*f.openAI, chatStreaming(testing::_, testing::_))
+        .WillRepeatedly(Invoke([&](auto, auto) {
+            return endpointDead ? makeNoAnswerResponse()
+                                : makeStreamingResponse(AString("просто текст без заголовка и без пунктов"));
+        }));
+    EXPECT_CALL(*f.openAI, embedding(testing::_, testing::_)).WillRepeatedly(Invoke([](auto&&...) {
+        return AFuture<std::valarray<double>>(std::valarray<double> { 3.0, 4.0 });
+    }));
+
+    // night 1: content failures (one counter tick per cluster); night 2: the endpoint is down (no ticks)
+    EXPECT_EQ(f.runIncremental({}).failedFormat, 2);
+    EXPECT_EQ(sumFails(f.diaryDir), 2);
+    endpointDead = true;
+    const auto second = f.runIncremental({});
+    EXPECT_EQ(second.failedTransport, 2);
+    EXPECT_EQ(sumFails(f.diaryDir), 2);   // untouched
+}
+
+// The give-up key is the cluster's membership: the same members in any order are one key, a changed membership
+// is a new one.
+TEST(PyramidFailedCacheTest, ClusterKeyIsTheMembership) {
+    const auto key = pyramid_failed::clusterKey(AVector<AString> { "b", "aaa", "cc" });
+    EXPECT_EQ(key, pyramid_failed::clusterKey(AVector<AString> { "aaa", "cc", "b" }));
+    EXPECT_NE(key, pyramid_failed::clusterKey(AVector<AString> { "b", "aaa", "cc", "d" }));
+    EXPECT_NE(key, pyramid_failed::clusterKey(AVector<AString> { "b", "aaa" }));
+    EXPECT_EQ(pyramid_failed::clusterKey(AVector<AString> {}),
+              pyramid_failed::clusterKey(AVector<AString> {}));
 }
 
 // --limit stops the run after the given number of digests; --dry-run calls no model and writes nothing, but

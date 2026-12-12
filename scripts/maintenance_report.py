@@ -122,7 +122,7 @@ def _new_session(row):
         "error": "",
         "seconds": None,
         "pyramid": {"plan": {}, "levels": {}, "digests": 0, "failed": 0, "failed_transport": 0,
-                    "failed_format": 0, "retried": 0, "repaired": 0,
+                    "failed_format": 0, "given_up": 0, "retried": 0, "repaired": 0,
                     "links_model": 0, "links_code": 0, "stopped_by": ""},
         "linkify": {},
         "sleep": {},
@@ -178,6 +178,9 @@ def build_report(events):
                         p["failed_transport"] += 1
                     elif reason == "format":
                         p["failed_format"] += 1
+                elif _as_str(fields, "outcome") == "given_up":
+                    # a cluster the give-up cache has written off: journaled instead of a request
+                    p["given_up"] += 1
                 p["retried"] += _as_int(fields, "links_retried", 0)
                 p["repaired"] += _as_int(fields, "links_repaired", 0)
                 p["links_model"] += _as_int(fields, "links_model", 0)
@@ -186,7 +189,7 @@ def build_report(events):
                 p = session["pyramid"]
                 p["stopped_by"] = _as_str(fields, "stopped_by")
                 # the done line's counts are authoritative when present (older journals have no reason field)
-                for key in ("failed_transport", "failed_format"):
+                for key in ("failed_transport", "failed_format", "given_up"):
                     value = fields.get(key)
                     if isinstance(value, int) and not isinstance(value, bool):
                         p[key] = value
@@ -326,6 +329,8 @@ def session_lines(session, verbose):
             parts.append(f"digests {pyramid['digests']} ({failed}), "
                          f"retried {pyramid['retried']}, repaired {pyramid['repaired']}, "
                          f"links model {pyramid['links_model']} / code {pyramid['links_code']}")
+            if pyramid["given_up"]:
+                parts.append(f"given up {pyramid['given_up']} (--retry-given-up retries)")
         if pyramid["stopped_by"]:
             parts.append(f"stopped by {pyramid['stopped_by']}")
         lines.append("    pyramid: " + " | ".join(parts))
