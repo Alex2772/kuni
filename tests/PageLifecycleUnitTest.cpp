@@ -102,7 +102,10 @@ struct Fixture {
                                                           -> _<IOpenAIChat::StreamingResponse> {
             ++requests;
             chatContexts.push_back(messages);
-            if (params.systemPrompt.contains("о ком эта страница")) {
+            // the about check is recognized by a body phrase: the new seed asks "is this page about the subject",
+            // an older runtime file (the seeds are data) asked the whom-question - both are answered here
+            if (params.systemPrompt.contains("о субъекте заголовка") ||
+                params.systemPrompt.contains("о ком эта страница")) {
                 return makeStreamingResponse(aboutCheckAnswer.empty()
                                                ? aboutTheSubjectAnswer(messages.last().content)
                                                : aboutCheckAnswer);
@@ -525,16 +528,47 @@ TEST(PageLifecycleUnit, MechanicalCheckIgnoresShortNames) {
 }
 
 TEST(PageLifecycleUnit, AboutCheckAnswerParsing) {
-    const AStringVector subject = { "Незнакомец", "Незнайка" };
-    EXPECT_TRUE(page_lifecycle::aboutCheckAccepts(R"({"about": "Незнакомец"})", "Незнакомец", subject));
-    EXPECT_TRUE(page_lifecycle::aboutCheckAccepts("```json\n{\"about\": \"незнакомец\"}\n```", "Незнакомец",
-                                                  subject));   // fenced and folded: still the subject
-    EXPECT_TRUE(page_lifecycle::aboutCheckAccepts(R"({"about": "Незнайка"})", "Незнакомец", subject));  // an alias
-    EXPECT_FALSE(page_lifecycle::aboutCheckAccepts(R"({"about": "Белка"})", "Незнакомец", subject));
-    EXPECT_FALSE(page_lifecycle::aboutCheckAccepts(R"({"about": "неизвестно"})", "Незнакомец", subject));
-    EXPECT_FALSE(page_lifecycle::aboutCheckAccepts("это не json вообще ни разу", "Незнакомец", subject));
-    EXPECT_FALSE(page_lifecycle::aboutCheckAccepts(R"({"noabout": "Незнакомец"})", "Незнакомец", subject));
-    EXPECT_FALSE(page_lifecycle::aboutCheckAccepts(R"({"about": ""})", "Незнакомец", subject));
+    const AStringVector subject = { "Незнакомец", "Мефодий" };
+    const AVector<Pages::Page> others = { Pages::Page { .title = "Белка", .note = "сестра" } };
+
+    // the boolean verdict the new seed asks for
+    EXPECT_TRUE(page_lifecycle::aboutCheckVerdict(R"({"about": true})", "Незнакомец", subject, others).accepted);
+    EXPECT_TRUE(page_lifecycle::aboutCheckVerdict("```json\n{\"about\": true}\n```", "Незнакомец", subject,
+                                                  others).accepted);
+    EXPECT_FALSE(page_lifecycle::aboutCheckVerdict(R"({"about": false})", "Незнакомец", subject, others).accepted);
+    EXPECT_FALSE(
+      page_lifecycle::aboutCheckVerdict(R"({"about": false})", "Незнакомец", subject, others).unparsable);
+
+    // the judge answering with a name instead: the subject or an alias accepts
+    auto verdict = page_lifecycle::aboutCheckVerdict(R"({"about": "Незнакомец"})", "Незнакомец", subject, others);
+    EXPECT_TRUE(verdict.accepted);
+    EXPECT_EQ(*verdict.name, "Незнакомец");
+    EXPECT_TRUE(page_lifecycle::aboutCheckVerdict("```json\n{\"about\": \"незнакомец\"}\n```", "Незнакомец",
+                                                  subject, others).accepted);
+    EXPECT_TRUE(
+      page_lifecycle::aboutCheckVerdict(R"({"about": "Мефодий"})", "Незнакомец", subject, others).accepted);
+
+    // a role or a real name the judge answers instead of the boolean: the judge describing the subject, accepts
+    verdict = page_lifecycle::aboutCheckVerdict(R"({"about": "подруга"})", "Незнакомец", subject, others);
+    EXPECT_TRUE(verdict.accepted);
+    EXPECT_EQ(*verdict.name, "подруга");
+
+    // naming a different existing page rejects, and it is a someone-else rejection, not an unparsable one
+    verdict = page_lifecycle::aboutCheckVerdict(R"({"about": "Белка"})", "Незнакомец", subject, others);
+    EXPECT_FALSE(verdict.accepted);
+    EXPECT_FALSE(verdict.unparsable);
+    EXPECT_EQ(*verdict.name, "Белка");
+
+    // unparsable answers reject as unparsable
+    verdict = page_lifecycle::aboutCheckVerdict("это не json вообще ни разу", "Незнакомец", subject, others);
+    EXPECT_FALSE(verdict.accepted);
+    EXPECT_TRUE(verdict.unparsable);
+    verdict = page_lifecycle::aboutCheckVerdict(R"({"noabout": "Незнакомец"})", "Незнакомец", subject, others);
+    EXPECT_FALSE(verdict.accepted);
+    EXPECT_TRUE(verdict.unparsable);
+    verdict = page_lifecycle::aboutCheckVerdict(R"({"about": ""})", "Незнакомец", subject, others);
+    EXPECT_FALSE(verdict.accepted);
+    EXPECT_TRUE(verdict.unparsable);
 }
 
 TEST(PageLifecycleUnit, ModelCheckRejectsOnSomeoneElse) {
@@ -622,13 +656,98 @@ TEST(PageLifecycleUnit, ModelCheckPassesOnSubject) {
         }
         return R"([{"name": "Незнакомец"}])";
     };
-    f.aboutCheckAnswer = R"({"about": "Незнакомец"})";
+    f.aboutCheckAnswer = R"({"about": true})";
 
     const auto result = f.pass();
 
     ASSERT_EQ(result.pagesCreated, 1);
     EXPECT_EQ(result.createdTitles.first(), "Незнакомец");
     EXPECT_TRUE(f.state().names.empty());
+}
+
+TEST(PageLifecycleUnit, PronounDraftPassesTheAboutCheck) {
+    // the defect this check must not reproduce: a first-person draft that never names its subject - only
+    // «она» and «подруга» stand in the note. The mechanical check passes it (no page names stand at all),
+    // the judge answers true, and the page is written.
+    Fixture f("pages_lifecycle_pronoun_diary");
+    f.saveEntry(BASE + 0, "Незнакомец написал мне первым, странный разговор");
+    f.saveEntry(BASE + 100, "Незнакомец спросил про встречу");
+    f.saveEntry(BASE + 200, "Незнакомец пропал на неделю");
+    f.onChat = [&](const IOpenAIChat::Params& params, const IOpenAIChat::Session&) -> AString {
+        if (isDraftPrompt(params)) {
+            return draftAnswer("Незнакомец", "",
+                               "Он написал мне первым и спросил про встречу, потом пропал на неделю. Она моя "
+                               "подруга из одного чата, хотя имя её я пока не записала. Подожду, пока он снова "
+                               "объявится, и спрошу про встречу ещё раз.");
+        }
+        return R"([{"name": "Незнакомец"}])";
+    };
+    f.aboutCheckAnswer = R"({"about": true})";
+
+    const auto result = f.pass();
+
+    ASSERT_EQ(result.pagesCreated, 1);
+    EXPECT_EQ(result.createdTitles.first(), "Незнакомец");
+    EXPECT_TRUE(f.state().names.empty());
+}
+
+TEST(PageLifecycleUnit, RoleAnswerPassesTheAboutCheck) {
+    // the judge answering with a role instead of the boolean - «подруга» - is the judge describing whom the
+    // page is about: it accepts, it is not a someone-else rejection
+    MaintenanceJournalGuard guard("pages_lifecycle_role.jsonl");
+    Fixture f("pages_lifecycle_role_diary");
+    f.saveEntry(BASE + 0, "Незнакомец написал мне первым, странный разговор");
+    f.saveEntry(BASE + 100, "Незнакомец спросил про встречу");
+    f.saveEntry(BASE + 200, "Незнакомец пропал на неделю");
+    f.onChat = [&](const IOpenAIChat::Params& params, const IOpenAIChat::Session&) -> AString {
+        if (isDraftPrompt(params)) {
+            return draftAnswer("Незнакомец", "",
+                               "Он написал мне первым и спросил про встречу, потом пропал на неделю. Она моя "
+                               "подруга из одного чата, хотя имя её я пока не записала. Подожду, пока он снова "
+                               "объявится, и спрошу про встречу ещё раз.");
+        }
+        return R"([{"name": "Незнакомец"}])";
+    };
+    f.aboutCheckAnswer = R"({"about": "подруга"})";
+
+    const auto result = f.pass();
+
+    ASSERT_EQ(result.pagesCreated, 1);
+    EXPECT_EQ(result.createdTitles.first(), "Незнакомец");
+    EXPECT_FALSE(findEvent(guard.file, "page.draft_rejected").hasValue());
+}
+
+TEST(PageLifecycleUnit, FalseVerdictRejectsAPersonWithoutAPage) {
+    // a draft about somebody who has no page, and the judge says so: rejected with model-someone-else,
+    // the name goes to her candidates list
+    MaintenanceJournalGuard guard("pages_lifecycle_false_verdict.jsonl");
+    Fixture f("pages_lifecycle_false_verdict_diary");
+    f.saveEntry(BASE + 0, "Незнакомец написал мне первым, странный разговор");
+    f.saveEntry(BASE + 100, "Незнакомец спросил про встречу");
+    f.saveEntry(BASE + 200, "Незнакомец пропал на неделю");
+    f.onChat = [&](const IOpenAIChat::Params& params, const IOpenAIChat::Session&) -> AString {
+        if (isDraftPrompt(params)) {
+            return draftAnswer("Незнакомец", "",
+                               "Он написал мне первым и спросил про встречу, потом пропал на неделю. Я пока "
+                               "не поняла, кто это, но он явно из одного моего чата. Подожду, пока он снова "
+                               "объявится, и запишу, что он умеет исчезать.");
+        }
+        return R"([{"name": "Незнакомец"}])";
+    };
+    f.aboutCheckAnswer = R"({"about": false})";
+
+    const auto result = f.pass();
+
+    EXPECT_EQ(result.pagesCreated, 0);
+    EXPECT_TRUE(f.diary.pages().list().empty());
+    auto rejected = findEvent(guard.file, "page.draft_rejected");
+    ASSERT_TRUE(rejected.hasValue());
+    EXPECT_EQ((*rejected)["reason"].asString(), "model-someone-else");
+    EXPECT_FALSE(rejected->contains("about"));   // the verdict was a plain false: nothing to quote
+    EXPECT_EQ((*rejected)["what"].asString(),
+              "the model check said the page is not mainly about the subject");
+    ASSERT_EQ(f.state().pending.candidates.size(), 1);
+    EXPECT_EQ(f.state().pending.candidates.first().name, "Незнакомец");
 }
 
 TEST(PageLifecycleUnit, MechanicalRejectionSkipsTheModelCheck) {

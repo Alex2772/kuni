@@ -130,8 +130,12 @@ bounds and carries no header lines), then checks that the draft really is about 
 order: a mechanical one — whole-word counts, folded the way the app folds names, of the subject's own title and
 aliases against every other page's titles and aliases (another page's name outnumbering the subject's own, or
 occurring more than three times, rejects the draft; one- and two-letter names never count); and a model one — one
-request to the same diary LLM with `prompts/page_about_check`, the draft and the title in, `{"about": "<name>"}`
-out: anything but the subject rejects the draft, and an unparsable answer counts as a rejection. A rejected draft
+request to the same diary LLM with `prompts/page_about_check`, the draft and the title in, `{"about": true|false}`
+out: the question is whether, not whom — true means the page is mainly about the subject of the title however the
+draft calls them (a role, a real name, a pronoun), false means mainly about somebody or something else, and an
+unparsable answer counts as a rejection. The judge is allowed to answer with words instead of the boolean: naming
+the subject (by any of its names) accepts, naming a different existing page rejects, and any other word — a role, a
+first name — is the judge describing whom the page is about and accepts. A rejected draft
 is not a page: the name goes to the candidates list of the next dump with its entries, so she writes the page
 herself, and the rejection is journaled (`page.draft_rejected` with the reason). A rejection never counts as a
 transport failure. A draft that passes the checks is linked against the existing pages and written — the harness
@@ -146,6 +150,11 @@ dropped names are journaled (`dropped_aliases` on `page.written`). The whole of 
 and held in one rebuildable cache, `data/diary/.kuni/pages_state.json`. The commands: `kuni pages-bootstrap`
 rebuilds the state from the diary without any model call (`--discover` additionally runs the extraction over all
 entries and creates the missing pages), and `kuni pages-pass` runs one nightly pass by hand.
+
+Prompts are data: a runtime where `prompts/page_about_check.md` already exists keeps the old text, and the old
+text asks whom the page is about instead of whether — it strangles page creation (a first-person draft often
+never names its subject, and a role answer was a rejection). Replace that file by hand with the seed from
+`src/prompts.cpp` (`reg(prompts.pageAboutCheck, "page_about_check", …)`); the hot reload picks it up.
 
 The diary is a standalone thing: notes, links, pages. Its code does not know that Telegram exists — no message
 formats, no chat records, no conversations, nothing decided by the sign of a number. Ids are data: Kuni writes

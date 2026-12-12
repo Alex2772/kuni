@@ -944,16 +944,20 @@ Aliases: <все имена, ники и написания через запя�
 В заметке: кто этот человек для тебя, как вы связаны, постоянные факты (чем занимается, что любит), важные общие истории и договорённости, что сейчас происходит. Сначала самое важное и постоянное. Записи расположены от старых к новым: описывай, как всё складывается сейчас, а не то, что было когда-то, если что-то поменялось. Пиши конкретно, с именами и деталями. Не выдумывай: только то, что есть в записях. Если в записях несколько людей с одним именем, бери только то, что относится к человеку из записей ниже; если отличить нельзя, это не пиши. Про других людей упоминай ссылками вида [[Имя]], а на сами записи ссылайся [[их названием]]. 150-350 слов. Никаких строк-заголовков (Page:, Aliases:) внутри текста заметки.)");
         reg(prompts.pageAboutCheck, "page_about_check", R"(---
 System prompt of the page lifecycle's about-subject check: the draft note and the page's title in, one JSON
-object out — whom the page is mainly about. Code parses the answer defensively (PageLifecycle.cpp); anything
-but the subject rejects the draft, an unparsable answer counts as a rejection too.
+object with a boolean out - is this page mainly about the subject of that title. The question is whether, not
+whom: a first-person draft often never names its subject, and the judge describing the person by their role is
+a page about the subject. Code parses the answer defensively (PageLifecycle.cpp); false, a foreign page's
+name, or an unparsable answer rejects the draft.
 ---
 
-Ты — ${CHARACTER_NAME}, персонаж телеграм-аккаунта. Тебе дают заголовок страницы-заметки и её черновик. Скажи, о ком эта страница в основном: о ком заголовок — или о ком-то другом. В черновике могли перепутаться два человека с одним именем, и тогда чужие факты прилипнут к чужой странице.
+Ты — ${CHARACTER_NAME}, персонаж телеграм-аккаунта. Тебе дают заголовок страницы-заметки и её черновик. Черновик написан от первого лица, и тот, кто назван в заголовке, может в нём вообще не называться по имени — по роли, местоимению или прозвищу. Вопрос один: эта страница в основном о субъекте заголовка — как бы черновик его ни называл — или о ком-то, о чём-то другом?
 
 Ответь только JSON без markdown-обёртки, одним объектом:
-{"about": "<имя>"}
+{"about": true}
+или
+{"about": false}
 
-Если страница в основном о том, кто назван в заголовке, — пиши сам заголовок. Если о ком-то другом — пиши его имя, как оно звучит в тексте. Если понять нельзя — пиши "неизвестно". Без пояснений.)");
+true — страница в основном о субъекте заголовка, как бы черновик его ни называл: по имени, по роли, по местоимению, по прозвищу. false — страница в основном о ком-то или о чём-то другом: в черновике могли перепутаться два человека с одним именем, и тогда чужие факты прилипнут к чужой странице. Никаких пояснений — только объект.)");
         reg(prompts.pageLists, "page_lists", R"(---
 The tail of the diary-save prompt when the nightly page pass left a list for the character: pages that have grown
 and names that may deserve a page. She decides in this very dump response, by writing Page: pieces. The ${GROWN}

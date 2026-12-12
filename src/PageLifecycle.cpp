@@ -621,31 +621,55 @@ AOptional<AString> aboutRejectReason(AStringView note,
 namespace {
 
 /**
- * @brief Parses the model check's answer: the {"about": "<name>"} object it was asked for. Defensive — anything
- *       that is not such an object is nullopt, and a nullopt verdict rejects the draft.
+ * @brief The model check's answer, parsed defensively: a boolean verdict, a name the judge answered instead of
+ *       the boolean, or nothing readable at all.
+ * @details
+ * // Alex2772 (13 Dec 2026): the check used to demand whom the page is about, and the judge answering with a
+ * role or a real name («Собеседник», «Подруга», a first name) rejected 35 of 41 good drafts on a real-diary dry
+ * run - a first-person draft often never names its subject, and the judge describing the person by their role
+ * is a page about the subject. The question now is whether, not whom.
  */
-AOptional<AString> parseAboutAnswer(AStringView raw) {
+struct AboutAnswer {
+    enum class Kind { Boolean, Name, Unparsable };
+    Kind kind = Kind::Unparsable;
+    bool boolean = false;   ///< Kind::Boolean: the verdict.
+    AString name;           ///< Kind::Name: what the judge answered instead of the boolean.
+};
+
+AboutAnswer parseAboutAnswer(AStringView raw) {
     auto span = jsonObjectSpan(raw);
     if (!span) {
-        return std::nullopt;
+        return {};
     }
     AJson json;
     try {
         json = AJson::fromString(*span);
     } catch (const AException&) {
-        return std::nullopt;
+        return {};
     }
     auto object = json.asObjectOpt();
     if (!object) {
-        return std::nullopt;
+        return {};
     }
-    if (auto field = object->contains("about"); field && field->second.isString()) {
+    auto field = object->contains("about");
+    if (!field) {
+        return {};
+    }
+    AboutAnswer parsed;
+    if (field->second.isString()) {
         auto trimmed = field->second.asString().trim();
         if (!trimmed.empty()) {
-            return trimmed;
+            parsed.kind = AboutAnswer::Kind::Name;
+            parsed.name = std::move(trimmed);
         }
+        return parsed;
     }
-    return std::nullopt;
+    if (field->second.isBool()) {
+        parsed.kind = AboutAnswer::Kind::Boolean;
+        parsed.boolean = field->second.asBool();
+        return parsed;
+    }
+    return parsed;   // neither a boolean nor a name: unparsable
 }
 
 /**
@@ -664,13 +688,50 @@ bool namesSubject(AStringView verdict, const AString& title, const AStringVector
     return false;
 }
 
-}   // namespace
-
-bool aboutCheckAccepts(AStringView answer, const AString& title, const AStringVector& subjectNames) {
-    if (auto verdict = parseAboutAnswer(answer)) {
-        return namesSubject(*verdict, title, subjectNames);
+/**
+ * @brief True when a verdict names a page other than the subject: its folded spelling equals another page's
+ *       title or one of that page's aliases.
+ */
+bool namesAnotherPage(AStringView verdict, const AVector<Pages::Page>& otherPages) {
+    const auto folded = foldSpelling(verdict);
+    for (const auto& page : otherPages) {
+        if (foldSpelling(page.title) == folded) {
+            return true;
+        }
+        for (const auto& alias : page.aliases) {
+            if (foldSpelling(alias) == folded) {
+                return true;
+            }
+        }
     }
     return false;
+}
+
+}   // namespace
+
+AboutVerdict aboutCheckVerdict(AStringView answer,
+                                      const AString& title,
+                                      const AStringVector& subjectNames,
+                                      const AVector<Pages::Page>& otherPages) {
+    const auto parsed = parseAboutAnswer(answer);
+    switch (parsed.kind) {
+    case AboutAnswer::Kind::Boolean:
+        return { .accepted = parsed.boolean };
+    case AboutAnswer::Kind::Name:
+        // the judge answered with a name or a role instead of the boolean: naming the subject (by any of its
+        // names) accepts, naming a different existing page rejects, anything else - «Подруга», a real name
+        // without a page, a nickname - is the judge describing whom the page is about, and it accepts
+        if (namesSubject(parsed.name, title, subjectNames)) {
+            return { .accepted = true, .name = parsed.name };
+        }
+        if (namesAnotherPage(parsed.name, otherPages)) {
+            return { .accepted = false, .name = parsed.name };
+        }
+        return { .accepted = true, .name = parsed.name };
+    case AboutAnswer::Kind::Unparsable:
+        return { .accepted = false, .unparsable = true };
+    }
+    return { .accepted = false, .unparsable = true };
 }
 
 BootstrapResult bootstrap(Diary& diary, const APath& diaryDir, bool dryRun) {
@@ -1053,12 +1114,17 @@ AFuture<PassResult> runPass(PassOptions options, Diary& diary) {
                 continue;   // a gone endpoint is any other transport failure; the attempt loop may redraft
             }
             consecutiveFailures = 0;
-            auto said = parseAboutAnswer(verdict.content);
-            if (!said || !namesSubject(*said, title, subjectNames)) {
-                rejection = Rejection { .reason = said ? AString("model-someone-else") : AString("model-unparsable"),
-                                        .about = said,
-                                        .what = said ? "the model check said: «{}»"_format(*said)
-                                                     : AString("the model check's answer did not parse") };
+            const auto verdictCheck = aboutCheckVerdict(verdict.content, title, subjectNames, pages);
+            if (!verdictCheck.accepted) {
+                const bool unparsable = verdictCheck.unparsable;
+                rejection = Rejection {
+                    .reason = unparsable ? AString("model-unparsable") : AString("model-someone-else"),
+                    .about = verdictCheck.name,
+                    .what = unparsable ? AString("the model check's answer did not parse")
+                             : verdictCheck.name ? "the model check said: «{}»"_format(*verdictCheck.name)
+                                                 : AString("the model check said the page is not mainly about the "
+                                                           "subject"),
+                };
                 note.reset();
                 break;
             }

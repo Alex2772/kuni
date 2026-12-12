@@ -311,12 +311,25 @@ AOptional<AString> aboutRejectReason(AStringView note,
                                      const AVector<Pages::Page>& otherPages);
 
 /**
- * @brief The model check's verdict: true when the answer states the page is mainly about the subject.
+ * @brief The model check's verdict over the draft: is this page mainly about the subject of the title?
  * @details
- * The answer is the one JSON object `prompts/page_about_check` asks for, {"about": "<name>"}; it names the
- * subject when its folded spelling equals the subject's title or one of the subject's aliases. Anything else -
- * another name, or an answer that does not parse - rejects the draft.
+ * The answer is the one JSON object `prompts/page_about_check` asks for, {"about": true|false}. The question is
+ * whether, not whom: a first-person draft often never names its subject, and the judge describing the person by
+ * their role is still a page about the subject. true accepts; false rejects; an answer that names a different
+ * existing page rejects; an answer naming the subject or a role accepts; an answer that does not parse rejects.
  */
-bool aboutCheckAccepts(AStringView answer, const AString& title, const AStringVector& subjectNames);
+struct AboutVerdict {
+    bool accepted = false;          ///< the draft may become the page.
+    bool unparsable = false;        ///< the answer could not be parsed at all (the `model-unparsable` reason).
+    AOptional<AString> name;        ///< when the judge answered with a name instead of the boolean.
+};
+
+/**
+ * @brief Runs the model check's answer through the verdict rules above.
+ */
+AboutVerdict aboutCheckVerdict(AStringView answer,
+                               const AString& title,
+                               const AStringVector& subjectNames,
+                               const AVector<Pages::Page>& otherPages);
 
 }   // namespace page_lifecycle
