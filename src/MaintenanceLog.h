@@ -38,8 +38,10 @@
  * - `linkify.done` {applied, mode, scanned_entries, changed_entries, links_entries, scanned_digests,
  *   changed_digests, links_digests, scanned_pages, changed_pages, links_pages, seconds} — `mode` is `titles` or
  *   `titles+aliases`; a dry run is journaled too, with `applied: false`;
- * - `page.written` {title, created, entries_linked?} — each page the save path writes in a dump; `dump.saved`
- *   {entries, pages_created, pages_updated, pieces_rejected} — once per dump, at the end;
+ * - `page.written` {title, created, entries_linked?} — each page the save path writes in a dump;
+ *   `page.draft_rejected` {title, reason, about?, what?} — a draft the nightly pass wrote that is not about
+ *   its subject (reason: `mechanical`, or `model-someone-else` / `model-unparsable` from the model check);
+ *   `dump.saved` {entries, pages_created, pages_updated, pieces_rejected} — once per dump, at the end;
  * - `maintenance.error` {stage, what} — anything caught that the run survives;
  * - the sleep events (`sleep.begin`, `sleep.end`, `sleep.extended`) and the page-list events (`pages.pass`,
  *   `pages.list_enqueued`, `pages.list_delivered`, `pages.list_acted`) belong to the later maintenance tasks; their
@@ -98,6 +100,13 @@ struct Fields {
     AOptional<bool> created;
 
     AOptional<int> entriesLinked;     ///< page.written: the page note's [[wikilinks]] that name an existing entry.
+
+    /**
+     * @brief page.draft_rejected: what the model check said the draft is mainly about (empty when its answer
+     *       did not parse).
+     */
+    AOptional<AString> about;
+
     AOptional<int> pagesCreated;      ///< dump.saved: pages the dump created.
     AOptional<int> pagesUpdated;      ///< dump.saved: pages the dump replaced.
     AOptional<int> piecesRejected;    ///< dump.saved: pieces not stored (junk, rejected page pieces, plagiarism).

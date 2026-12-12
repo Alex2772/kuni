@@ -4,11 +4,12 @@ production logs answer, per maintenance session — did it run and how did it en
 did (entries, digests per level, failed — split into no answer vs rejected answer, retried,
 repaired, links written by the model against links added by code, why it stopped), what the
 linkify changed per scope, the sleep and the
-page-list events — plus a per-day section for the dump events (entries, pages created vs updated,
-pieces rejected) and a final anomalies list (a session without its end, failed or aborted sessions,
-any maintenance.error, failed digests, a list enqueued that was never delivered, a sleep extended
-by more than an hour). Pages written by the model between a session's sleep.end and the next
-session.begin (the dumps that followed the sleep) are counted on the sleep row.
+page-list events (a draft the nightly pass rejected as not about its subject is a row of its own,
+page.draft_rejected, with the reason and what the model check said) — plus a per-day section for the dump
+events (entries, pages created vs updated, pieces rejected) and a final anomalies list (a session without
+its end, failed or aborted sessions, any maintenance.error, failed digests, a list enqueued that was never
+delivered, a sleep extended by more than an hour). Pages written by the model between a session's
+sleep.end and the next session.begin (the dumps that followed the sleep) are counted on the sleep row.
 
 Built to stay correct on what it will meet in the wild: unknown events are ignored, missing fields
 print blank, a truncated last line (an interrupted append) is skipped with a note. The sleep
@@ -214,11 +215,16 @@ def build_report(events):
                     session["sleep"]["extended_minutes"] = fields.get("extended_minutes")
                 else:
                     session["sleep"]["waited_minutes"] = fields.get("waited_minutes")
-            elif event in ("pages.pass", "pages.list_enqueued", "pages.list_delivered", "pages.list_acted"):
+            elif event in ("pages.pass", "pages.list_enqueued", "pages.list_delivered", "pages.list_acted",
+                           "page.draft_rejected"):
                 item = {"event": event, "ts": row.get("ts"), "entries_scanned": fields.get("entries_scanned")}
                 for key in ("created", "grown", "candidates", "written", "not_written"):
                     if (key + "_titles" in fields) or (key in fields):
                         item[key] = _as_titles(fields, key + "_titles", key)
+                if event == "page.draft_rejected":
+                    item["title"] = _as_str(fields, "title")
+                    item["reason"] = _as_str(fields, "reason")
+                    item["about"] = _as_str(fields, "about")
                 session["pages_lists"].append(item)
                 if event == "pages.list_enqueued":
                     enqueued.append((row.get("ts"), item))
@@ -353,6 +359,11 @@ def session_lines(session, verbose):
         for key in ("created", "grown", "candidates", "written", "not_written"):
             if key in item:
                 bits.append(f"{key} {len(item[key])}" + (_titles(item[key]) if verbose else ""))
+        if item.get("reason") is not None:
+            rejected = f'rejected "{item.get("title", "")}" ({item["reason"]}'
+            if item.get("about"):
+                rejected += f": {item['about']}"
+            bits.append(rejected + ")")
         lines.append(f"    {item['event']}: " + ", ".join(bits))
     after = session["dumps_after_sleep"]
     if after["created"] or after["updated"]:

@@ -67,6 +67,17 @@ bool isExtractionPrompt(const IOpenAIChat::Params& params) { return params.syste
 bool isDraftPrompt(const IOpenAIChat::Params& params) { return params.systemPrompt.contains("ведёшь рабочие заметки"); }
 
 /**
+ * @brief The subject's own title, as the about-check is expected to answer it: the check's user prompt opens
+ *       with "Заголовок страницы: <title>".
+ */
+AString aboutTheSubjectAnswer(AStringView aboutPrompt) {
+    const auto line = AStringView(aboutPrompt).split('\n').first();
+    const auto colon = line.find(": ");
+    EXPECT_NE(colon, AStringView::NPOS);
+    return R"({"about": ")" + AString(line.substr(colon + 2)) + R"("})";
+}
+
+/**
  * @brief One lifecycle fixture: a scratch diary, a chat mock dispatching on the prompt kind, an embedding mock
  *       and the pinned clock. `onChat` answers per request; an unset one fails the request the way a gone
  *       endpoint does.
@@ -76,6 +87,12 @@ struct Fixture {
     _<OpenAIMock> openAI = _new<OpenAIMock>();
     Diary diary;
     std::function<AString(const IOpenAIChat::Params&, const IOpenAIChat::Session&)> onChat;
+
+    /**
+     * @brief The answer of the about-subject check; empty means the common case - the check is answered with
+     *       the subject's own title (the draft is about its subject).
+     */
+    AString aboutCheckAnswer;
     int requests = 0;
     AVector<IOpenAIChat::Session> chatContexts;
 
@@ -85,6 +102,11 @@ struct Fixture {
                                                           -> _<IOpenAIChat::StreamingResponse> {
             ++requests;
             chatContexts.push_back(messages);
+            if (params.systemPrompt.contains("о ком эта страница")) {
+                return makeStreamingResponse(aboutCheckAnswer.empty()
+                                               ? aboutTheSubjectAnswer(messages.last().content)
+                                               : aboutCheckAnswer);
+            }
             if (!onChat) {
                 throw AException("no handler: unexpected chat request");
             }
@@ -203,7 +225,7 @@ TEST(PageLifecycleUnit, ThreeEntriesCreatePageWithOwnAliases) {
     ASSERT_EQ(result.pagesCreated, 1);
     ASSERT_EQ(result.createdTitles.size(), 1);
     EXPECT_EQ(result.createdTitles.first(), "Лиса");
-    EXPECT_EQ(result.requests, 4);   // three extractions + one draft
+    EXPECT_EQ(result.requests, 5);   // three extractions + one draft + one about-subject check
 
     auto pages = f.diary.pages().list();
     ASSERT_EQ(pages.size(), 1);
@@ -453,6 +475,187 @@ TEST(PageLifecycleUnit, CollidingDraftTitleIsRejected) {
     // the group stays with a failure count and is retried on a later pass
     ASSERT_EQ(state.names.size(), 1);
     EXPECT_EQ(state.names.at("незнакомец").draftFailures, 1);
+}
+
+// ---------------------------------------------------------------- the about-subject checks
+
+TEST(PageLifecycleUnit, MechanicalCheckRejectsAForeignSubject) {
+    const AVector<Pages::Page> others = {
+      Pages::Page { .title = "Белка", .aliases = AStringVector { "Белочка" }, .note = "Воровала корм с балкона." },
+    };
+
+    // four occurrences of another page's name: rejected even though the subject is around
+    auto reason = page_lifecycle::aboutRejectReason(
+      "Я гуляла с Белкой в парке. Белка собирала орехи. Потом Белка убежала, и Белка вернулась.", { "Лиса" },
+      others);
+    ASSERT_TRUE(reason.hasValue());
+
+    // a single foreign mention outweighs the subject that is never named (the draft says «он» elsewhere)
+    reason = page_lifecycle::aboutRejectReason("Он написал мне первым, а Белка подтвердила.", { "Незнакомец" },
+                                               others);
+    ASSERT_TRUE(reason.hasValue());
+
+    // the check folds the way the app folds names: case means nothing
+    reason = page_lifecycle::aboutRejectReason("белочка пришла утром", { "Лиса" }, others);
+    ASSERT_TRUE(reason.hasValue());
+}
+
+TEST(PageLifecycleUnit, MechanicalCheckPassesAPronounDraft) {
+    const AVector<Pages::Page> others = {
+      Pages::Page { .title = "Белка", .note = "Воровала корм с балкона." },
+      Pages::Page { .title = "Лиса Хитрюга", .aliases = AStringVector { "FoxRunner", "Лисичка" }, .note = "ч" },
+    };
+
+    // «он» throughout: no name stands, nothing outweighs anything
+    EXPECT_FALSE(page_lifecycle::aboutRejectReason(
+      "Он написал мне первым и спросил про встречу. Он умеет исчезать. Я жду его ответа, он обещал вернуться.",
+      { "Незнакомец" }, others).hasValue());
+
+    // the subject's own name outweighs a single foreign mention (1 <= 2 and 1 <= 3)
+    EXPECT_FALSE(
+      page_lifecycle::aboutRejectReason("Лиса пришла утром. Лиса рисует. Белка смотрела. Лиса ушла.", { "Лиса" },
+                                        others).hasValue());
+}
+
+TEST(PageLifecycleUnit, MechanicalCheckIgnoresShortNames) {
+    const AVector<Pages::Page> others = {
+      Pages::Page { .title = "Як", .note = "Живёт на крыше." },   // two codepoints: too short to mean anybody
+    };
+    EXPECT_FALSE(page_lifecycle::aboutRejectReason("Як Як Як Як пришёл", { "Лиса" }, others).hasValue());
+}
+
+TEST(PageLifecycleUnit, AboutCheckAnswerParsing) {
+    const AStringVector subject = { "Незнакомец", "Незнайка" };
+    EXPECT_TRUE(page_lifecycle::aboutCheckAccepts(R"({"about": "Незнакомец"})", "Незнакомец", subject));
+    EXPECT_TRUE(page_lifecycle::aboutCheckAccepts("```json\n{\"about\": \"незнакомец\"}\n```", "Незнакомец",
+                                                  subject));   // fenced and folded: still the subject
+    EXPECT_TRUE(page_lifecycle::aboutCheckAccepts(R"({"about": "Незнайка"})", "Незнакомец", subject));  // an alias
+    EXPECT_FALSE(page_lifecycle::aboutCheckAccepts(R"({"about": "Белка"})", "Незнакомец", subject));
+    EXPECT_FALSE(page_lifecycle::aboutCheckAccepts(R"({"about": "неизвестно"})", "Незнакомец", subject));
+    EXPECT_FALSE(page_lifecycle::aboutCheckAccepts("это не json вообще ни разу", "Незнакомец", subject));
+    EXPECT_FALSE(page_lifecycle::aboutCheckAccepts(R"({"noabout": "Незнакомец"})", "Незнакомец", subject));
+    EXPECT_FALSE(page_lifecycle::aboutCheckAccepts(R"({"about": ""})", "Незнакомец", subject));
+}
+
+TEST(PageLifecycleUnit, ModelCheckRejectsOnSomeoneElse) {
+    MaintenanceJournalGuard guard("pages_lifecycle_rejected.jsonl");
+    Fixture f("pages_lifecycle_rejected_diary");
+    f.diary.pages().save(Pages::Page { .title = "Белка", .note = "Воровала корм с балкона." });
+    f.saveEntry(BASE + 0, "Незнакомец написал мне первым, странный разговор");
+    f.saveEntry(BASE + 100, "Незнакомец спросил про встречу");
+    f.saveEntry(BASE + 200, "Незнакомец пропал на неделю");
+    f.onChat = [&](const IOpenAIChat::Params& params, const IOpenAIChat::Session&) -> AString {
+        if (isDraftPrompt(params)) {
+            // no foreign name in the note: the mechanical check passes, the model check decides
+            return draftAnswer("Незнакомец", "",
+                               "Он написал мне первым и спросил про встречу, потом пропал на неделю. Я пока "
+                               "не поняла, кто это, но он явно из одного моего чата. Подожду, пока он снова "
+                               "объявится, и запишу, что он умеет исчезать.");
+        }
+        EXPECT_TRUE(isExtractionPrompt(params));
+        return R"([{"name": "Незнакомец"}])";
+    };
+    f.aboutCheckAnswer = R"({"about": "Белка"})";
+
+    const auto result = f.pass();
+
+    // a rejected draft is not a page: the only page around is the Белка one the fixture wrote
+    EXPECT_EQ(result.pagesCreated, 0);
+    const auto pages = f.diary.pages().list();
+    ASSERT_EQ(pages.size(), 1);
+    EXPECT_EQ(pages.first().title, "Белка");
+
+    auto rejected = findEvent(guard.file, "page.draft_rejected");
+    ASSERT_TRUE(rejected.hasValue());
+    EXPECT_EQ((*rejected)["title"].asString(), "Незнакомец");
+    EXPECT_EQ((*rejected)["reason"].asString(), "model-someone-else");
+    EXPECT_EQ((*rejected)["about"].asString(), "Белка");
+    EXPECT_EQ((*rejected)["what"].asString(), "the model check said: «Белка»");
+
+    const auto state = f.state();
+    ASSERT_EQ(state.names.size(), 1);
+    EXPECT_EQ(state.names.at("незнакомец").draftFailures, page_lifecycle::DRAFT_GIVE_UP_AFTER);
+    // she writes the page herself: the name went to the candidates list, with its entries
+    ASSERT_EQ(state.pending.candidates.size(), 1);
+    EXPECT_EQ(state.pending.candidates.first().name, "Незнакомец");
+    EXPECT_EQ(state.pending.candidates.first().entries.size(), 3);
+}
+
+TEST(PageLifecycleUnit, ModelCheckRejectsUnparsableAnswer) {
+    MaintenanceJournalGuard guard("pages_lifecycle_unparsable.jsonl");
+    Fixture f("pages_lifecycle_unparsable_diary");
+    f.saveEntry(BASE + 0, "Незнакомец написал мне первым, странный разговор");
+    f.saveEntry(BASE + 100, "Незнакомец спросил про встречу");
+    f.saveEntry(BASE + 200, "Незнакомец пропал на неделю");
+    f.onChat = [&](const IOpenAIChat::Params& params, const IOpenAIChat::Session&) -> AString {
+        if (isDraftPrompt(params)) {
+            return draftAnswer("Незнакомец", "",
+                               "Он написал мне первым и спросил про встречу, потом пропал на неделю. Я пока "
+                               "не поняла, кто это, но он явно из одного моего чата. Подожду, пока он снова "
+                               "объявится, и запишу, что он умеет исчезать.");
+        }
+        return R"([{"name": "Незнакомец"}])";
+    };
+    f.aboutCheckAnswer = "это не json вообще ни разу";
+
+    const auto result = f.pass();
+
+    EXPECT_EQ(result.pagesCreated, 0);
+    auto rejected = findEvent(guard.file, "page.draft_rejected");
+    ASSERT_TRUE(rejected.hasValue());
+    EXPECT_EQ((*rejected)["reason"].asString(), "model-unparsable");
+    EXPECT_FALSE(rejected->contains("about"));   // nothing to quote: the answer did not parse
+    ASSERT_EQ(f.state().pending.candidates.size(), 1);
+}
+
+TEST(PageLifecycleUnit, ModelCheckPassesOnSubject) {
+    Fixture f("pages_lifecycle_about_ok_diary");
+    f.saveEntry(BASE + 0, "Незнакомец написал мне первым, странный разговор");
+    f.saveEntry(BASE + 100, "Незнакомец спросил про встречу");
+    f.saveEntry(BASE + 200, "Незнакомец пропал на неделю");
+    f.onChat = [&](const IOpenAIChat::Params& params, const IOpenAIChat::Session&) -> AString {
+        if (isDraftPrompt(params)) {
+            return draftAnswer("Незнакомец", "",
+                               "Он написал мне первым и спросил про встречу, потом пропал на неделю. Я пока "
+                               "не поняла, кто это, но он явно из одного моего чата. Подожду, пока он снова "
+                               "объявится, и запишу, что он умеет исчезать.");
+        }
+        return R"([{"name": "Незнакомец"}])";
+    };
+    f.aboutCheckAnswer = R"({"about": "Незнакомец"})";
+
+    const auto result = f.pass();
+
+    ASSERT_EQ(result.pagesCreated, 1);
+    EXPECT_EQ(result.createdTitles.first(), "Незнакомец");
+    EXPECT_TRUE(f.state().names.empty());
+}
+
+TEST(PageLifecycleUnit, MechanicalRejectionSkipsTheModelCheck) {
+    Fixture f("pages_lifecycle_mechanical_diary");
+    f.diary.pages().save(Pages::Page { .title = "Белка", .note = "Воровала корм с балкона." });
+    f.saveEntry(BASE + 0, "Незнакомец написал мне первым, странный разговор");
+    f.saveEntry(BASE + 100, "Незнакомец спросил про встречу");
+    f.saveEntry(BASE + 200, "Незнакомец пропал на неделю");
+    f.onChat = [&](const IOpenAIChat::Params& params, const IOpenAIChat::Session&) -> AString {
+        if (isDraftPrompt(params)) {
+            // the note is about Белка, five occurrences: the mechanical check rejects it outright
+            return draftAnswer("Незнакомец", "",
+                               "Белка написала мне первой. Белка спросила про встречу. Белка пропала на "
+                               "неделю, потом Белка вернулась, и Белка снова пропала.");
+        }
+        return R"([{"name": "Незнакомец"}])";
+    };
+    f.aboutCheckAnswer = R"({"about": "Белка"})";   // what the model would have said: it must not even be asked
+
+    const auto result = f.pass();
+
+    EXPECT_EQ(result.pagesCreated, 0);
+    EXPECT_EQ(result.requests, 4);   // three extractions + one draft: no about-check request was made
+    const auto state = f.state();
+    ASSERT_EQ(state.names.size(), 1);
+    EXPECT_EQ(state.names.at("незнакомец").draftFailures, page_lifecycle::DRAFT_GIVE_UP_AFTER);
+    ASSERT_EQ(state.pending.candidates.size(), 1);
 }
 
 // ---------------------------------------------------------------- poison entries, failed requests
