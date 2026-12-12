@@ -2,13 +2,20 @@
 // entry_search: semantic (embedding + lexical) search over diary entries. Unlike #ask, it hands the
 // raw matching entries to the model as compact skimming cards, not as a sub-agent's summary.
 //
-// The digests closest to the query are listed as well: the pyramid's brief view of the matching
-// area of memory, before the raw cards.
+// The query decides what is shown, in this order: the page named by the query (the note and its links
+// only — the newest-first attached list is #page_read's answer to "what is new about this person"),
+// the digests closest to the query, the cards best first (a card carries page="…" naming the shown
+// pages it is attached to), and then, per matched page, its remaining attached entries from the pool,
+// best first. Nothing in this output is newest-first: newest-first surfaces whatever was written
+// last, not what answers the query.
 //
 
 #include "entry_search.h"
 
 #include <algorithm>
+
+#include <range/v3/range/conversion.hpp>
+#include <range/v3/view/take.hpp>
 
 #include "AUI/Common/AMap.h"
 #include "AUI/Common/ASet.h"
@@ -23,6 +30,15 @@ constexpr int MAX_RESULTS = 30;
 constexpr std::size_t MAX_PAGES_SHOWN = 2;
 constexpr std::size_t MAX_DIGESTS_SHOWN = 3;
 constexpr std::size_t EXCERPT_CODEPOINTS = 200;
+
+// Alex2772 (12 Dec 2026): the diary is asked for a pool larger than the visible list — the per-page
+// sections below draw the attached entries the main list did not show from it. Diary::query is a full
+// scan either way; returning 60 instead of 10 costs nothing.
+constexpr std::size_t SEARCH_POOL_SIZE = 60;
+
+// Per matched page, at most this many attached pool entries beyond the main list, best first.
+constexpr std::size_t MAX_PER_PAGE_REST = 10;
+
 constexpr auto LOG_TAG = "entry_search";
 
 /**
@@ -92,6 +108,27 @@ AFuture<AString> relatedDigests(Diary& diary, const std::valarray<double>& query
     out += "</memory_digests>";
     co_return out;
 }
+
+/**
+ * @brief One skimming card: index, id, relatedness, a `page="…"` attribute per page of `pages` the entry is
+ *        attached to, read stats and an excerpt.
+ */
+AString renderCard(int index, const Diary::EntryExAndRelatedness& hit, const AVector<Pages::Page>& pages) {
+    const auto& entry = *hit.entry;
+    AString pageAttributes;
+    for (const auto& page : pages) {
+        if (page_tools::entryAttachedToPage(entry, page)) {
+            pageAttributes += "page=\"{}\" "_format(page.title);
+        }
+    }
+    return "[{}] id={} relatedness={:.2f} {}{}| {}\n"_format(
+        index,
+        entry.id,
+        hit.relatedness,
+        std::move(pageAttributes),
+        entry_tools::readStats(entry),
+        entry_tools::excerpt(entry_tools::singleLine(entry.freeformBody), EXCERPT_CODEPOINTS));
+}
 }   // namespace
 
 OpenAITools::Tool tools::entrySearch(Diary& diary) {
@@ -101,8 +138,11 @@ OpenAITools::Tool tools::entrySearch(Diary& diary) {
                        "relatedness, read stats and a short excerpt. Use it when you want to recall whether "
                        "you know something about a person, event or topic. Follow up with #entry_read on a "
                        "promising id to open the full entry. For an exact word, name or quote use #entry_grep "
-                       "instead. When the query names a person or a chat you have a page about, the page comes "
-                       "first. The memory_digests block lists digest summaries of whole areas of your "
+                       "instead. When the query names a person or a chat you have a page about, the page's note "
+                       "comes first (its links included), and a card that belongs to such a page carries "
+                       "page=\"...\" naming it; after the card list every matched page adds its remaining "
+                       "entries, best-matching first - the newest-first list of a page's entries is #page_read. "
+                       "The memory_digests block lists digest summaries of whole areas of your "
                        "memory that match the query: they are the briefest way in - open one with #digest_read, "
                        "then dig into its sources with #entry_read.",
         .parameters =
@@ -119,10 +159,14 @@ OpenAITools::Tool tools::entrySearch(Diary& diary) {
             const int maxResults = entry_tools::parseLimit(ctx.args["max_results"], DEFAULT_MAX_RESULTS, MAX_RESULTS);
 
             // a page is the distilled knowledge about whoever the query names: it comes before the raw cards,
-            // so one search is enough even if the model never learns about #page_find
+            // so one search is enough even if the model never learns about #page_find. The page comes without
+            // its attached-entries block: newest first, that block spends up to 30 lines on whatever was
+            // written last before the first card that actually answers the query — it is #page_read's answer
+            // to "what is new about this person", not this tool's.
+            const auto pages = page_tools::pagesNamedBy(diary.pages().list(), query, MAX_PAGES_SHOWN);
             AString out;
-            for (const auto& page : page_tools::pagesNamedBy(diary.pages().list(), query, MAX_PAGES_SHOWN)) {
-                out += page_tools::renderPageFull(diary, page) + "\n";
+            for (const auto& page : pages) {
+                out += page_tools::renderPageHead(diary, page) + "\n";
             }
 
             // the query is embedded once and the same vector drives both the entry ranking and the digest section:
@@ -131,30 +175,63 @@ OpenAITools::Tool tools::entrySearch(Diary& diary) {
 
             // search only skims; it must not bump usageCount/lastUsed. The counter is bumped by
             // #entry_read when the character actually opens the entry.
-            auto found = co_await diary.query(query, queryEmbedding,
-                                              {.maxEntryCount = static_cast<std::size_t>(maxResults)});
+            const auto pool = co_await diary.query(
+              query, queryEmbedding, {.maxEntryCount = std::max<std::size_t>(maxResults, SEARCH_POOL_SIZE)});
 
-            out += co_await relatedDigests(diary, queryEmbedding, found);
+            // the cards the model actually sees (the digest section judges its coverage by them)
+            const auto visible =
+              pool | ranges::view::take(maxResults) | ranges::to<AVector<Diary::EntryExAndRelatedness>>;
 
-            if (found.empty()) {
+            out += co_await relatedDigests(diary, queryEmbedding, visible);
+
+            if (pool.empty()) {
                 if (!out.empty()) {
                     co_return out;
                 }
                 co_return "No diary entries were found for \"{}\". If you look for an exact word or name, try #entry_grep."_format(query);
             }
 
-            out += "<diary_search shown=\"{}\">\n"_format(found.size());
+            out += "<diary_search shown=\"{}\">\n"_format(visible.size());
             int index = 1;
-            for (const auto& hit : found) {
-                const auto& entry = *hit.entry;
-                out += "[{}] id={} relatedness={:.2f} {} | {}\n"_format(
-                    index++,
-                    entry.id,
-                    hit.relatedness,
-                    entry_tools::readStats(entry),
-                    entry_tools::excerpt(entry_tools::singleLine(entry.freeformBody), EXCERPT_CODEPOINTS));
+            ASet<AString> shownIds;
+            for (const auto& hit : visible) {
+                out += renderCard(index++, hit, pages);
+                shownIds << hit.entry->id;
             }
             out += "</diary_search>";
+
+            // per matched page: the attached entries the main list did not show, best first (the pool keeps
+            // its relatedness order). A page with nothing more to show prints nothing.
+            for (const auto& page : pages) {
+                AVector<const Diary::EntryExAndRelatedness*> rest;
+                for (std::size_t i = visible.size(); i < pool.size() && rest.size() < MAX_PER_PAGE_REST; ++i) {
+                    const auto& hit = pool[i];
+                    if (shownIds.contains(hit.entry->id)) {
+                        continue;   // already on the screen, in the main list or an earlier page's section
+                    }
+                    if (page_tools::entryAttachedToPage(*hit.entry, page)) {
+                        rest << &hit;
+                    }
+                }
+                if (rest.empty()) {
+                    continue;
+                }
+                for (const auto* hit : rest) {
+                    shownIds << hit->entry->id;
+                }
+                const auto attachedTotal = std::count_if(diary.list().begin(), diary.list().end(),
+                                                         [&](const Diary::EntryEx& entry) {
+                                                             return page_tools::entryAttachedToPage(entry, page);
+                                                         });
+                out += "\n<page_entries page=\"{}\" attached=\"{}\" shown=\"{}\">\n"_format(
+                  page.title, attachedTotal, rest.size());
+                out += "the newest ones with #page_read; the rest by relatedness:\n";
+                int pageIndex = 1;
+                for (const auto* hit : rest) {
+                    out += renderCard(pageIndex++, *hit, {});
+                }
+                out += "</page_entries>";
+            }
             co_return out;
         },
     };

@@ -172,6 +172,33 @@ inline AOptional<Pages::Page> findPage(const Pages& pages, AStringView title) {
 }
 
 /**
+ * @brief True when the entry is attached to the page: the page's numeric id among the entry's `users`, or the body
+ *        mentions the page's title or an alias.
+ * @details
+ * The attachment rule of {@link attachedEntries}, named so that other callers share it instead of copying the
+ * predicate: #entry_search annotates its cards with the pages an entry is attached to by the very same rule.
+ */
+inline bool entryAttachedToPage(const Diary::EntryEx& entry, const Pages::Page& page) {
+    if (page.id && std::find(entry.users.begin(), entry.users.end(), *page.id) != entry.users.end()) {
+        return true;
+    }
+    const auto foldedBody = entry_tools::foldCase(entry.freeformBody);
+    const auto mentions = [&](AStringView name) {
+        const auto folded = entry_tools::foldCase(name);
+        return !folded.empty() && foldedBody.contains(folded);
+    };
+    if (mentions(page.title)) {
+        return true;
+    }
+    for (const auto& alias : page.aliases) {
+        if (mentions(alias)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
  * @brief An entry attached to a page.
  */
 struct AttachedEntry {
@@ -191,35 +218,15 @@ struct AttachedEntry {
  * with time, as unix seconds).
  */
 inline AVector<AttachedEntry> attachedEntries(const std::list<Diary::EntryEx>& entries, const Pages::Page& page) {
-    const auto foldedTitle = entry_tools::foldCase(page.title);
-    AVector<AString> foldedAliases;
-    foldedAliases.reserve(page.aliases.size());
-    for (const auto& alias : page.aliases) {
-        auto folded = entry_tools::foldCase(alias);
-        if (!folded.empty()) {
-            foldedAliases << std::move(folded);
-        }
-    }
-    auto mentions = [&](const Diary::EntryEx& entry) {
-        const auto foldedBody = entry_tools::foldCase(entry.freeformBody);
-        if (!foldedTitle.empty() && foldedBody.contains(foldedTitle)) {
-            return true;
-        }
-        for (const auto& foldedAlias : foldedAliases) {
-            if (foldedBody.contains(foldedAlias)) {
-                return true;
-            }
-        }
-        return false;
-    };
-
     AVector<AttachedEntry> result;
     for (const auto& entry : entries) {
-        const bool attachedById = page.id &&
-                                  std::find(entry.users.begin(), entry.users.end(), *page.id) != entry.users.end();
-        if (attachedById || mentions(entry)) {
-            result << AttachedEntry { .entry = &entry, .byId = attachedById };
+        if (!entryAttachedToPage(entry, page)) {
+            continue;
         }
+        result << AttachedEntry {
+            .entry = &entry,
+            .byId = page.id && std::find(entry.users.begin(), entry.users.end(), *page.id) != entry.users.end(),
+        };
     }
     std::stable_sort(result.begin(), result.end(), [](const AttachedEntry& a, const AttachedEntry& b) {
         // by id first, then by mention; newest first (larger id = newer) within each group
@@ -603,10 +610,15 @@ inline AString linkifyPageOwnNote(AStringView note,
 }
 
 /**
- * @brief The full page output of #page_read (also returned by #page_find on an exactly one match): the note
- * verbatim, the resolved [[links]], and the attached entries as compact cards.
+ * @brief The page and its resolved outgoing `[[links]]`: the head of {@link renderPageFull}, without the attached
+ *        entries.
+ * @details
+ * #entry_search prints this head only: the cards below it already answer the query, and the newest-first attached
+ * list (up to 30 lines of whatever was written last) would push those cards out of sight before the first one that
+ * matters. The attached list is {@link renderPageFull}'s business (#page_read): there "what is new about this
+ * person" is exactly the question.
  */
-inline AString renderPageFull(Diary& diary, const Pages::Page& page) {
+inline AString renderPageHead(Diary& diary, const Pages::Page& page) {
     AString out = "<page title=\"{}\""_format(page.title);
     if (page.id) {
         out += " id=\"{}\""_format(*page.id);
@@ -627,6 +639,15 @@ inline AString renderPageFull(Diary& diary, const Pages::Page& page) {
             }
         }
     }
+    return out;
+}
+
+/**
+ * @brief The full page output of #page_read (also returned by #page_find on an exactly one match): the note
+ * verbatim, the resolved [[links]], and the attached entries as compact cards.
+ */
+inline AString renderPageFull(Diary& diary, const Pages::Page& page) {
+    AString out = renderPageHead(diary, page);
 
     const auto attached = attachedEntries(diary.list(), page);
     if (!attached.empty()) {

@@ -28,12 +28,17 @@ APath makeDiaryDir(AStringView name) {
     return dir;
 }
 
-void saveEntry(Diary& diary, AString id, AString body, std::valarray<double> embedding = {}) {
+void saveEntry(Diary& diary,
+               AString id,
+               AString body,
+               std::valarray<double> embedding = {},
+               AVector<std::int64_t> users = {}) {
     diary.save(Diary::EntryEx {
       .id = std::move(id),
       .metadata = {
         .embedding = std::move(embedding),
       },
+      .users = std::move(users),
       .freeformBody = std::move(body),
     });
 }
@@ -65,6 +70,19 @@ int countOccurrences(AStringView haystack, AStringView needle) {
         ++count;
     }
     return count;
+}
+
+/**
+ * @brief The whole line carrying `needle`, for per-card assertions.
+ */
+AString lineAround(AStringView haystack, AStringView needle) {
+    auto pos = haystack.find(needle);
+    EXPECT_NE(pos, AStringView::NPOS) << "no line carrying " << needle << " in:\n" << haystack;
+    if (pos == AStringView::NPOS) {
+        return {};
+    }
+    auto end = haystack.find('\n', pos);
+    return AString(haystack.substr(pos, end - pos));
 }
 }   // namespace
 
@@ -440,4 +458,231 @@ TEST(EntrySearchTest, QueryIsEmbeddedExactlyOncePerSearch) {
     EXPECT_TRUE(second.contains("<memory_digests shown=\"1\">")) << "result = " << second;
     EXPECT_EQ(queryEmbeds, 2);
     EXPECT_EQ(digestEmbeds, 1);
+}
+
+// =====================================================================
+// Pages: the query decides what is shown — the page head (note + links,
+// no attached block), then annotated cards, then per page the rest.
+// =====================================================================
+
+TEST(EntrySearchTest, PageCardComesWithoutAttachedEntriesBlock) {
+    auto openAI = _new<OpenAIMock>();
+    auto diaryDir = makeDiaryDir("entry_search_pages_diary");
+    Diary diary({.diaryDir = diaryDir, .openAI = openAI});
+
+    // two entries a page_read would print as attached (they mention the page title)
+    saveEntry(diary, "1739000001", "Лиса опять кормила хорька соседей", std::valarray<double> { 1.0, 0.0, 0.0 });
+    saveEntry(diary, "1739000002", "Лиса вывесила объявление о ремонте", std::valarray<double> { 1.0, 0.2, 0.0 });
+    diary.pages().save(Pages::Page { .title = "Лиса", .id = 123456789, .note = "Соседка сверху. См. [[Белка]]." });
+
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).WillRepeatedly([](auto&&...) {
+        return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0, 0.0 });
+    });
+
+    auto tool = tools::entrySearch(diary);
+    OpenAITools tools {};
+
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
+                                                                            {"query", "Лиса"},
+                                                                            {"max_results", AJson()},
+                                                                          })));
+
+    // the page head: the note and the resolved links
+    EXPECT_TRUE(result.startsWith("<page title=\"Лиса\" id=\"123456789\"")) << "result = " << result;
+    EXPECT_TRUE(result.contains("Соседка сверху.")) << "result = " << result;
+    EXPECT_TRUE(result.contains("[[Белка]] -> stub")) << "result = " << result;
+
+    // the newest-first attached block belongs to #page_read; entry_search does not print it
+    EXPECT_FALSE(result.contains("<entries_attached")) << "result = " << result;
+    EXPECT_LT(result.find("</page>"), result.find("<diary_search")) << "result = " << result;
+
+    // the cards themselves are the answer to the query
+    EXPECT_TRUE(result.contains("id=1739000001")) << "result = " << result;
+    EXPECT_TRUE(result.contains("id=1739000002")) << "result = " << result;
+}
+
+TEST(EntrySearchTest, CardsAreAnnotatedWithTheirPage) {
+    auto openAI = _new<OpenAIMock>();
+    auto diaryDir = makeDiaryDir("entry_search_annotation_diary");
+    Diary diary({.diaryDir = diaryDir, .openAI = openAI});
+
+    diary.pages().save(Pages::Page { .title = "Лиса", .id = 123456789,
+                                     .aliases = AStringVector { "Пётр Смирнов", "FoxRunner" },
+                                     .note = "Соседка сверху." });
+
+    // attached by the validated users id, by an alias mention, and by the title mention
+    saveEntry(diary, "1739000003", "Пётр Смирнов попросил передать ключи", std::valarray<double> { 1.0, 0.0, 0.0 },
+              { 123456789 });
+    saveEntry(diary, "1739000002", "FoxRunner опять кормила хорька соседей", std::valarray<double> { 1.0, 0.4, 0.0 });
+    saveEntry(diary, "1739000001", "Лиса вывесила объявление о ремонте", std::valarray<double> { 1.0, 0.8, 0.0 });
+    // attached to nobody: below the relatedness bar, out of the pool entirely
+    saveEntry(diary, "1739000000", "Совершенно посторонняя запись про погоду", std::valarray<double> { 0.5, 1.0, 0.0 });
+
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).WillRepeatedly([](auto&&...) {
+        return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0, 0.0 });
+    });
+
+    auto tool = tools::entrySearch(diary);
+    OpenAITools tools {};
+
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
+                                                                            {"query", "Лиса"},
+                                                                            {"max_results", AJson()},
+                                                                          })));
+
+    EXPECT_TRUE(lineAround(result, "id=1739000003").contains("page=\"Лиса\"")) << "result = " << result;
+    EXPECT_TRUE(lineAround(result, "id=1739000002").contains("page=\"Лиса\"")) << "result = " << result;
+    EXPECT_TRUE(lineAround(result, "id=1739000001").contains("page=\"Лиса\"")) << "result = " << result;
+
+    // the entry attached to nobody is not in the pool, so it is not printed at all
+    EXPECT_FALSE(result.contains("id=1739000000")) << "result = " << result;
+
+    // everything is already in the main list: no per-page section
+    EXPECT_FALSE(result.contains("<page_entries")) << "result = " << result;
+}
+
+TEST(EntrySearchTest, CardAttachedToTwoPagesNamesBoth) {
+    auto openAI = _new<OpenAIMock>();
+    auto diaryDir = makeDiaryDir("entry_search_two_pages_diary");
+    Diary diary({.diaryDir = diaryDir, .openAI = openAI});
+
+    // the person and the chat she haunts: the query names both pages
+    diary.pages().save(Pages::Page { .title = "Лиса", .id = 123456789,
+                                     .aliases = AStringVector { "Пётр Смирнов", "FoxRunner" },
+                                     .note = "Соседка сверху." });
+    diary.pages().save(Pages::Page { .title = "Лиса Хитрюга", .id = 987654321, .note = "Чат, где она шалит." });
+
+    saveEntry(diary, "1739000001", "Пётр Смирнов закинул в чат стикерпак", std::valarray<double> { 1.0, 0.0, 0.0 },
+              { 123456789, 987654321 });
+
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).WillRepeatedly([](auto&&...) {
+        return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0, 0.0 });
+    });
+
+    auto tool = tools::entrySearch(diary);
+    OpenAITools tools {};
+
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
+                                                                            {"query", "Лиса"},
+                                                                            {"max_results", AJson()},
+                                                                          })));
+
+    EXPECT_TRUE(result.contains("<page title=\"Лиса\"")) << "result = " << result;
+    EXPECT_TRUE(result.contains("<page title=\"Лиса Хитрюга\"")) << "result = " << result;
+
+    const auto cardLine = lineAround(result, "id=1739000001");
+    EXPECT_NE(cardLine.find("page=\"Лиса\""), AString::NPOS) << "result = " << result;
+    EXPECT_NE(cardLine.find("page=\"Лиса Хитрюга\""), AString::NPOS) << "result = " << result;
+
+    // the card is in the main list, so neither page has anything left for a per-page section
+    EXPECT_FALSE(result.contains("<page_entries")) << "result = " << result;
+}
+
+TEST(EntrySearchTest, PerPageBlockListsTheRestByRelevanceCappedAtTen) {
+    auto openAI = _new<OpenAIMock>();
+    auto diaryDir = makeDiaryDir("entry_search_per_page_diary");
+    Diary diary({.diaryDir = diaryDir, .openAI = openAI});
+
+    diary.pages().save(Pages::Page { .title = "Лиса", .id = 123456789, .note = "Соседка сверху." });
+
+    // thirteen entries attached to the page, each strictly less related than the previous one
+    for (int i = 0; i < 13; ++i) {
+        saveEntry(diary, "{}"_format(1739000000 + i), "Запись про соседку номер {}"_format(i),
+                  std::valarray<double> { 1.0, 0.05 * i, 0.0 }, { 123456789 });
+    }
+
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).WillRepeatedly([](auto&&...) {
+        return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0, 0.0 });
+    });
+
+    auto tool = tools::entrySearch(diary);
+    OpenAITools tools {};
+
+    // max_results=2: the main list holds the two best, the per-page section draws from the pool beyond it
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
+                                                                            {"query", "Лиса"},
+                                                                            {"max_results", 2},
+                                                                          })));
+
+    EXPECT_TRUE(result.contains("<diary_search shown=\"2\">")) << "result = " << result;
+    EXPECT_TRUE(lineAround(result, "id=1739000000").contains("relatedness=")) << "result = " << result;
+    EXPECT_LT(result.find("id=1739000000"), result.find("</diary_search>")) << "result = " << result;
+    EXPECT_LT(result.find("id=1739000001"), result.find("</diary_search>")) << "result = " << result;
+
+    // the section header: the page, how many entries are attached in total, and that #page_read shows the newest
+    EXPECT_TRUE(result.contains("<page_entries page=\"Лиса\" attached=\"13\" shown=\"10\">")) << "result = " << result;
+    EXPECT_TRUE(result.contains("the newest ones with #page_read")) << "result = " << result;
+
+    // the rest by relevance: the next ten of the pool, best first, capped at ten
+    EXPECT_LT(result.find("</diary_search>"), result.find("id=1739000002")) << "result = " << result;
+    EXPECT_LT(result.find("id=1739000002"), result.find("id=1739000003")) << "result = " << result;
+    EXPECT_LT(result.find("id=1739000003"), result.find("id=1739000004")) << "result = " << result;
+    // the section's cards carry no page annotation: they sit under the page's header
+    EXPECT_EQ(lineAround(result, "id=1739000002").find("page="), AString::NPOS) << "result = " << result;
+
+    // two attached entries did not fit beyond the cap: i=2..11 are shown, i=12 is not
+    EXPECT_EQ(countOccurrences(result, "id=17390000"), 12) << "result = " << result;
+    EXPECT_FALSE(result.contains("id=1739000012")) << "result = " << result;
+    EXPECT_TRUE(result.contains("id=1739000011")) << "result = " << result;
+}
+
+TEST(EntrySearchTest, PageWithNothingBeyondTheMainListPrintsNoBlock) {
+    auto openAI = _new<OpenAIMock>();
+    auto diaryDir = makeDiaryDir("entry_search_no_rest_diary");
+    Diary diary({.diaryDir = diaryDir, .openAI = openAI});
+
+    // two pages the query names: one has its only attached entry in the main list, the other has none at all
+    diary.pages().save(Pages::Page { .title = "Лиса", .id = 123456789, .note = "Соседка сверху." });
+    diary.pages().save(Pages::Page { .title = "Незнакомец", .note = "Пока не представился." });
+
+    saveEntry(diary, "1739000001", "Лиса попросила передать ключи", std::valarray<double> { 1.0, 0.0, 0.0 },
+              { 123456789 });
+    saveEntry(diary, "1739000000", "Совершенно посторонняя запись про погоду", std::valarray<double> { 1.0, 1.0, 0.0 });
+
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).WillRepeatedly([](auto&&...) {
+        return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0, 0.0 });
+    });
+
+    auto tool = tools::entrySearch(diary);
+    OpenAITools tools {};
+
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
+                                                                            {"query", "Лиса и Незнакомец"},
+                                                                            {"max_results", AJson()},
+                                                                          })));
+
+    EXPECT_TRUE(result.contains("<page title=\"Лиса\"")) << "result = " << result;
+    EXPECT_TRUE(result.contains("<page title=\"Незнакомец\"")) << "result = " << result;
+    EXPECT_FALSE(result.contains("<page_entries")) << "result = " << result;
+    EXPECT_TRUE(result.contains("<diary_search shown=\"2\">")) << "result = " << result;
+}
+
+TEST(EntrySearchTest, NoPageMatchedKeepsTheOldShape) {
+    auto openAI = _new<OpenAIMock>();
+    auto diaryDir = makeDiaryDir("entry_search_no_page_diary");
+    Diary diary({.diaryDir = diaryDir, .openAI = openAI});
+
+    // a page exists, but the query does not name it
+    diary.pages().save(Pages::Page { .title = "Незнакомец", .note = "Пока не представился." });
+
+    saveEntry(diary, "1738000001", "Anna went to the gym with Lara", std::valarray<double> { 1.0, 0.0, 0.0 });
+    saveEntry(diary, "1738000002", "Anna likes the park near the gym", std::valarray<double> { 1.0, 0.4, 0.0 });
+
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).WillRepeatedly([](auto&&...) {
+        return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0, 0.0 });
+    });
+
+    auto tool = tools::entrySearch(diary);
+    OpenAITools tools {};
+
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
+                                                                            {"query", "Anna gym"},
+                                                                            {"max_results", AJson()},
+                                                                          })));
+
+    // no page, no annotation, no per-page sections: the cards read exactly as before the change
+    EXPECT_FALSE(result.contains("<page")) << "result = " << result;
+    EXPECT_FALSE(result.contains("page=\"")) << "result = " << result;
+    EXPECT_TRUE(result.contains("<diary_search shown=\"2\">")) << "result = " << result;
+    EXPECT_TRUE(lineAround(result, "id=1738000001").contains("relatedness=")) << "result = " << result;
 }
