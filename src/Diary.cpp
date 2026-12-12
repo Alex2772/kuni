@@ -15,6 +15,7 @@
 #include "IOpenAIChat.h"
 #include "util/cosine_similarity.h"
 #include "util/diary_piece.h"
+#include "util/file_mtime.h"
 #include "util/fold_case.h"
 #include "util/frontmatter.h"
 #include "util/stop_words.h"
@@ -363,11 +364,13 @@ void Diary::save(const EntryEx& entry) {
     const auto fileName = entry.fileName.empty() ? fileNameFor(entry.id, entry.freeformBody) : entry.fileName;
     ALOG_TRACE(LOG_TAG) << "Diary::save(EntryEx): " << entry.id << " -> " << fileName;
     if (entry.metadata.embedding.size() != 0) {
-        // the embedding lives in the sidecar store, not in the note
+        // the embedding lives in the sidecar store, not in the note; the record knows the text the vector was
+        // computed over, so a hand edit of the note invalidates it (EmbeddingStore::isCurrent)
         mEmbeddingStore.store(entry.id,
                               EmbeddingStore::Record {
                                 .wholeText = entry.metadata.embedding,
                                 .chunkEmbeddings = entry.metadata.chunkEmbeddings,
+                                .inputFingerprint = EmbeddingStore::fingerprint(embeddingInput(entry.freeformBody)),
                               });
     }
     save(Entry {
@@ -464,21 +467,24 @@ AFuture<double> Diary::entryIsRelated(const std::valarray<double>& context, Entr
     if (entry.freeformBody.empty()) {
         co_return 0.0;
     }
+    const auto input = embeddingInput(entry.freeformBody);
+    const auto inputFingerprint = EmbeddingStore::fingerprint(input);
     if (entry.metadata.embedding.size() != context.size()) {
-        if (auto stored = mEmbeddingStore.load(entry.id); stored && stored->wholeText.size() == context.size()) {
+        if (auto stored = mEmbeddingStore.load(entry.id);
+            stored && stored->wholeText.size() == context.size() &&
+            EmbeddingStore::isCurrent(*stored, inputFingerprint,
+                                      stored->inputFingerprint == 0 ? util::modifiedAt(pathTo(entry.fileStemOrId())) : 0)) {
             entry.metadata.chunkEmbeddings = std::move(stored->chunkEmbeddings);
             entry.metadata.embedding = std::move(stored->wholeText);
         }
     }
     if (entry.metadata.embedding.size() != context.size()) {
+        // no usable stored record (missing, unreadable, or computed over an older text of the note): embed now.
         // a slot of the gate bounds the number of embedding requests in flight; it is released on every path
         // (exceptions and cancelled coroutines included) by the slot's destructor
         auto slot = co_await mEmbeddingGate->acquire();
         try {
-            // the vector describes what a reader sees: the [[…]] markup stripped (util::visibleText), the same rule
-            // the save path and the digests follow — adding links never invalidates a stored vector
-            entry.metadata.embedding = co_await openAI()->embedding({ .config = config().embedding },
-                util::visibleText(entry.freeformBody).replaceAll("\t", "  "));
+            entry.metadata.embedding = co_await openAI()->embedding({ .config = config().embedding }, input);
             save(entry);
         } catch (const AException& e) {
             // the entry stays without an embedding and is retried on the next query; never fail the whole query.
@@ -493,9 +499,14 @@ AFuture<double> Diary::entryIsRelated(const std::valarray<double>& context, Entr
 }
 
 AFuture<Diary::EmbeddingAndRelatedness> Diary::embedAndRelatedness(AString id, AString text,
-                                                                   const std::valarray<double>& context) {
+                                                                   const std::valarray<double>& context,
+                                                                   APath notePath) {
     ALOG_TRACE(LOG_TAG) << "embedAndRelatedness: " << id;
-    if (auto stored = mEmbeddingStore.load(id); stored && stored->wholeText.size() == context.size()) {
+    const auto inputFingerprint = EmbeddingStore::fingerprint(text);
+    if (auto stored = mEmbeddingStore.load(id);
+        stored && stored->wholeText.size() == context.size() &&
+        EmbeddingStore::isCurrent(*stored, inputFingerprint,
+                                  stored->inputFingerprint == 0 ? util::modifiedAt(notePath) : 0)) {
         auto wholeText = std::move(stored->wholeText);
         auto task = AUI_THREADPOOL_X [&] {
             return EmbeddingAndRelatedness { .relatedness = (util::cosine_similarity(context, wholeText) + 1.0) / 2.0,
@@ -503,12 +514,13 @@ AFuture<Diary::EmbeddingAndRelatedness> Diary::embedAndRelatedness(AString id, A
         };
         co_return co_await task;
     }
+    // no usable stored record (missing, unreadable, or computed over an older text of the note): embed now.
     // a slot of the gate bounds the number of embedding requests in flight; it is released on every path
     // (exceptions and cancelled coroutines included) by the slot's destructor
     auto slot = co_await mEmbeddingGate->acquire();
     try {
         auto embedding = co_await openAI()->embedding({ .config = config().embedding }, std::move(text));
-        mEmbeddingStore.store(id, embedding);
+        mEmbeddingStore.store(id, embedding, inputFingerprint);
         auto task = AUI_THREADPOOL_X [&] {
             return EmbeddingAndRelatedness {
               .relatedness =
@@ -534,10 +546,8 @@ AFuture<Diary::EmbedMissingResult> Diary::embedMissing(AVector<AString> ids) {
         // (exceptions and cancelled coroutines included) by the slot's destructor
         auto slot = co_await mEmbeddingGate->acquire();
         try {
-            // the vector describes what a reader sees: the [[…]] markup stripped (util::visibleText), the same rule
-            // the save path and the digests follow — adding links never invalidates a stored vector
             it->metadata.embedding = co_await openAI()->embedding({ .config = config().embedding },
-                util::visibleText(it->freeformBody).replaceAll("\t", "  "));
+                                                                   embeddingInput(it->freeformBody));
             save(*it);
             co_return true;
         } catch (const AException& e) {
@@ -556,8 +566,12 @@ AFuture<Diary::EmbedMissingResult> Diary::embedMissing(AVector<AString> ids) {
             ++result.failed;
             continue;
         }
-        if (mEmbeddingStore.load(id)) {
-            // the entry has a sidecar record already: a request would be wasted
+        if (auto stored = mEmbeddingStore.load(id);
+            stored && EmbeddingStore::isCurrent(*stored, EmbeddingStore::fingerprint(embeddingInput(it->freeformBody)),
+                                                stored->inputFingerprint == 0
+                                                  ? util::modifiedAt(pathTo(it->fileStemOrId()))
+                                                  : 0)) {
+            // the entry has a sidecar record that is current for its text: a request would be wasted
             ++result.embedded;
             continue;
         }
@@ -627,6 +641,13 @@ AString Diary::titleFromBody(AStringView body) {
         pos = eol + 1;
     }
     return {};
+}
+
+AString Diary::embeddingInput(AStringView freeformBody) {
+    // the vector describes what a reader sees: the [[…]] markup stripped, the same rule the save path and the
+    // digests follow — adding links never invalidates a stored vector. The tab widening is what the embedding
+    // requests have always carried.
+    return util::visibleText(freeformBody).replaceAll("\t", "  ");
 }
 
 AString Diary::sanitizeFileName(AStringView name) {
@@ -768,7 +789,14 @@ Diary::MigrationResult Diary::diaryMigrate(const APath& diaryDir, const AOptiona
         const auto target = diaryDir / "{}.md"_format(newStem);
         auto writeMigrated = [&](const APath& destination) {
             if (entry.metadata.embedding.size() != 0) {
-                store.store(entry.id, entry.metadata.embedding);
+                // the record is born knowing its input: the migrated text (the vector itself was computed over the
+                // legacy text, which a hand edit may have changed before the migration — nothing on a legacy note
+                // dates the vector, so that case stays undetectable, as it always was)
+                store.store(entry.id,
+                            EmbeddingStore::Record {
+                              .wholeText = entry.metadata.embedding,
+                              .inputFingerprint = EmbeddingStore::fingerprint(embeddingInput(entry.freeformBody)),
+                            });
             }
             AFileOutputStream(destination) << serializeEntry(entry);
         };
@@ -791,5 +819,45 @@ Diary::MigrationResult Diary::diaryMigrate(const APath& diaryDir, const AOptiona
     const auto verb = dryRun ? "would migrate " : "migrated ";
     ALogger::info(LOG_TAG) << "diaryMigrate: " << verb << result.migrated << " entries, cleaned "
                            << result.cleanedEntryIds.size() << " of leaked tool-call markup";
+    if (!dryRun) {
+        // the records an older binary wrote say nothing about their input: adopt the unchanged ones without a
+        // single embedding request, leave the rest for the first query
+        result.stampedRecords = stampRecordsMissingFingerprint(diaryDir, store);
+    }
     return result;
+}
+
+int Diary::stampRecordsMissingFingerprint(const APath& diaryDir, EmbeddingStore& store) {
+    int stamped = 0;
+    auto stamp = [&](AStringView id, AStringView input, const APath& noteFile) {
+        auto stored = store.load(id);
+        if (!stored || stored->inputFingerprint != 0) {
+            return;
+        }
+        if (!EmbeddingStore::isCurrent(*stored, EmbeddingStore::fingerprint(input), util::modifiedAt(noteFile))) {
+            // the note changed after its record was written: the hand edit may not be covered by the stored
+            // vector, so the record is not adopted — the next query re-embeds the note
+            ALogger::info(LOG_TAG) << "stamp: " << id
+                                   << ": the note changed after its record was written; left for the next query";
+            return;
+        }
+        stored->inputFingerprint = EmbeddingStore::fingerprint(input);
+        store.store(id, *stored);
+        ++stamped;
+    };
+
+    for (const auto& entry : parse(read(diaryDir))) {
+        stamp(entry.id, embeddingInput(entry.freeformBody), diaryDir / (entry.fileStemOrId() + ".md"));
+    }
+    // the digests share the store and the lazy path; pages are never embedded
+    Digests digests({ .diaryDir = diaryDir });
+    for (const auto& digest : digests.list()) {
+        stamp(digest.id, Digests::embeddingInput(digest.title, digest.text),
+              digests.directory() / (digest.fileName + ".md"));
+    }
+
+    if (stamped > 0) {
+        ALogger::info(LOG_TAG) << "stamp: " << stamped << " sidecar record(s) now know their input";
+    }
+    return stamped;
 }

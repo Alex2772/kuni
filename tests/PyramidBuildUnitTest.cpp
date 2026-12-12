@@ -138,14 +138,17 @@ struct Fixture {
         for (int i = 0; i < 10; ++i) {
             const auto id = "{}"_format(1'776'310'400L + i * 100);
             const bool lisa = i < 5;
+            const auto body =
+              lisa ? "Лиса гуляла по парку номер {}"_format(i) : "Белка собирала орехи номер {}"_format(i);
             diary.save(Diary::EntryEx {
               .id = id,
-              .freeformBody =
-                lisa ? "Лиса гуляла по парку номер {}"_format(i) : "Белка собирала орехи номер {}"_format(i),
+              .freeformBody = body,
             });
             if (i != withoutSidecar) {
+                // with its sidecar, as the app would have written it: the record knows its input
                 store.store(id, lisa ? std::valarray<double> { 1.0, 0.01 * (i + 1) }
-                                     : std::valarray<double> { 0.01 * (i - 4), 1.0 });
+                                     : std::valarray<double> { 0.01 * (i - 4), 1.0 },
+                            EmbeddingStore::fingerprint(Diary::embeddingInput(body)));
             }
         }
     }
@@ -636,10 +639,11 @@ TEST(PyramidBuildTest, ChangedDiaryAbortsInsteadOfMismatchedResume) {
 
     ASSERT_EQ(f.run({}).built, 2);
 
-    // a new entry arrives (with its sidecar, as the app would have written it)
+    // a new entry arrives (with its sidecar, as the app would have written it: the record knows its input)
     EmbeddingStore store(f.diaryDir / ".kuni" / "embeddings");
     f.diary.save(Diary::EntryEx { .id = "1776311400", .freeformBody = "Лиса съела ещё один орешек" });
-    store.store("1776311400", std::valarray<double> { 1.0, 0.02 });
+    store.store("1776311400", std::valarray<double> { 1.0, 0.02 },
+                EmbeddingStore::fingerprint(Diary::embeddingInput("Лиса съела ещё один орешек")));
     f.diary.reload();   // the diary cache is built lazily; the builder sees the file only after a reload
 
     EXPECT_THROW(f.run({}), AException);
@@ -1109,16 +1113,19 @@ TEST(PyramidIncrementalTest, NewEntriesContinueNumberingWithoutRewritingOldDiges
     }
     ASSERT_EQ(before.size(), 2u);
 
-    // ten new entries arrive (with sidecars, as the app would have written them): two more digests
+    // ten new entries arrive (with sidecars, as the app would have written them — fingerprints included): two
+    // more digests
     EmbeddingStore store(f.diaryDir / ".kuni" / "embeddings");
     for (int i = 0; i < 10; ++i) {
         const auto id = "{}"_format(1'776'310'400L + 10'000 + i * 100);
+        const auto body = i < 5 ? "Лиса снова гуляла по парку номер {}"_format(i)
+                                : "Белка снова собирала орехи номер {}"_format(i);
         f.diary.save(Diary::EntryEx {
           .id = id,
-          .freeformBody = i < 5 ? "Лиса снова гуляла по парку номер {}"_format(i)
-                                : "Белка снова собирала орехи номер {}"_format(i),
+          .freeformBody = body,
         });
-        store.store(id, i < 5 ? std::valarray<double> { 1.0, 0.05 } : std::valarray<double> { 0.05, 1.0 });
+        store.store(id, i < 5 ? std::valarray<double> { 1.0, 0.05 } : std::valarray<double> { 0.05, 1.0 },
+                    EmbeddingStore::fingerprint(Diary::embeddingInput(body)));
     }
     f.diary.reload();
 
@@ -1152,9 +1159,9 @@ TEST(PyramidIncrementalTest, SeedTakesNearestUncoveredNeverCovered) {
         { "1776310700", std::valarray<double> { 0.02, 0.99 } },  // far away
     };
     for (const auto& [id, vector] : entries) {
-        f.diary.save(Diary::EntryEx { .id = id,
-                                      .freeformBody = "Лиса и Белка отмечены в записи {}"_format(id) });
-        store.store(id, vector);
+        const auto body = "Лиса и Белка отмечены в записи {}"_format(id);
+        f.diary.save(Diary::EntryEx { .id = id, .freeformBody = body });
+        store.store(id, vector, EmbeddingStore::fingerprint(Diary::embeddingInput(body)));
     }
     // the note names of the two covered entries, as the diary named the files
     AStringVector coveredNoteNames;
@@ -1194,7 +1201,8 @@ TEST(PyramidIncrementalTest, LoneEntryBecomesADigestOfOneSource) {
     Fixture f("pyramid_incremental_lone_diary");
     EmbeddingStore store(f.diaryDir / ".kuni" / "embeddings");
     f.diary.save(Diary::EntryEx { .id = "1776310400", .freeformBody = "Незнакомец спросил дорогу" });
-    store.store("1776310400", std::valarray<double> { 1.0, 0.0 });
+    store.store("1776310400", std::valarray<double> { 1.0, 0.0 },
+                EmbeddingStore::fingerprint(Diary::embeddingInput("Незнакомец спросил дорогу")));
 
     EXPECT_CALL(*f.openAI, chatStreaming(testing::_, testing::_))
         .Times(1)
@@ -1290,7 +1298,9 @@ void writeUncoveredLevelOneDigests(const APath& digestsDir, EmbeddingStore& stor
     for (int i = 1; i <= count; ++i) {
         const auto id = "digest-L1-{:04}"_format(i);
         writeDigestNote(digestsDir, id, "Тема", {});
-        store.store(id, std::valarray<double> { 1.0, 0.01 * i });
+        // as the builder writes it: the record knows its input (the visible title, a newline, the text)
+        store.store(id, std::valarray<double> { 1.0, 0.01 * i },
+                    EmbeddingStore::fingerprint("Тема\n- пункт темы {}"_format(id)));
     }
 }
 
@@ -1389,15 +1399,17 @@ void saveFourGroups(Fixture& f) {
     EmbeddingStore store(f.diaryDir / ".kuni" / "embeddings");
     for (int i = 0; i < 20; ++i) {
         const auto id = "{}"_format(1'776'310'400L + i * 100);
+        const auto body = "Лиса, Белка, Незнакомец и Lara в записи номер {}"_format(i);
         f.diary.save(Diary::EntryEx {
           .id = id,
-          .freeformBody = "Лиса, Белка, Незнакомец и Lara в записи номер {}"_format(i),
+          .freeformBody = body,
         });
+        const auto fingerprint = EmbeddingStore::fingerprint(Diary::embeddingInput(body));
         switch (i / 5) {
-            case 0: store.store(id, std::valarray<double> { 1.0, 0.01 }); break;
-            case 1: store.store(id, std::valarray<double> { 0.01, 1.0 }); break;
-            case 2: store.store(id, std::valarray<double> { -1.0, 0.01 }); break;
-            case 3: store.store(id, std::valarray<double> { 0.01, -1.0 }); break;
+            case 0: store.store(id, std::valarray<double> { 1.0, 0.01 }, fingerprint); break;
+            case 1: store.store(id, std::valarray<double> { 0.01, 1.0 }, fingerprint); break;
+            case 2: store.store(id, std::valarray<double> { -1.0, 0.01 }, fingerprint); break;
+            case 3: store.store(id, std::valarray<double> { 0.01, -1.0 }, fingerprint); break;
             default: break;
         }
     }
@@ -1478,13 +1490,15 @@ void saveTwoGroupsOfSix(Fixture& f) {
     for (int i = 0; i < 12; ++i) {
         const auto id = "{}"_format(1'776'310'400L + i * 100);
         const bool lisa = i < 6;
+        const auto body =
+          lisa ? "Лиса гуляла по парку номер {}"_format(i) : "Белка собирала орехи номер {}"_format(i);
         f.diary.save(Diary::EntryEx {
           .id = id,
-          .freeformBody =
-            lisa ? "Лиса гуляла по парку номер {}"_format(i) : "Белка собирала орехи номер {}"_format(i),
+          .freeformBody = body,
         });
         store.store(id, lisa ? std::valarray<double> { 1.0, 0.01 * (i + 1) }
-                             : std::valarray<double> { 0.01 * (i - 5), 1.0 });
+                             : std::valarray<double> { 0.01 * (i - 5), 1.0 },
+                    EmbeddingStore::fingerprint(Diary::embeddingInput(body)));
     }
 }
 

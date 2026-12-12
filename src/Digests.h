@@ -156,6 +156,19 @@ public:
     }
 
     /**
+     * @brief The exact text a digest's whole-text embedding is computed over: the visible title, a newline, the
+     *       visible text ({@link util::visibleText}, the `[[…]]` markup stripped).
+     * @details
+     * The one definition shared by the search ({@link related}), the pyramid builder (which stamps the sidecar
+     * record with its fingerprint) and the digest part of the migration's stamping step: the fingerprint of this
+     * string is what makes a stored digest vector invalidatable by a hand edit of the note, and adding `[[links]]`
+     * does not invalidate it. The title and the text are trimmed first — the parsed note always carries them
+     * trimmed, and the builder's in-memory copies may not.
+     */
+    [[nodiscard]]
+    static AString embeddingInput(AStringView title, AStringView text);
+
+    /**
      * @brief True when the line is a heading naming the Sources section (`## Sources`) — the convention the builder
      *       writes the sources of a digest under. Also used by `kuni diary-linkify`, which must leave that section
      *       untouched.
@@ -327,6 +340,19 @@ private:
     static constexpr auto CACHE_TTL = std::chrono::seconds { 60 };
 
     /**
+     * @brief A digest embedding held in memory together with the fingerprint of the input it was computed over.
+     */
+    struct CachedEmbedding {
+        std::valarray<double> vector;
+
+        /**
+         * @brief {@link EmbeddingStore::fingerprint} of the embedding input ({@link embeddingInput}) the vector
+         *       was computed over.
+         */
+        std::uint64_t fingerprint = 0;
+    };
+
+    /**
      * @brief The mutable state of the cache, guarded by its own mutex which is never held across a co_await.
      * @details
      * Lives behind a shared pointer: a copied Diary is a real thing (#ask runs on a copy), and the copies serve one
@@ -357,10 +383,12 @@ private:
         /**
          * @brief Embeddings of the digests obtained from the sidecar store or lazily, by id.
          * @details
-         * Survives listing refreshes: it is keyed by the digest id, which a refresh does not touch. A vector is used
-         * only when its dimension matches the query vector.
+         * Survives listing refreshes: it is keyed by the digest id, which a refresh does not touch. A vector is
+         * used only when its dimension matches the query vector and its fingerprint matches the digest's current
+         * embedding input (see {@link EmbeddingStore}): a hand-edited digest re-read after the TTL is re-embedded,
+         * not scored by its old vector.
          */
-        AMap<AString, std::valarray<double>> embeddings;
+        AMap<AString, CachedEmbedding> embeddings;
 
         std::mutex mutex;
 
@@ -382,24 +410,28 @@ private:
     [[nodiscard]] AVector<Digest> readListing() const;
 
     /**
-     * @brief The cached embedding of the digest, when it has the requested dimension.
+     * @brief The cached embedding of the digest, when it has the requested dimension and was computed over the
+     *       same input (the fingerprints match).
      */
-    [[nodiscard]] AOptional<std::valarray<double>> cachedEmbedding(AStringView id, std::size_t dimension) const;
+    [[nodiscard]] AOptional<std::valarray<double>> cachedEmbedding(AStringView id, std::size_t dimension,
+                                                                   std::uint64_t inputFingerprint) const;
 
     /**
      * @brief Puts a freshly obtained embedding into the cache.
      */
-    void cacheEmbedding(AStringView id, std::valarray<double> embedding) const;
+    void cacheEmbedding(AStringView id, std::valarray<double> embedding, std::uint64_t inputFingerprint) const;
 
     /**
      * @brief Relatedness of one digest to the query vector, through the cache when possible.
      * @details
-     * A cached vector of matching dimension is scored right away; otherwise the lazy embedding path runs and the
-     * vector it produced is remembered for the next call. `id` and `embeddingText` are taken by value so that the
-     * coroutine owns them across its suspensions.
+     * A cached vector of matching dimension and fingerprint is scored right away; otherwise the lazy embedding
+     * path runs and the vector it produced is remembered for the next call. A sidecar record computed over an
+     * older text of the note (its fingerprint differs) is treated as absent, so the note is embedded again — the
+     * record the note has now is stored with the fingerprint of its current text. `id` and `embeddingText` are
+     * taken by value so that the coroutine owns them across its suspensions.
      */
     AFuture<double> relatednessOf(Diary& diary, AString id, AString embeddingText,
-                                  const std::valarray<double>& queryVector) const;
+                                  const std::valarray<double>& queryVector, APath notePath) const;
 
     /**
      * @brief Parses a digest file read from the vault. Tolerant: a frontmatter added by hand in Obsidian is

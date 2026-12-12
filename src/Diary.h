@@ -287,6 +287,17 @@ public:
     static AString titleFromBody(AStringView body);
 
     /**
+     * @brief The exact text an entry's whole-text embedding is computed over: the visible text ({@link
+     *        util::visibleText}, the `[[…]]` markup stripped) with tabs widened to two spaces.
+     * @details
+     * The one definition shared by the lazy embedding path ({@link entryIsRelated}), {@link embedMissing} and the
+     * save path: the sidecar record's fingerprint (see {@link EmbeddingStore}) is taken over this string, so a
+     * hand edit of the note that changes what a reader sees invalidates the stored vector, and adding `[[links]]`
+     * does not.
+     */
+    static AString embeddingInput(AStringView freeformBody);
+
+    /**
      * @brief Makes the given string safe to use as a part of a file name.
      */
     static AString sanitizeFileName(AStringView name);
@@ -355,14 +366,20 @@ public:
      * @details
      * Used by the digest cache: the digests keep their vectors in the same {@link EmbeddingStore} sidecar as the
      * entries, under the digest's own id (entry ids are digits, so there is no clash). When there is no usable
-     * stored vector (the builder did not write a sidecar; or it was made by another embedding model), the text
-     * is embedded now and stored: one embedding request per artifact over the whole lifetime of the cache. The
-     * relatedness is on the same scale as {@link query} uses, `(cosine + 1) / 2`. When the embedding cannot be
-     * generated right now, the relatedness is 0 (with an empty embedding) and it is retried on the next call,
-     * never failing the caller.
+     * stored vector (the builder did not write a sidecar; it was made by another embedding model; or it was
+     * computed over an older text of the note — the record's fingerprint, see {@link EmbeddingStore}, no longer
+     * matches), the text is embedded now and stored: one embedding request per artifact over the lifetime of one
+     * version of its text. The relatedness is on the same scale as {@link query} uses, `(cosine + 1) / 2`. When
+     * the embedding cannot be generated right now, the relatedness is 0 (with an empty embedding) and it is
+     * retried on the next call, never failing the caller.
+     *
+     * @param notePath the note file the artifact was parsed from; drives the validity rule of the old-format
+     *                 records (which say nothing about their input) — a fingerprintless record of a note newer
+     *                 than the record itself is treated as absent. May be empty when the note file is unknown.
      */
     AFuture<EmbeddingAndRelatedness> embedAndRelatedness(AString id, AString text,
-                                                         const std::valarray<double>& context);
+                                                         const std::valarray<double>& context,
+                                                         APath notePath = {});
 
     /**
      * @brief The result of {@link diaryMigrate}.
@@ -380,22 +397,35 @@ public:
          *        do it lazily.
          */
         AVector<AString> cleanedEntryIds;
+
+        /**
+         * @brief Sidecar records of the old format (no input fingerprint) that were stamped with the fingerprint of
+         *        their note's current text, keeping the stored vector — the adoption of the pre-fingerprint records
+         *        without a single embedding request. Records whose note changed after the record was written are
+         *        not adopted (a hand edit may not be covered by the stored vector); they stay fingerprintless and
+         *        are re-embedded by the first query that touches them. A dry run stamps nothing.
+         */
+        int stampedRecords = 0;
     };
 
     /**
      * @brief Converts a legacy diary directory (`<unix-seconds>.md` files with one-line JSON headers) in place.
      * @details
-     * Each legacy entry gets the block-YAML header, its embedding moved into the sidecar store, and a new name built
-     * from the title in `titlesJson` (a flat `{"<id>": "<title>"}` object), else from the first line of its body.
-     * Every file whose stem consists only of digits counts as legacy: new-format names start with a
-     * `YYYY-MM-DD HH-MM-SS` timestamp or a title, and `fileNameFor` falls back to the sanitised id for ids that are
-     * no unix seconds (13-digit ids included). Leaked tool-call markup is removed from the body first; when something
-     * was removed, the legacy embedding is discarded (it was computed over the dirty text). Idempotent and safe to
-     * re-run.
+     * Each legacy entry gets the block-YAML header, its embedding moved into the sidecar store (stamped with the
+     * fingerprint of the migrated text), and a new name built from the title in `titlesJson` (a flat
+     * `{"<id>": "<title>"}` object), else from the first line of its body. Every file whose stem consists only of
+     * digits counts as legacy: new-format names start with a `YYYY-MM-DD HH-MM-SS` timestamp or a title, and
+     * `fileNameFor` falls back to the sanitised id for ids that are no unix seconds (13-digit ids included). Leaked
+     * tool-call markup is removed from the body first; when something was removed, the legacy embedding is
+     * discarded (it was computed over the dirty text). After the conversion (never in a dry run) the records of
+     * the old format — written by an older binary, before the fingerprints existed — are adopted without any model
+     * call: the fingerprint of each note's current text is stamped into its record ({@link
+     * stampRecordsMissingFingerprint}); a record whose note changed after the record was written is left alone for
+     * the next query to re-embed. Idempotent and safe to re-run.
      *
      * @param titlesJson optional flat object mapping entry ids to titles.
      * @param dryRun print what would happen without touching the files.
-     * @return the number of migrated entries and the ids of the cleaned ones.
+     * @return the number of migrated entries, the ids of the cleaned ones, and the number of stamped records.
      */
     static MigrationResult diaryMigrate(const APath& diaryDir, const AOptional<AString>& titlesJson, bool dryRun);
 
@@ -424,10 +454,24 @@ public:
      * entries, 365 seconds). The text is embedded the same way the lazy path ({@link entryIsRelated}) does it, over
      * the same endpoint and through the same {@link EmbeddingGate}, so at most
      * {@link MAX_LAZY_EMBEDDINGS_IN_FLIGHT} requests are in flight. A failure leaves the entry without an embedding
-     * and never fails the whole run. An entry that already carries a sidecar record, or whose body is empty, is not
-     * sent to the endpoint.
+     * and never fails the whole run. An entry that already carries a sidecar record that is current for its text
+     * (the fingerprint matches; an old fingerprintless record passes while the note has not changed since the
+     * record was written), or whose body is empty, is not sent to the endpoint.
      */
     AFuture<EmbedMissingResult> embedMissing(AVector<AString> ids);
+
+    /**
+     * @brief Stamps the fingerprint of each note's current embedding input into its fingerprintless sidecar record,
+     *       keeping the stored vector: the adoption of the old-format records without a single embedding request.
+     * @details
+     * Covers the entries of the vault root and the digests — everything that goes through the lazy embedding path;
+     * pages are never embedded. A record whose note changed after the record itself was written is NOT adopted: a
+     * hand edit made before the stamp may not be covered by the stored vector, so the record stays fingerprintless
+     * and the first query that touches it re-embeds the note ({@link EmbeddingStore::isCurrent}).
+     *
+     * @return how many records were stamped.
+     */
+    static int stampRecordsMissingFingerprint(const APath& diaryDir, EmbeddingStore& store);
 
     /**
      * @brief Retrieve the cached list of extended entries.

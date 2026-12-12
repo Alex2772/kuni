@@ -339,6 +339,46 @@ TEST(DigestsUnit, LazyEmbeddingStoredOnce) {
     EXPECT_EQ(second[0].digest.id, "digest-L1-0001");
 }
 
+// A digest note edited by hand is embedded again on the next search: the sidecar record carries the fingerprint of
+// the text it was computed over, and the edited text no longer matches.
+TEST(DigestsUnit, EditedDigestIsReembedded) {
+    auto diaryDir = makeDigestsDiaryDir("digests_stale_diary");
+    writeDigest(diaryDir, "digest-L1-0001 Alpha summary", "# Alpha\nalpha text");
+
+    auto openAI = _new<OpenAIMock>();
+    int requests = 0;
+    AVector<AString> embeddedInputs;
+    ON_CALL(*openAI, embedding).WillByDefault(Invoke([&](IOpenAIChat::Params, AString input) {
+        ++requests;
+        embeddedInputs << input;
+        return AFuture<std::valarray<double>>::fromValue(std::valarray<double> { 1.0, 0.0, 0.0 });
+    }));
+
+    Diary diary({ .diaryDir = diaryDir, .openAI = openAI });
+    Digests digests({ .diaryDir = diaryDir });
+    const std::valarray<double> queryVector { 1.0, 0.0, 0.0 };
+    ASSERT_EQ(util::await_synchronously(digests.related(diary, queryVector, 10)).size(), 1);
+    EXPECT_EQ(requests, 1);
+
+    // the owner fixes the digest note by hand; a fresh reader (the cache re-reads the folder after its TTL) sees
+    // the new text
+    AFileOutputStream(diaryDir / "digests" / "digest-L1-0001 Alpha summary.md")
+        << AString("# Alpha\nalpha text, fixed by hand\n");
+
+    Digests freshDigests({ .diaryDir = diaryDir });
+    auto related = util::await_synchronously(freshDigests.related(diary, queryVector, 10));
+    ASSERT_EQ(related.size(), 1);
+
+    // exactly one more request was made, over the edited text
+    EXPECT_EQ(requests, 2);
+    ASSERT_EQ(embeddedInputs.size(), 2);
+    EXPECT_TRUE(embeddedInputs.last().contains("fixed by hand"));
+
+    // the fresh vector is reused by the following search: no further requests
+    util::await_synchronously(freshDigests.related(diary, queryVector, 10));
+    EXPECT_EQ(requests, 2);
+}
+
 TEST(DigestsUnit, RelatedRespectsMaxCount) {
     auto diaryDir = makeDigestsDiaryDir("digests_maxcount_diary");
     for (int i = 1; i <= 3; ++i) {
