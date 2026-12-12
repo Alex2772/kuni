@@ -1,0 +1,323 @@
+//
+// Tests for the page_find and page_read tools.
+//
+
+#include "tools/page_find.h"
+#include "tools/page_read.h"
+#include "tools/page_common.h"
+
+#include "OpenAIMock.h"
+#include "../common.h"
+#include "util/await_synchronously.h"
+
+#include <gmock/gmock.h>
+
+namespace {
+
+APath makePageToolsDiaryDir(AStringView name) {
+    auto dir = APath("test_data") / AString(name);
+    if (dir.isDirectoryExists()) {
+        dir.removeDirContentsRecursive();
+    } else {
+        dir.makeDirs();
+    }
+    return dir;
+}
+
+OpenAITools::Ctx ctxFor(OpenAITools& tools, AJson args) {
+    return OpenAITools::Ctx {
+      .tools = tools,
+      .args = std::move(args),
+      .temporaryContext = {},
+      .allToolCalls = {},
+    };
+}
+
+struct Fixture {
+    APath diaryDir = makePageToolsDiaryDir("page_tools_diary");
+    _<OpenAIMock> openAI = _new<OpenAIMock>();
+    Diary diary { Diary::Init { .diaryDir = diaryDir, .openAI = openAI } };
+    OpenAITools tools {};
+
+    void savePage(const Pages::Page& page) { diary.pages().save(page); }
+
+    void saveEntry(AString id, AString body, AVector<std::int64_t> users = {}) {
+        diary.save(Diary::EntryEx {
+          .id = std::move(id),
+          .users = std::move(users),
+          .freeformBody = std::move(body),
+        });
+    }
+
+    AString run(const OpenAITools::Tool& tool, AJson args) {
+        return util::await_synchronously(tool.handler(ctxFor(tools, std::move(args))));
+    }
+};
+
+}   // namespace
+
+TEST(PageFindTest, ToolMetadata) {
+    Fixture f;
+    auto tool = tools::pageFind(f.diary);
+    EXPECT_EQ(tool.name, "page_find");
+    EXPECT_FALSE(tool.description.empty());
+    EXPECT_TRUE(tool.parameters.required.contains("query"));
+    EXPECT_TRUE(tool.parameters.properties.contains("query"));
+}
+
+TEST(PageFindTest, SubstringOverTitlesAndAliasesCaseInsensitive) {
+    Fixture f;
+    f.savePage({ .title = "Лиса", .aliases = AStringVector { "Пётр Смирнов", "FoxRunner" }, .properties = { Pages::Property { .key = "id", .value = "123456789" } },
+                 .note = "Соседка сверху, любит кошек." });
+    f.savePage({ .title = "Курсы английского", .note = "Ходить по вторникам после работы." });
+
+    auto tool = tools::pageFind(f.diary);
+
+    // Cyrillic case-insensitive substring over the title
+    auto byTitle = f.run(tool, AJson::Object { { "query", "лиса" } });
+    EXPECT_TRUE(byTitle.contains("Соседка сверху")) << byTitle;
+
+    // over an alias
+    auto byAlias = f.run(tool, AJson::Object { { "query", "смирнов" } });
+    EXPECT_TRUE(byAlias.contains("Соседка сверху")) << byAlias;
+
+    // no match
+    auto none = f.run(tool, AJson::Object { { "query", "барсик" } });
+    EXPECT_TRUE(none.contains("No page found")) << none;
+}
+
+TEST(PageFindTest, WordsOfTheTitleAndAnAliasInsideAQuestion) {
+    Fixture f;
+    f.savePage({ .title = "Лиса Хитрюга", .aliases = AStringVector { "LISA-HITRYUGA", "@lisa_hit" }, .properties = { Pages::Property { .key = "id", .value = "200" } },
+                 .note = "Жена, кризисы." });
+    f.savePage({ .title = "Белка", .aliases = AStringVector { "сестра Белки" }, .note = "Старшая сестра." });
+    f.savePage({ .title = "Курсы английского", .note = "Ходить по вторникам." });
+    auto tool = tools::pageFind(f.diary);
+
+    // the words of the title, spelled with a dash instead of a space
+    auto dashed = f.run(tool, AJson::Object { { "query", "лиса-хитрюга" } });
+    EXPECT_TRUE(dashed.contains("Жена, кризисы.")) << dashed;
+
+    // an alias inside a whole question
+    auto question = f.run(tool, AJson::Object { { "query", "кто такая сестра Белки?" } });
+    EXPECT_TRUE(question.contains("Старшая сестра.")) << question;
+}
+
+TEST(PageFindTest, NumericQueryMatchesIds) {
+    Fixture f;
+    f.savePage({ .title = "Лиса", .properties = { Pages::Property { .key = "id", .value = "123456789" } }, .note = "Соседка сверху, любит кошек." });
+
+    auto tool = tools::pageFind(f.diary);
+    auto result = f.run(tool, AJson::Object { { "query", "345678" } });
+    EXPECT_TRUE(result.contains("Лиса")) << result;
+
+    auto wholeId = f.run(tool, AJson::Object { { "query", "123456789" } });
+    EXPECT_TRUE(wholeId.contains("Соседка сверху")) << wholeId;
+}
+
+TEST(PageFindTest, SingleMatchReturnsPageInFull) {
+    Fixture f;
+    f.savePage({ .title = "Лиса", .aliases = AStringVector { "Пётр Смирнов" }, .properties = { Pages::Property { .key = "id", .value = "123456789" } },
+                 .note = "Соседка сверху. См. [[Курсы английского]]." });
+    f.savePage({ .title = "Курсы английского", .note = "Ходить по вторникам после работы." });
+    f.saveEntry("1739000001", "Лиса опять кормит хорька соседей");
+
+    auto tool = tools::pageFind(f.diary);
+    auto result = f.run(tool, AJson::Object { { "query", "лиса" } });
+
+    // the same output as page_read: page block, links and attached entries
+    EXPECT_TRUE(result.contains("<page title=\"Лиса\" id=\"123456789\"")) << result;
+    EXPECT_TRUE(result.contains("Соседка сверху. См. [[Курсы английского]].")) << result;
+    EXPECT_TRUE(result.contains("page \"Курсы английского\"")) << result;
+    EXPECT_TRUE(result.contains("id=1739000001")) << result;
+}
+
+TEST(PageFindTest, MultipleMatchesListedAsCards) {
+    Fixture f;
+    f.savePage({ .title = "Лиса", .properties = { Pages::Property { .key = "id", .value = "111" } }, .note = "Соседка сверху." });
+    f.savePage({ .title = "Лисичка-норушка", .note = "Героиня сказок." });
+
+    auto tool = tools::pageFind(f.diary);
+    auto result = f.run(tool, AJson::Object { { "query", "лис" } });
+
+    EXPECT_TRUE(result.contains("<pages found=\"2\" shown=\"2\">")) << result;
+    EXPECT_TRUE(result.contains("title=\"Лиса\" id=111")) << result;
+    EXPECT_TRUE(result.contains("title=\"Лисичка-норушка\"")) << result;
+}
+
+TEST(PageReadTest, ToolMetadata) {
+    Fixture f;
+    auto tool = tools::pageRead(f.diary);
+    EXPECT_EQ(tool.name, "page_read");
+    EXPECT_FALSE(tool.description.empty());
+    EXPECT_TRUE(tool.parameters.required.contains("title"));
+    EXPECT_TRUE(tool.parameters.properties.contains("title"));
+}
+
+TEST(PageReadTest, OpensPageInFullWithLinksAndAttachedEntries) {
+    Fixture f;
+    f.savePage({ .title = "Лиса", .aliases = AStringVector { "Пётр Смирнов" }, .properties = { Pages::Property { .key = "id", .value = "123456789" } },
+                 .note = "Соседка сверху. См. [[Курсы английского]] и [[Барсик]]." });
+    f.savePage({ .title = "Курсы английского", .note = "Ходить по вторникам после работы." });
+
+    // attached by id (users), by mention, and not attached at all; the ids are ordered newest first
+    f.saveEntry("1739000001", "Запись не про ту компанию вовсе", { 999 });
+    f.saveEntry("1739000003", "Пётр Смирнов попросил передать ключи", { 123456789 });
+    f.saveEntry("1739000002", "ЛИСА опять кормила хорька соседей");
+    f.saveEntry("1739000000", "Совершенно посторонняя запись про погоду");
+
+    auto tool = tools::pageRead(f.diary);
+    auto result = f.run(tool, AJson::Object { { "title", "Лиса" } });
+
+    EXPECT_TRUE(result.contains("<page title=\"Лиса\" id=\"123456789\" aliases=\"Пётр Смирнов\">")) << result;
+    EXPECT_TRUE(result.contains("Соседка сверху. См. [[Курсы английского]] и [[Барсик]].")) << result;
+
+    // links: one resolved to the existing page, one marked as a stub
+    EXPECT_TRUE(result.contains("[[Курсы английского]] -> page \"Курсы английского\"")) << result;
+    EXPECT_TRUE(result.contains("[[Барсик]] -> stub")) << result;
+
+    // attached entries: by id first (users), then by mention; newest first inside each group
+    EXPECT_TRUE(result.contains("<entries_attached total=\"2\" shown=\"2\"")) << result;
+    auto idLinePos = result.find("id=1739000003 users");
+    auto mentionLinePos = result.find("id=1739000002 mention");
+    ASSERT_NE(idLinePos, AString::NPOS) << result;
+    ASSERT_NE(mentionLinePos, AString::NPOS) << result;
+    EXPECT_LT(idLinePos, mentionLinePos) << result;
+
+    // the unattached entries are not shown
+    EXPECT_FALSE(result.contains("id=1739000001")) << result;
+    EXPECT_FALSE(result.contains("id=1739000000")) << result;
+    EXPECT_FALSE(result.contains("more: use entry_search")) << result;
+}
+
+TEST(PageReadTest, MoreThanThirtyAttachedEntriesGetOverflowLine) {
+    Fixture f;
+    f.savePage({ .title = "Лиса", .properties = { Pages::Property { .key = "id", .value = "123456789" } }, .note = "Соседка сверху." });
+    for (int i = 0; i < 35; ++i) {
+        f.saveEntry("{}"_format(1739000000 + i), "Запись номер {} про соседку сверху и её хорька"_format(i), { 123456789 });
+    }
+
+    auto tool = tools::pageRead(f.diary);
+    auto result = f.run(tool, AJson::Object { { "title", "Лиса" } });
+
+    EXPECT_TRUE(result.contains("<entries_attached total=\"35\" shown=\"30\"")) << result;
+    EXPECT_TRUE(result.contains("5 more: use entry_search / entry_grep")) << result;
+}
+
+TEST(PageReadTest, UnknownTitleSuggestsExistingPages) {
+    Fixture f;
+    f.savePage({ .title = "Лиса", .note = "Соседка сверху." });
+
+    auto tool = tools::pageRead(f.diary);
+    auto result = f.run(tool, AJson::Object { { "title", "Незнакомец" } });
+
+    EXPECT_TRUE(result.contains("not found")) << result;
+    EXPECT_TRUE(result.contains("Лиса")) << result;
+}
+
+TEST(PageReadTest, OpensByAliasAndFileName) {
+    Fixture f;
+    f.savePage({ .title = "Лиса", .aliases = AStringVector { "Пётр Смирнов" }, .properties = { Pages::Property { .key = "id", .value = "123456789" } },
+                 .note = "Соседка сверху, любит кошек." });
+
+    auto tool = tools::pageRead(f.diary);
+
+    auto byAlias = f.run(tool, AJson::Object { { "title", "пётр смирнов" } });
+    EXPECT_TRUE(byAlias.contains("<page title=\"Лиса\"")) << byAlias;
+
+    auto byFileName = f.run(tool, AJson::Object { { "title", "Лиса.md" } });
+    EXPECT_FALSE(byFileName.contains("not found")) << byFileName;
+}
+
+// =====================================================================
+// linkifyPageTitles: every occurrence of an existing page's title becomes a link, in code
+// (aliases only when the caller asks for them)
+// =====================================================================
+
+namespace {
+
+AVector<Pages::Page> castOfPages() {
+    // the tree's fictional cast
+    return {
+      Pages::Page { .title = "Лиса", .aliases = AStringVector { "Пётр Смирнов", "FoxRunner" }, .properties = { Pages::Property { .key = "id", .value = "123456789" } } },
+      Pages::Page { .title = "Белка Хитрюга", .aliases = AStringVector { "белка" } },
+      Pages::Page { .title = "Проект Куни", .aliases = AStringVector { "куня-проект", "KP" } },
+    };
+}
+
+}   // namespace
+
+TEST(LinkifyPageTitlesTest, TitlesByDefaultAliasesUntouched) {
+    // the default: titles only. Aliases are for resolving, not for wrapping — pages carry role words and lowercase
+    // spellings as aliases, and wrapping them links wrong (a lowercase alias can be a common word)
+    auto text = page_tools::linkifyPageTitles(
+      "Лиса гуляла, Пётр Смирнов зашёл, FoxRunner писал, а белка мурлыкала.", castOfPages());
+    EXPECT_EQ(text, "[[Лиса]] гуляла, Пётр Смирнов зашёл, FoxRunner писал, а белка мурлыкала.") << text;
+}
+
+TEST(LinkifyPageTitlesTest, AliasesWrappedOnlyWhenRequested) {
+    const AString note = "Лиса гуляла, Пётр Смирнов зашёл, FoxRunner писал, а белка мурлыкала.";
+    auto text = page_tools::linkifyPageTitles(note, castOfPages(), true);
+    EXPECT_EQ(text,
+              "[[Лиса]] гуляла, [[Лиса|Пётр Смирнов]] зашёл, [[Лиса|FoxRunner]] писал, "
+              "а [[Белка Хитрюга|белка]] мурлыкала.")
+      << text;
+}
+
+TEST(LinkifyPageTitlesTest, TitleAndAliasWrapped) {
+    auto text = page_tools::linkifyPageTitles(
+      "Лиса гуляла, а Пётр Смирнов заходил в чат и FoxRunner писал в личку.", castOfPages(), true);
+    EXPECT_EQ(text, "[[Лиса]] гуляла, а [[Лиса|Пётр Смирнов]] заходил в чат и [[Лиса|FoxRunner]] писал в личку.")
+      << text;
+}
+
+TEST(LinkifyPageTitlesTest, WordBoundaries) {
+    // a title inside a longer word is not a mention: neither Cyrillic inflection nor Latin compounds
+    auto text = page_tools::linkifyPageTitles("Лисаведение изучает лису; FoxRunner2024 — ник.", castOfPages(), true);
+    EXPECT_EQ(text, "Лисаведение изучает лису; FoxRunner2024 — ник.") << text;
+}
+
+TEST(LinkifyPageTitlesTest, LongestCandidateWins) {
+    // "Белка" alone is no candidate, but even if it were one, the multi-word title would win
+    auto text = page_tools::linkifyPageTitles("Белка Хитрюга опять утащила корм.", castOfPages(), true);
+    EXPECT_EQ(text, "[[Белка Хитрюга]] опять утащила корм.") << text;
+}
+
+TEST(LinkifyPageTitlesTest, AtSignIsPartOfAWord) {
+    AVector<Pages::Page> pages { Pages::Page { .title = "Незнакомец", .aliases = AStringVector { "FoxRunner" } } };
+    // an @handle is not a mention of the alias behind it
+    auto text = page_tools::linkifyPageTitles("писал @FoxRunner и FoxRunner лично", pages, true);
+    EXPECT_EQ(text, "писал @FoxRunner и [[Незнакомец|FoxRunner]] лично") << text;
+}
+
+TEST(LinkifyPageTitlesTest, AmbiguousAliasSkipped) {
+    AVector<Pages::Page> pages {
+      Pages::Page { .title = "Лиса", .aliases = AStringVector { "Хитрюга" } },
+      Pages::Page { .title = "Белка", .aliases = AStringVector { "Хитрюга" } },
+    };
+    // two pages claim the alias: linking it would choose for the reader
+    auto text = page_tools::linkifyPageTitles("Хитрюга опять без обеда.", pages, true);
+    EXPECT_EQ(text, "Хитрюга опять без обеда.") << text;
+}
+
+TEST(LinkifyPageTitlesTest, ExistingLinksUntouched) {
+    // bare and pipe form, plus a link to a note that names no page at all
+    auto text = page_tools::linkifyPageTitles("[[Лиса]] и [[Лиса|Пётр Смирнов]] и [[2026-04-16 12-00-00 Старая запись]]",
+                                              castOfPages());
+    EXPECT_EQ(text, "[[Лиса]] и [[Лиса|Пётр Смирнов]] и [[2026-04-16 12-00-00 Старая запись]]") << text;
+}
+
+TEST(LinkifyPageTitlesTest, Idempotent) {
+    const AString once =
+      page_tools::linkifyPageTitles("Лиса и Белка Хитрюга снова вместе.", castOfPages());
+    const AString twice = page_tools::linkifyPageTitles(once, castOfPages());
+    EXPECT_EQ(once, "[[Лиса]] и [[Белка Хитрюга]] снова вместе.") << once;
+    EXPECT_EQ(twice, once) << twice;
+}
+
+TEST(LinkifyPageTitlesTest, ShortTitleSkipped) {
+    AVector<Pages::Page> pages { Pages::Page { .title = "Ян" } };
+    // a title shorter than 3 codepoints would link half of the dictionary
+    auto text = page_tools::linkifyPageTitles("Ян и Январь провели вместе.", pages);
+    EXPECT_EQ(text, "Ян и Январь провели вместе.") << text;
+}

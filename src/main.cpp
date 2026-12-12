@@ -1,5 +1,20 @@
 #include "App.h"
+#include "DiaryLinkify.h"
 #include "IPlugin.h"
+#include "MaintenanceLog.h"
+#include "PageLifecycle.h"
+#include "PyramidBuild.h"
+
+#include "tools/digest_overview.h"
+#include "tools/digest_read.h"
+#include "tools/entry_grep.h"
+#include "tools/entry_read.h"
+#include "tools/entry_search.h"
+#include "tools/page_find.h"
+#include "tools/page_read.h"
+
+#include <AUI/Common/AByteBuffer.h>
+#include <AUI/IO/AFileInputStream.h>
 
 using namespace std::chrono_literals;
 
@@ -63,7 +78,7 @@ static int databaseQuery(const AString& query) {
             return 0;
         }
         for (const auto& e : entries) {
-            std::cout << "===== " << e.entry->id.toStdString() << ".md (relatedness=" << e.relatedness << ") =====\n"
+            std::cout << "===== " << Diary::displayName(*e.entry) << " (relatedness=" << e.relatedness << ") =====\n"
                       << e.entry->freeformBody.toStdString() << "\n\n";
         }
         return 0;
@@ -73,14 +88,542 @@ static int databaseQuery(const AString& query) {
     }
 }
 
+/**
+ * @brief Re-embeds the entries whose legacy embeddings the migration dropped (the cleaned ones), so the diary is
+ *        query-ready when the command ends.
+ * @details
+ * Without this step the first query after the migration embeds such entries one by one through the lazy path
+ * (measured on a rehearsal: 1,352 entries took 365 seconds). Runs the event loop while the requests are in flight,
+ * as databaseQuery does. A per-entry failure is not fatal: the entry is retried by the first query, as the lazy
+ * path does.
+ */
+static Diary::EmbedMissingResult embedCleanedEntries(const AVector<AString>& ids) {
+    IEventLoop::Handle h(&gEventLoop);
+    auto openAI = _new<OpenAIChatImpl>();
+    Diary diary(Diary::Init { .diaryDir = "data/diary", .openAI = _<IOpenAIChat>(openAI) });
+    auto future = diary.embedMissing(ids);
+    while (!future.hasResult()) {
+        gEventLoop.iteration();
+    }
+    return *future;
+}
+
+/**
+ * @brief "diary-migrate" mode: converts a legacy diary directory (<unix-seconds>.md, one-line JSON headers) in place.
+ * @details
+ * Each legacy entry gets the block-YAML header, its embedding moved into the sidecar store (stamped with the
+ * fingerprint of the migrated text) and a new `YYYY-MM-DD HH-MM-SS <title>.md` name built from `--titles <json>` (a
+ * flat `{"<id>": "<title>"}` object; the same object as a file with `--titles-file <path>`, for a diary too large
+ * for one command-line argument), else from the first line of its body. Leaked tool-call markup is cleaned from the
+ * body; a cleaned entry loses its legacy embedding (it was computed over the dirty text), and the entries that lost
+ * theirs this way are re-embedded right away, so the diary is query-ready when the command ends. `--no-embed` skips
+ * that step (for a machine without the embedding endpoint): the cleaned entries are then re-embedded lazily by the
+ * first query, as before. After the conversion the sidecar records of the old format (written by an older binary,
+ * before the records carried a fingerprint of their input) are adopted without any embedding request: the records
+ * whose note has not changed since the record was written are stamped with the fingerprint of the note's current
+ * text, the rest are left for the first query to re-embed. Idempotent and safe to re-run.
+ */
+static int diaryMigrateCmd(AStringVector args) {
+    AOptional<AString> titlesJson;
+    bool dryRun = false;
+    bool noEmbed = false;
+    for (size_t i = 0; i < args.size(); ++i) {
+        if (args[i] == "--titles" && i + 1 < args.size()) {
+            titlesJson = args[++i];
+        } else if (args[i] == "--titles-file" && i + 1 < args.size()) {
+            titlesJson = AString::fromUtf8(AByteBuffer::fromStream(AFileInputStream(args[++i])));
+        } else if (args[i] == "--dry-run") {
+            dryRun = true;
+        } else if (args[i] == "--no-embed") {
+            noEmbed = true;
+        } else {
+            std::cerr << "unknown option: " << args[i].toStdString() << "\n"
+                      << "usage: kuni diary-migrate [--titles <json> | --titles-file <path>] [--dry-run] [--no-embed]"
+                      << std::endl;
+            return 2;
+        }
+    }
+    try {
+        const auto result = Diary::diaryMigrate("data/diary", titlesJson, dryRun);
+        Diary::EmbedMissingResult embeddings;
+        if (!dryRun && !noEmbed && !result.cleanedEntryIds.empty()) {
+            try {
+                embeddings = embedCleanedEntries(result.cleanedEntryIds);
+            } catch (const AException& e) {
+                // the migration itself is done; the cleaned entries stay for the first query, as they would with
+                // --no-embed
+                std::cerr << "re-embedding failed: " << e.getMessage().toStdString() << std::endl;
+                embeddings.failed = result.cleanedEntryIds.size();
+            }
+        }
+        AString summary = "{}{} entr{}"_format(dryRun ? "would migrate " : "migrated ", result.migrated,
+                                               result.migrated == 1 ? "y" : "ies");
+        if (!dryRun && result.stampedRecords > 0) {
+            // the adoption of the pre-fingerprint records: no embedding request was made for them
+            summary += ", stamped {} record{}"_format(result.stampedRecords, result.stampedRecords == 1 ? "" : "s");
+        }
+        if (!dryRun && !result.cleanedEntryIds.empty()) {
+            summary += ", cleaned {}"_format(result.cleanedEntryIds.size());
+            if (!noEmbed) {
+                summary += ", re-embedded {}"_format(embeddings.embedded);
+                if (embeddings.failed > 0) {
+                    summary += " ({} left for the first query)"_format(embeddings.failed);
+                }
+            }
+        }
+        std::cout << summary << "\n";
+        return 0;
+    } catch (const AException& e) {
+        std::cerr << "diary-migrate failed: " << e.getMessage().toStdString() << std::endl;
+        return 1;
+    }
+}
+
+/**
+ * @brief "pyramid-build" mode: the binary builds its own digest pyramid over the diary of the working directory.
+ * @details
+ * Level 1 from clusters of entries, level n+1 from clusters of the level-n digests (see PyramidBuild.h). Resumable:
+ * a digest whose note already exists in the output folder is kept, not rebuilt, so an interrupted run continues.
+ * Never touches entries or pages: it writes only into the digests folder and the embedding sidecar store.
+ * `--digests-dir` redirects the output (a rehearsal builds into a scratch folder), `--hours` caps the summed
+ * request time, `--limit` bounds the digests built this run (a smoke run), `--dry-run` clusters and reports
+ * without calling the model. `--llm` and `--model` override the chat endpoint of this run only (the config is
+ * never written, the configured bearer key stays), `--abort-after` stops launching new digests once that many
+ * digests in a row have failed (a run left unattended must not burn the whole budget on an endpoint that went
+ * away).
+ *
+ * `--incremental` runs instead what one sleep consolidates (pyramid::buildIncremental): only what the existing
+ * digests do not cover yet, always to the end, never rewriting an existing digest; `--hours` does not apply — the
+ * night has no time budget of its own. A cluster that failed with a content failure three nights running
+ * (<diaryDir>/.kuni/pyramid_failed.json) is skipped as given up; `--retry-given-up` retries them once. With
+ * `--dry-run` it prints what is due: the uncovered entries, the estimated level-1 digests, which of them are
+ * given up, and per level the uncovered digests and whether a roll-up is due.
+ */
+static int pyramidBuildCmd(AStringVector args) {
+    bool dryRun = false;
+    bool incremental = false;
+    bool retryGivenUp = false;
+    int limit = 0;
+    double hours = 0.0;
+    AOptional<AString> digestsDir;
+    AOptional<AString> llmBaseUrl;
+    AOptional<AString> model;
+    // three dead requests in a row means nine dead requests (every digest burns MAX_ATTEMPTS first): a transient
+    // hiccup survives this, a gone endpoint does not burn the whole budget. Rejected answers never stop the run:
+    // indigestible clusters are given up by the cache instead.
+    constexpr int DEFAULT_ABORT_AFTER = 3;
+    int abortAfter = DEFAULT_ABORT_AFTER;
+    for (size_t i = 0; i < args.size(); ++i) {
+        if (args[i] == "--dry-run") {
+            dryRun = true;
+        } else if (args[i] == "--incremental") {
+            incremental = true;
+        } else if (args[i] == "--retry-given-up") {
+            retryGivenUp = true;
+        } else if (args[i] == "--limit" && i + 1 < args.size()) {
+            limit = static_cast<int>(args[++i].toUInt().valueOr(0));
+        } else if (args[i] == "--hours" && i + 1 < args.size()) {
+            hours = args[++i].toDouble().valueOr(0.0);
+        } else if (args[i] == "--digests-dir" && i + 1 < args.size()) {
+            digestsDir = args[++i];
+        } else if (args[i] == "--llm" && i + 1 < args.size()) {
+            llmBaseUrl = args[++i];
+        } else if (args[i] == "--model" && i + 1 < args.size()) {
+            model = args[++i];
+        } else if (args[i] == "--abort-after" && i + 1 < args.size()) {
+            abortAfter = static_cast<int>(args[++i].toUInt().valueOr(0));
+        } else {
+            std::cerr << "unknown option: " << args[i].toStdString() << "\n"
+                      << "usage: kuni pyramid-build [--incremental] [--dry-run] [--limit <n>] [--hours <h>]\n"
+                         "                          [--digests-dir <path>] [--llm <base url>] [--model <model>]\n"
+                         "                          [--abort-after <n>] [--retry-given-up]"
+                      << std::endl;
+            return 2;
+        }
+    }
+    IEventLoop::Handle h(&gEventLoop);
+    const auto session = maintenance_log::begin("cli");
+    const auto startedAt = std::chrono::steady_clock::now();
+    const auto journalSeconds = [&] {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - startedAt).count();
+    };
+    try {
+        auto openAI = _new<OpenAIChatImpl>();
+        pyramid::BuildOptions options {
+          .diaryDir = "data/diary",
+          .digestsDir = digestsDir.valueOr(""),
+          .openAI = _<IOpenAIChat>(openAI),
+          .llmOverride = (llmBaseUrl || model) ? AOptional<EndpointAndModel> { EndpointAndModel {
+              .endpoint = { .baseUrl = llmBaseUrl.valueOr(config().llmDiary.endpoint.baseUrl) },
+              .model = model.valueOr(config().llmDiary.model),
+          } }
+                                               : AOptional<EndpointAndModel> {},
+          .limit = limit,
+          // the incremental build has no time budget of its own (it runs next to the sleep for as long as it takes)
+          .budgetSeconds = incremental ? 0.0 : hours * 3600.0,
+          .abortAfter = abortAfter,
+          .dryRun = dryRun,
+          .retryGivenUp = retryGivenUp,
+        };
+        Diary diary(Diary::Init { .diaryDir = "data/diary", .openAI = _<IOpenAIChat>(openAI) });
+        // the effective values of this run (the key is never printed)
+        const auto llm = pyramid::effectiveLlm(options);
+        std::cout << "pyramid-build: " << (incremental ? "incremental, " : "") << "endpoint "
+                  << llm.endpoint.baseUrl.toStdString() << ", model " << llm.model.toStdString() << ", streams "
+                  << config().pyramidBuildStreams << ", abort-after " << options.abortAfter << "\n";
+        options.session = session;
+        auto future = incremental ? pyramid::buildIncremental(options, diary) : pyramid::build(options, diary);
+        while (!future.hasResult()) {
+            gEventLoop.iteration();
+        }
+        const auto result = *future;
+        if (dryRun && incremental) {
+            std::cout << "dry run: {} uncovered entr{}, {} level-1 digest(s) would be built\n"_format(
+              result.entriesUsed, result.entriesUsed == 1 ? "y" : "ies", result.estimatedClusters);
+            if (result.givenUp > 0) {
+                std::cout << "         {} cluster{} would be skipped as given up (--retry-given-up retries "
+                             "them once)\n"_format(result.givenUp, result.givenUp == 1 ? "" : "s");
+            }
+            for (const auto& due : result.dueByLevel) {
+                std::cout << "level {}: {} uncovered digest(s), {}{}\n"_format(
+                  due.level, due.uncovered, due.rollUpDue ? "roll-up due" : "no roll-up due",
+                  due.top ? " (top)" : "");
+            }
+            maintenance_log::end(session, { .outcome = "done", .seconds = journalSeconds() });
+            return 0;
+        }
+        AString summary = "{} digest{} built over {} level{}"_format(
+          result.built, result.built == 1 ? "" : "s", result.levels, result.levels == 1 ? "" : "s");
+        if (result.kept > 0) {
+            summary += ", {} kept"_format(result.kept);
+        }
+        if (result.failed > 0) {
+            summary += ", {} failed ({} no answer, {} rejected)"_format(result.failed, result.failedTransport,
+                                                                        result.failedFormat);
+        }
+        if (result.givenUp > 0) {
+            summary += ", {} given up (--retry-given-up retries)"_format(result.givenUp);
+        }
+        summary += "; entries used {}, skipped {}"_format(result.entriesUsed, result.entriesSkipped);
+        const auto outcome = [&] -> const char* {
+            if (result.budgetStopped) {
+                summary += "; stopped: budget exhausted (--hours)";
+                return "budget";
+            }
+            if (result.abortedAfterFailures > 0) {
+                summary += "; stopped: {} requests in a row got no answer (--abort-after)"_format(
+                  result.abortedAfterFailures);
+                return "aborted";
+            }
+            if (result.limitReached) {
+                summary += "; stopped: limit reached (--limit)";
+                return "limit";
+            }
+            return "done";
+        }();
+        std::cout << summary << "\n";
+        maintenance_log::end(session, { .outcome = AString(outcome), .seconds = journalSeconds() });
+        return 0;
+    } catch (const AException& e) {
+        maintenance_log::end(session, { .outcome = "failed", .error = e.getMessage(), .seconds = journalSeconds() });
+        std::cerr << "pyramid-build failed: " << e.getMessage().toStdString() << std::endl;
+        return 1;
+    }
+}
+
+/**
+ * @brief "diary-linkify" mode: the save-time linking applied to the notes that already exist, in place.
+ * @details
+ * Entries are the default scope; `--digests` adds the text part of the digest notes and `--pages` the page bodies
+ * below their header lines (the flags combine). Dry run by default: the run reports and writes nothing until
+ * `--apply` is given. The linking wraps exact page titles (aliases behind `misc.linkify_page_aliases`;
+ * `--with-aliases` measures the alias mode for one run — the report line names the mode the run ran in). The report
+ * also carries the declension measurement — per page, the words that start with the page's title or an alias minus
+ * its last one or two letters and are not the name itself: what the exact matching the linking performs misses.
+ * Links are made for exact forms only (`Пётр` matches, `Петра` does not); the owner decided against a stem rule
+ * (2026-12-11).
+ */
+static int diaryLinkifyCmd(AStringVector args) {
+    diary_linkify::Options options { .diaryDir = "data/diary" };
+    for (size_t i = 0; i < args.size(); ++i) {
+        if (args[i] == "--digests") {
+            options.digests = true;
+        } else if (args[i] == "--pages") {
+            options.pages = true;
+        } else if (args[i] == "--with-aliases") {
+            options.linkAliases = true;
+        } else if (args[i] == "--apply") {
+            options.apply = true;
+        } else {
+            std::cerr << "unknown option: " << args[i].toStdString() << "\n"
+                      << "usage: kuni diary-linkify [--digests] [--pages] [--with-aliases] [--apply]" << std::endl;
+            return 2;
+        }
+    }
+    const auto session = maintenance_log::begin("cli");
+    const auto startedAt = std::chrono::steady_clock::now();
+    try {
+        options.session = session;
+        const auto report = diary_linkify::run(options);
+        std::cout << "mode: {}"_format(report.linkAliases ? "titles + aliases" : "titles only") << "\n";
+        std::cout << (options.apply ? "applied" : "dry run: nothing written; pass --apply to write") << "\n";
+        const auto verb = options.apply ? "changed" : "would change";
+        std::cout << "entries: {} scanned, {} {}"_format(report.scanned, report.changed, verb) << "\n";
+        if (options.digests) {
+            std::cout << "digests: {} scanned, {} {}"_format(report.scannedDigests, report.changedDigests, verb)
+                      << "\n";
+        }
+        if (options.pages) {
+            std::cout << "pages: {} scanned, {} {}"_format(report.scannedPages, report.changedPages, verb) << "\n";
+        }
+        std::cout << "links to add: {}\n"_format(report.links);
+
+        auto byLinks = report.pageStats;
+        std::stable_sort(byLinks.begin(), byLinks.end(),
+                         [](const auto& a, const auto& b) { return a.links > b.links; });
+        std::cout << "top pages:\n";
+        std::size_t shown = 0;
+        for (const auto& stat : byLinks) {
+            if (stat.links == 0 || shown >= 30) {
+                break;
+            }
+            const auto aliases =
+              stat.aliases.empty() ? AString {} : " ({})"_format(stat.aliases.join(", "));
+            std::cout << "  {}. [[{}]]{}: {}\n"_format(++shown, stat.title, aliases, stat.links);
+        }
+        if (shown == 0) {
+            std::cout << "  none\n";
+        }
+
+        auto byDeclensions = report.pageStats;
+        std::stable_sort(byDeclensions.begin(), byDeclensions.end(),
+                         [](const auto& a, const auto& b) { return a.declensions > b.declensions; });
+        std::cout << "declension top 30 (a word starting with the title/alias minus its last 1-2 letters, at least"
+                     " 3 letters long — what the exact matching misses):\n";
+        shown = 0;
+        for (const auto& stat : byDeclensions) {
+            if (stat.declensions == 0 || shown >= 30) {
+                break;
+            }
+            AString forms;
+            for (const auto& [form, count] : stat.topForms) {
+                if (!forms.empty()) {
+                    forms += ", ";
+                }
+                forms += "{} {}"_format(form, count);
+            }
+            std::cout << "  {}. {}: {} form(s): {}\n"_format(++shown, stat.title, stat.declensions, forms);
+        }
+        if (shown == 0) {
+            std::cout << "  none\n";
+        }
+        maintenance_log::end(session,
+                             { .outcome = "done",
+                               .seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - startedAt)
+                                            .count() });
+        return 0;
+    } catch (const AException& e) {
+        maintenance_log::end(session,
+                             { .outcome = "failed",
+                               .error = e.getMessage(),
+                               .seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - startedAt)
+                                            .count() });
+        std::cerr << "diary-linkify failed: " << e.getMessage().toStdString() << std::endl;
+        return 1;
+    }
+}
+
+/**
+ * @brief "pages-pass" mode: one nightly entity pass by hand (the page lifecycle, see PageLifecycle.h): extraction
+ *       over the entries the state has not seen, resolution against the pages, page creation for the names that
+ *       three or more entries mention, and the grown/candidate list for the next dump. `--dry-run` reports what
+ *       would be scanned without model calls, nothing written; `--limit <n>` bounds the entries of this run.
+ */
+static int pagesPassCmd(AStringVector args) {
+    bool dryRun = false;
+    int limit = 0;
+    for (size_t i = 0; i < args.size(); ++i) {
+        if (args[i] == "--dry-run") {
+            dryRun = true;
+        } else if (args[i] == "--limit" && i + 1 < args.size()) {
+            limit = static_cast<int>(args[++i].toUInt().valueOr(0));
+        } else {
+            std::cerr << "unknown option: " << args[i].toStdString() << "\n"
+                      << "usage: kuni pages-pass [--dry-run] [--limit <n>]" << std::endl;
+            return 2;
+        }
+    }
+    IEventLoop::Handle h(&gEventLoop);
+    const auto session = maintenance_log::begin("cli");
+    const auto startedAt = std::chrono::steady_clock::now();
+    try {
+        auto openAI = _new<OpenAIChatImpl>();
+        Diary diary(Diary::Init { .diaryDir = "data/diary", .openAI = _<IOpenAIChat>(openAI) });
+        page_lifecycle::PassOptions options { .diaryDir = "data/diary",
+                                              .openAI = _<IOpenAIChat>(openAI),
+                                              .session = session,
+                                              .dryRun = dryRun,
+                                              .limit = limit };
+        auto future = page_lifecycle::runPass(std::move(options), diary);
+        while (!future.hasResult()) {
+            gEventLoop.iteration();
+        }
+        const auto result = *future;
+        if (dryRun) {
+            std::cout << "dry run: {} entr{} would be scanned, nothing written\n"_format(
+              result.entriesScanned, result.entriesScanned == 1 ? "y" : "ies");
+        } else {
+            std::cout << "pages-pass: {} entr{} scanned in {} request(s), {} page(s) created"_format(
+              result.entriesScanned, result.entriesScanned == 1 ? "y" : "ies", result.requests,
+              result.pagesCreated);
+            if (!result.createdTitles.empty()) {
+                std::cout << " ({})"_format(result.createdTitles.join(", "));
+            }
+            std::cout << "\n";
+            if (!result.grownTitles.empty()) {
+                std::cout << "grown: {}\n"_format(result.grownTitles.join(", "));
+            }
+            if (!result.candidatesTitles.empty()) {
+                std::cout << "candidates: {}\n"_format(result.candidatesTitles.join(", "));
+            }
+            if (result.stoppedByFailures) {
+                std::cout << "stopped: requests failed in a row; the rest waits for the next pass\n";
+            }
+        }
+        maintenance_log::end(session, { .outcome = result.stoppedByFailures ? AString("aborted") : AString("done"),
+                                        .seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                                                                  startedAt)
+                                                     .count() });
+        return 0;
+    } catch (const AException& e) {
+        maintenance_log::end(session,
+                             { .outcome = "failed",
+                               .error = e.getMessage(),
+                               .seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - startedAt)
+                                            .count() });
+        std::cerr << "pages-pass failed: " << e.getMessage().toStdString() << std::endl;
+        return 1;
+    }
+}
+
+/**
+ * @brief "pages-bootstrap" mode: rebuilds the pages state from the diary without any model call — every entry
+ *       becomes scanned, every page starts with its current modification time and a zero count. The migration
+ *       step a new instance runs before its first sleep: without it the first sleep would run the entity pass
+ *       over the whole diary. `--discover` additionally runs the extraction over all entries and creates the
+ *       missing pages, never overwriting a page file (`--limit <n>` and `--abort-after <n>` apply to it);
+ *       the entries it could not extract stay unscanned for the nightly pass.
+ */
+static int pagesBootstrapCmd(AStringVector args) {
+    bool dryRun = false;
+    bool discover = false;
+    int limit = 0;
+    int abortAfter = 0;
+    for (size_t i = 0; i < args.size(); ++i) {
+        if (args[i] == "--dry-run") {
+            dryRun = true;
+        } else if (args[i] == "--discover") {
+            discover = true;
+        } else if (args[i] == "--limit" && i + 1 < args.size()) {
+            limit = static_cast<int>(args[++i].toUInt().valueOr(0));
+        } else if (args[i] == "--abort-after" && i + 1 < args.size()) {
+            abortAfter = static_cast<int>(args[++i].toUInt().valueOr(0));
+        } else {
+            std::cerr << "unknown option: " << args[i].toStdString() << "\n"
+                      << "usage: kuni pages-bootstrap [--dry-run] [--discover] [--limit <n>] [--abort-after <n>]"
+                      << std::endl;
+            return 2;
+        }
+    }
+    IEventLoop::Handle h(&gEventLoop);
+    const auto session = maintenance_log::begin("cli");
+    const auto startedAt = std::chrono::steady_clock::now();
+    try {
+        auto openAI = _new<OpenAIChatImpl>();
+        Diary diary(Diary::Init { .diaryDir = "data/diary", .openAI = _<IOpenAIChat>(openAI) });
+        const auto adopted = page_lifecycle::bootstrap(diary, "data/diary", dryRun);
+        std::cout << "pages-bootstrap: {} entr{} adopted, {} page(s) tracked\n"_format(
+          adopted.entriesScanned, adopted.entriesScanned == 1 ? "y" : "ies", adopted.pagesTracked);
+        if (!discover) {
+            std::cout << (dryRun ? "dry run: nothing written; pass --discover to also create the missing pages"
+                                 : "state rebuilt; no model calls made")
+                      << "\n";
+            maintenance_log::end(session,
+                                 { .outcome = "done",
+                                   .seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                                                            startedAt)
+                                                  .count() });
+            return 0;
+        }
+        page_lifecycle::PassOptions options { .diaryDir = "data/diary",
+                                              .openAI = _<IOpenAIChat>(openAI),
+                                              .session = session,
+                                              .dryRun = dryRun,
+                                              .limit = limit,
+                                              .discover = true,
+                                              .abortAfter = abortAfter };
+        auto future = page_lifecycle::runPass(std::move(options), diary);
+        while (!future.hasResult()) {
+            gEventLoop.iteration();
+        }
+        const auto result = *future;
+        if (dryRun) {
+            std::cout << "dry run: {} entr{} would be scanned, nothing written\n"_format(
+              result.entriesScanned, result.entriesScanned == 1 ? "y" : "ies");
+        } else {
+            std::cout << "discover: {} entr{} scanned in {} request(s), {} page(s) created"_format(
+              result.entriesScanned, result.entriesScanned == 1 ? "y" : "ies", result.requests,
+              result.pagesCreated);
+            if (!result.createdTitles.empty()) {
+                std::cout << " ({})"_format(result.createdTitles.join(", "));
+            }
+            std::cout << "\n";
+            if (result.stoppedByFailures) {
+                std::cout << "stopped: requests failed in a row; run pages-bootstrap --discover again\n";
+            }
+        }
+        maintenance_log::end(session, { .outcome = result.stoppedByFailures ? AString("aborted") : AString("done"),
+                                        .seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                                                                  startedAt)
+                                                     .count() });
+        return 0;
+    } catch (const AException& e) {
+        maintenance_log::end(session,
+                             { .outcome = "failed",
+                               .error = e.getMessage(),
+                               .seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - startedAt)
+                                            .count() });
+        std::cerr << "pages-bootstrap failed: " << e.getMessage().toStdString() << std::endl;
+        return 1;
+    }
+}
+
 AUI_ENTRY {
     config();   // load config
+    // the maintenance journal is on in every mode (the app, the proxy, the CLI commands that journal); until a run
+    // writes into it, the file does not exist
+    maintenance_log::enable();
     if (auto it = std::find(args.begin(), args.end(), "database-query"); it != args.end()) {
         if (++it == args.end()) {
             std::cerr << "usage: kuni database-query \"<query>\"" << std::endl;
             return 2;
         }
         return databaseQuery(*it);
+    }
+    if (auto it = std::find(args.begin(), args.end(), "diary-migrate"); it != args.end()) {
+        return diaryMigrateCmd({ it + 1, args.end() });
+    }
+    if (auto it = std::find(args.begin(), args.end(), "pyramid-build"); it != args.end()) {
+        return pyramidBuildCmd({ it + 1, args.end() });
+    }
+    if (auto it = std::find(args.begin(), args.end(), "diary-linkify"); it != args.end()) {
+        return diaryLinkifyCmd({ it + 1, args.end() });
+    }
+    if (auto it = std::find(args.begin(), args.end(), "pages-bootstrap"); it != args.end()) {
+        return pagesBootstrapCmd({ it + 1, args.end() });
+    }
+    if (auto it = std::find(args.begin(), args.end(), "pages-pass"); it != args.end()) {
+        return pagesPassCmd({ it + 1, args.end() });
     }
     if (args.contains("--debug")) {
         ALogger::info(LOG_TAG) << "--debug mode enabled; service is not running";
@@ -122,16 +665,28 @@ AUI_ENTRY {
                 auto diary = std::make_shared<Diary>(Diary::Init { .diaryDir = "data/diary", .openAI = openAI });
                 proxyServer = proxy_server::init({
                   .upstreamEndpoint = config().llm.endpoint,
-                  .port = 10434,
+                  .port = config().proxyPort,
+                  .host = config().proxyHost,
                   .toolsFactory = [openAI, diary](IOpenAIChat::Session ctx) {
-                      return OpenAITools { tools::ask([ctx = std::move(ctx)] { return ctx.empty() ? AString {} : AString(ctx.last().content); }, openAI, *diary) };
+                      return OpenAITools {
+                          tools::ask([ctx = std::move(ctx)] { return ctx.empty() ? AString {} : AString(ctx.last().content); }, openAI, *diary),
+                          tools::entrySearch(*diary),
+                          tools::entryRead(*diary),
+                          tools::entryGrep(*diary),
+                          tools::pageFind(*diary),
+                          tools::pageRead(*diary),
+                          tools::digestOverview(*diary),
+                          tools::digestRead(*diary),
+                      };
                   },
+                  .diary = diary,
+                  .openAI = openAI,
                 });
                 contextBridge = _new<proxy_server::ContextBridge>(proxy_server::ContextBridge::Config { .endpoint = config().llm.endpoint, .diary = diary });
                 AObject::connect(proxyServer->sentRequestToLLM, AUI_SLOT(contextBridge)::collectRequestToLLM);
                 app->chatHistoryMessageProcessors << contextBridge;
             }
-            prometheus = prometheus::setup(app->metricBreadcumbs());
+            prometheus = prometheus::setup(app->metricBreadcumbs(), config().prometheusListen);
             prometheus->registerOpenAI(*openAI);
             prometheus->registerAppBase(*app);
             _new<AThread>([] {
@@ -147,10 +702,22 @@ AUI_ENTRY {
             auto diary = std::make_shared<Diary>(Diary::Init { .diaryDir = "data/diary", .openAI = openAI });
             proxyServer = proxy_server::init({
               .upstreamEndpoint = config().llm.endpoint,
-              .port = 10434,
+              .port = config().proxyPort,
+              .host = config().proxyHost,
               .toolsFactory = [openAI, diary](IOpenAIChat::Session ctx) {
-                  return OpenAITools { tools::ask([ctx = std::move(ctx)] { return ctx.empty() ? AString {} : AString(ctx.last().content); }, openAI, *diary) };
+                  return OpenAITools {
+                      tools::ask([ctx = std::move(ctx)] { return ctx.empty() ? AString {} : AString(ctx.last().content); }, openAI, *diary),
+                      tools::entrySearch(*diary),
+                      tools::entryRead(*diary),
+                      tools::entryGrep(*diary),
+                      tools::pageFind(*diary),
+                      tools::pageRead(*diary),
+                      tools::digestOverview(*diary),
+                      tools::digestRead(*diary),
+                  };
               },
+              .diary = diary,
+              .openAI = openAI,
             });
             contextBridge = _new<proxy_server::ContextBridge>(proxy_server::ContextBridge::Config { .endpoint = config().llm.endpoint, .diary = diary });
             AObject::connect(proxyServer->sentRequestToLLM, AUI_SLOT(contextBridge)::collectRequestToLLM);
@@ -158,7 +725,7 @@ AUI_ENTRY {
         }
         
         auto dummyBreadcrumbs = _new<MetricsBreadcumbs>();
-        prometheus = prometheus::setup(dummyBreadcrumbs);
+        prometheus = prometheus::setup(dummyBreadcrumbs, config().prometheusListen);
         prometheus->registerOpenAI(*openAI);
         _new<AThread>([] {
             ALogger::info(LOG_TAG) << "Bot is up and running. Press enter to shutdown gracefully.";

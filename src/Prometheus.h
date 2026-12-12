@@ -12,5 +12,8 @@ public:
     virtual void registerAppBase(AppBase& app) = 0;
 };
 
-_<IExporter> setup(_<MetricsBreadcumbs> metricBreadcumbs);
+/**
+ * @param listenAddress Address and port of the metrics endpoint, "host:port".
+ */
+_<IExporter> setup(_<MetricsBreadcumbs> metricBreadcumbs, AString listenAddress = "0.0.0.0:9464");
 }

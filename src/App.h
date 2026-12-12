@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <random>
 #include <range/v3/action/insert.hpp>
 #include <range/v3/algorithm/any_of.hpp>
@@ -71,18 +72,15 @@
 #include "tools/remove_message.h"
 #include "tools/search_photo_in_gallery.h"
 
+#include "PyramidBuild.h"
+#include "SleepConsolidation.h"
+#include "PageLifecycle.h"
+
 
 #include <Diary.h>
 
 extern "C" AStringView project_version_info();
 extern std::default_random_engine gRandomEngine;
-
-static AFuture<AString> deepsleepImpl() {
-    const auto timeToSleep = std::chrono::minutes(std::uniform_int_distribution(120, 360)(gRandomEngine));
-    ALogger::info("App") << "Deepsleep: " << "{:%R}"_format(timeToSleep);
-    co_await AThread::asyncSleep(timeToSleep);
-    co_return "Success.\n\nYou have been sleeping for {} minutes. Current time: "_format(timeToSleep.count(), std::chrono::system_clock::now());
-}
 
 class App : public AppBase {
 private:
@@ -247,7 +245,16 @@ public:
           .description = "Use this if you want to sleep. Use after you have wished a good night.",
           .handler = [this](OpenAITools::Ctx) -> AFuture<AString> {
               onOffline();
-              co_return co_await deepsleepImpl();
+              const auto duration = std::chrono::minutes(std::uniform_int_distribution(120, 360)(gRandomEngine));
+              ALogger::info(LOG_TAG) << "Deepsleep: " << "{:%R}"_format(duration);
+              co_return co_await sleep_consolidation::sleep(
+                sleep_consolidation::SleepParams {
+                  .duration = duration,
+                  .sleeper = [](std::chrono::minutes time) -> AFuture<> { co_await AThread::asyncSleep(time); },
+                },
+                [this](const maintenance_log::Session& session) -> AFuture<sleep_consolidation::Outcome> {
+                    co_return co_await this->consolidateWhileAsleep(session);
+                });
           },
         });
 
@@ -269,6 +276,44 @@ public:
             auto notification = _new<td::td_api::updateNewMessage>();
             notification->message_ = std::move(chat->last_message_);
             co_await handleTelegramEvent(std::move(notification));
+        }
+    }
+
+    /**
+     * @brief The work of one sleep, running next to it without a time budget of its own: the stages compose here,
+     *       the outcome tells the sleep how the night ended.
+     * @details
+     * The page pass goes first: the digests written the same night link the pages created that night. It runs to
+     * the end (no time budget; only five failed requests in a row or a per-entry give-up stop it early) and is
+     * journaled through the sleep's session; a pass that stopped on failures does not prevent the pyramid. Then
+     * `pyramid::buildIncremental` over the diary, which stops on three digests failed in a row (an endpoint that
+     * went away must not burn the whole night); whatever it does not finish waits for the next sleep. No time
+     * limit: a sleep that ends early is extended until this returns (see SleepConsolidation.h).
+     */
+    AFuture<sleep_consolidation::Outcome> consolidateWhileAsleep(const maintenance_log::Session& session) {
+        // Alex2772 (11 Dec 2026): the page pass runs before the pyramid, so the digests of the same night link
+        // the pages created that night.
+        try {
+            co_await page_lifecycle::runPass(
+              page_lifecycle::PassOptions { .diaryDir = diary().directory(), .openAI = openAI(), .session = session },
+              diary());
+        } catch (const AException& e) {
+            maintenance_log::log(session, "maintenance.error", { .stage = "pages.pass", .what = e.getMessage() });
+        }
+
+        auto options = pyramid::BuildOptions {
+          .diaryDir = "data/diary",
+          .openAI = openAI(),
+          .abortAfter = 3,
+          .session = session,
+        };
+        try {
+            const auto result = co_await pyramid::buildIncremental(std::move(options), diary());
+            co_return sleep_consolidation::Outcome {
+              .journalOutcome = result.abortedAfterFailures > 0 ? AString("aborted") : AString("done"),
+            };
+        } catch (const AException& e) {
+            co_return sleep_consolidation::Outcome { .journalOutcome = "failed", .error = e.getMessage() };
         }
     }
 
@@ -674,7 +719,15 @@ public:
                 chat->unread_mention_count_ = 0;
             }
 
-            auto prefix = "You switched to the chat \"{}\" in Telegram."_format(chat->title_);
+            auto prefix = llmui::formatOpenChatLine(*chat, chatId, mTelegram->myId());
+
+            // Alex2772 (10 Dec 2026): the page of the current chat is injected mandatorily when the chat opens: the
+            // model must know whom she is talking to, and the identity is the numeric id.
+            if (auto injectedPages = llmui::formatOpenChatPages(diary().pages(), chatId, *chat, messages,
+                                                                std::size_t(std::max(0, config().pageInjectionMaxChars)));
+                !injectedPages.empty()) {
+                prefix += "\n" + std::move(injectedPages);
+            }
 
             // Alex2772 (Sep 1 2026):
             // commented out: this apparently is the wrong place for "prev ask result optimization" because LLM starts

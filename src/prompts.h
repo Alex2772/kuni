@@ -13,7 +13,12 @@ struct Prompts {
     AString stickerToText;
     AString antiRepeatPrompt;
     AString diarySave;
-    AString sleepConsolidator;
+    AString entityExtract;
+    AString pageDraft;
+    AString pageAboutCheck;
+    AString pageLists;
+    AString pyramidBuild;
+    AString pyramidBuildHigher;
     AString recordAudioSpeech;
     AString messagesEpilogue;
     AString imageEngineerSystem;
