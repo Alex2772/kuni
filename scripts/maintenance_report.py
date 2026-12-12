@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """The report over kuni's maintenance journal (logs/maintenance.jsonl): one row per run, so the
 production logs answer, per maintenance session — did it run and how did it end, what the pyramid
-did (entries, digests per level, failed, retried, repaired, links written by the model against
-links added by code, why it stopped), what the linkify changed per scope, the sleep and the
+did (entries, digests per level, failed — split into no answer vs rejected answer, retried,
+repaired, links written by the model against links added by code, why it stopped), what the
+linkify changed per scope, the sleep and the
 page-list events — plus a per-day section for the dump events (entries, pages created vs updated,
 pieces rejected) and a final anomalies list (a session without its end, failed or aborted sessions,
 any maintenance.error, failed digests, a list enqueued that was never delivered, a sleep extended
@@ -120,7 +121,8 @@ def _new_session(row):
         "outcome": "",
         "error": "",
         "seconds": None,
-        "pyramid": {"plan": {}, "levels": {}, "digests": 0, "failed": 0, "retried": 0, "repaired": 0,
+        "pyramid": {"plan": {}, "levels": {}, "digests": 0, "failed": 0, "failed_transport": 0,
+                    "failed_format": 0, "retried": 0, "repaired": 0,
                     "links_model": 0, "links_code": 0, "stopped_by": ""},
         "linkify": {},
         "sleep": {},
@@ -169,12 +171,25 @@ def build_report(events):
                 p["digests"] += 1
                 if _as_str(fields, "outcome") == "failed":
                     p["failed"] += 1
+                    # `reason` splits the failures the way the abort guard sees them: transport (the endpoint
+                    # gave no answer) vs format (an answer came back and was rejected)
+                    reason = _as_str(fields, "reason")
+                    if reason == "transport":
+                        p["failed_transport"] += 1
+                    elif reason == "format":
+                        p["failed_format"] += 1
                 p["retried"] += _as_int(fields, "links_retried", 0)
                 p["repaired"] += _as_int(fields, "links_repaired", 0)
                 p["links_model"] += _as_int(fields, "links_model", 0)
                 p["links_code"] += _as_int(fields, "links_code", 0)
             elif event == "pyramid.done":
-                session["pyramid"]["stopped_by"] = _as_str(fields, "stopped_by")
+                p = session["pyramid"]
+                p["stopped_by"] = _as_str(fields, "stopped_by")
+                # the done line's counts are authoritative when present (older journals have no reason field)
+                for key in ("failed_transport", "failed_format"):
+                    value = fields.get(key)
+                    if isinstance(value, int) and not isinstance(value, bool):
+                        p[key] = value
             elif event == "linkify.done":
                 session["linkify"] = {
                     "applied": fields.get("applied"),
@@ -236,7 +251,10 @@ def build_report(events):
             error = f": {session['error']}" if session["error"] else ""
             anomalies.append(f"{label}: {session['outcome']}{error}")
         if session["pyramid"]["failed"]:
-            anomalies.append(f"{label}: {session['pyramid']['failed']} digest(s) failed")
+            message = f"{label}: {session['pyramid']['failed']} digest(s) failed"
+            if session["pyramid"]["failed_transport"]:
+                message += f", {session['pyramid']['failed_transport']} of them without an answer"
+            anomalies.append(message)
         if session["sleep"].get("extended_minutes") is not None:
             extended = session["sleep"]["extended_minutes"]
             if isinstance(extended, (int, float)) and extended > LONG_EXTENSION_MIN:
@@ -301,7 +319,11 @@ def session_lines(session, verbose):
                          + (f", {lvl['failed']} failed" if lvl["failed"] else "")
                          + (f", {lvl['kept']} kept" if lvl["kept"] else ""))
         if pyramid["digests"]:
-            parts.append(f"digests {pyramid['digests']} ({pyramid['failed']} failed), "
+            failed = f"{pyramid['failed']} failed"
+            if pyramid["failed_transport"] or pyramid["failed_format"]:
+                failed += (f" ({pyramid['failed_transport']} no answer, "
+                           f"{pyramid['failed_format']} rejected)")
+            parts.append(f"digests {pyramid['digests']} ({failed}), "
                          f"retried {pyramid['retried']}, repaired {pyramid['repaired']}, "
                          f"links model {pyramid['links_model']} / code {pyramid['links_code']}")
         if pyramid["stopped_by"]:

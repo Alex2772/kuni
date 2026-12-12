@@ -68,6 +68,16 @@ AArc<IOpenAIChat::StreamingResponse> makeStreamingResponse(AString content) {
 }
 
 /**
+ * @brief The response of a dead endpoint: the request completes with an exception, no answer ever comes —
+ *       a transport failure, the only kind the abort guard counts.
+ */
+AArc<IOpenAIChat::StreamingResponse> makeNoAnswerResponse() {
+    auto result = _new<IOpenAIChat::StreamingResponse>();
+    result->completed = AFuture<>::fromException(std::make_exception_ptr(AException("connection refused")));
+    return result;
+}
+
+/**
  * @brief The ids the builder put into the user message: one per "### источник <id>" header.
  */
 AStringVector idsFromPrompt(const IOpenAIChat::Session& messages) {
@@ -675,15 +685,17 @@ TEST(PyramidBuildTest, EndpointOverrideReachesTheMock) {
 // --abort-after: once a completed digest has failed with no success behind it, no new digest is launched (the
 // first one burned all its attempts, the second is never started); the run reports the abort and a later one
 // resumes as usual.
-TEST(PyramidBuildTest, AbortAfterConsecutiveFailures) {
+// Requests that get no answer (the dead endpoint the guard was meant for) abort the run after --abort-after of
+// them in a row; an answer that came back and was rejected does not count.
+TEST(PyramidBuildTest, TransportFailuresAbortAfterConsecutiveFailures) {
+    MaintenanceJournalGuard guard("maintenance_log/pyramid_transport_abort.jsonl");
     Fixture f("pyramid_abort_diary");
     f.saveEntries();
 
-    bool endpointBroken = true;
+    bool endpointDead = true;
     EXPECT_CALL(*f.openAI, chatStreaming(testing::_, testing::_))
         .WillRepeatedly(Invoke([&](auto, IOpenAIChat::Session messages) {
-            return makeStreamingResponse(endpointBroken ? AString("просто текст без заголовка и без пунктов")
-                                                        : digestAnswerFor(messages));
+            return endpointDead ? makeNoAnswerResponse() : makeStreamingResponse(digestAnswerFor(messages));
         }));
     EXPECT_CALL(*f.openAI, embedding(testing::_, testing::_)).WillRepeatedly(Invoke([](auto&&...) {
         return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0 });
@@ -693,14 +705,16 @@ TEST(PyramidBuildTest, AbortAfterConsecutiveFailures) {
     options.abortAfter = 1;
     const auto first = f.run(options);
     EXPECT_EQ(first.built, 0);
-    EXPECT_EQ(first.failed, 1);   // digest 0001, after its three temperature-0 attempts
+    EXPECT_EQ(first.failed, 1);             // digest 0001, after its three dead requests
+    EXPECT_EQ(first.failedTransport, 1);
+    EXPECT_EQ(first.failedFormat, 0);
     EXPECT_EQ(first.abortedAfterFailures, 1);
     EXPECT_FALSE(first.budgetStopped);
     EXPECT_FALSE(first.limitReached);
     EXPECT_EQ(f.noteCount(), 0);
 
     // the later run: the endpoint is back, the pyramid is built as usual
-    endpointBroken = false;
+    endpointDead = false;
     const auto second = f.run(options);
     EXPECT_EQ(second.built, 2);
     EXPECT_EQ(second.failed, 0);
@@ -708,8 +722,34 @@ TEST(PyramidBuildTest, AbortAfterConsecutiveFailures) {
     EXPECT_EQ(f.noteCount(), 2);
 }
 
-// "In a row" means no success among the last n completed outcomes: a success resets the count, so an isolated
-// failure does not abort a run with --abort-after 2.
+// An answer that came back and was rejected — no heading, unparsable, a stub — is a content failure: it proves
+// the endpoint alive and must never trip the guard, not even one made of nothing else.
+TEST(PyramidBuildTest, ContentFailuresNeverAbort) {
+    Fixture f("pyramid_content_no_abort_diary");
+    f.saveEntries();
+
+    EXPECT_CALL(*f.openAI, chatStreaming(testing::_, testing::_))
+        .Times(6)   // two clusters, three temperature-0 attempts each: nothing stops the run
+        .WillRepeatedly(Invoke([](auto, auto) {
+            return makeStreamingResponse(AString("просто текст без заголовка и без пунктов"));
+        }));
+    EXPECT_CALL(*f.openAI, embedding(testing::_, testing::_)).WillRepeatedly(Invoke([](auto&&...) {
+        return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0 });
+    }));
+
+    auto options = pyramid::BuildOptions {};
+    options.abortAfter = 1;
+    const auto result = f.run(std::move(options));
+    EXPECT_EQ(result.built, 0);
+    EXPECT_EQ(result.failed, 2);
+    EXPECT_EQ(result.failedTransport, 0);
+    EXPECT_EQ(result.failedFormat, 2);
+    EXPECT_EQ(result.abortedAfterFailures, 0);
+    EXPECT_EQ(f.noteCount(), 0);
+}
+
+// "In a row" means no answered digest among the last n completed outcomes: a success resets the count, so an
+// isolated failure does not abort a run with --abort-after 2.
 TEST(PyramidBuildTest, SuccessResetsTheConsecutiveFailureCount) {
     Fixture f("pyramid_reset_diary");
     f.saveEntries();
@@ -719,8 +759,7 @@ TEST(PyramidBuildTest, SuccessResetsTheConsecutiveFailureCount) {
         .WillRepeatedly(Invoke([&](auto, IOpenAIChat::Session messages) {
             ++chatCalls;
             // digest 0001 burns its three attempts, digest 0002 is built
-            return makeStreamingResponse(chatCalls <= 3 ? AString("просто текст без заголовка и без пунктов")
-                                                        : digestAnswerFor(messages));
+            return chatCalls <= 3 ? makeNoAnswerResponse() : makeStreamingResponse(digestAnswerFor(messages));
         }));
     EXPECT_CALL(*f.openAI, embedding(testing::_, testing::_)).WillRepeatedly(Invoke([](auto&&...) {
         return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0 });
@@ -731,6 +770,7 @@ TEST(PyramidBuildTest, SuccessResetsTheConsecutiveFailureCount) {
     const auto result = f.run(std::move(options));
     EXPECT_EQ(result.built, 1);
     EXPECT_EQ(result.failed, 1);
+    EXPECT_EQ(result.failedTransport, 1);
     EXPECT_EQ(result.abortedAfterFailures, 0);
     EXPECT_EQ(chatCalls, 4);   // both clusters were attempted
     EXPECT_EQ(f.noteCount(), 1);
@@ -936,8 +976,10 @@ TEST(PyramidBuildTest, JournalsFailedDigests) {
     const auto events = journalEvents(guard);
     const auto digests = eventsOf(events, "pyramid.digest");
     ASSERT_EQ(digests.size(), 2u);
-    // the first digest burned its three temperature-0 attempts and failed
+    // the first digest burned its three temperature-0 attempts and failed: a content failure — the endpoint
+    // answered every time, so the reason is format, not transport
     EXPECT_EQ(digests[0]["outcome"].asString(), "failed");
+    EXPECT_EQ(digests[0]["reason"].asString(), "format");
     EXPECT_EQ(digests[0]["attempts"].asLongInt(), 3);
     EXPECT_EQ(digests[0]["id"].asString(), "digest-L1-0001");
     EXPECT_EQ(digests[1]["outcome"].asString(), "built");
@@ -946,7 +988,43 @@ TEST(PyramidBuildTest, JournalsFailedDigests) {
     ASSERT_EQ(done.size(), 1u);
     EXPECT_EQ(done.first()["built"].asLongInt(), 1);
     EXPECT_EQ(done.first()["failed"].asLongInt(), 1);
+    EXPECT_EQ(done.first()["failed_transport"].asLongInt(), 0);
+    EXPECT_EQ(done.first()["failed_format"].asLongInt(), 1);
     EXPECT_EQ(done.first()["stopped_by"].asString(), "complete");
+}
+
+// The journal tells a dead endpoint from a rejected answer: a failed pyramid.digest carries reason=transport
+// when the requests got no answer.
+TEST(PyramidBuildTest, JournalsTransportFailures) {
+    MaintenanceJournalGuard guard("maintenance_log/pyramid_transport_abort.jsonl");
+    Fixture f("pyramid_journals_transport_diary");
+    f.saveEntries();
+
+    EXPECT_CALL(*f.openAI, chatStreaming(testing::_, testing::_)).WillRepeatedly(Invoke([](auto, auto) {
+        return makeNoAnswerResponse();
+    }));
+    EXPECT_CALL(*f.openAI, embedding(testing::_, testing::_)).WillRepeatedly(Invoke([](auto&&...) {
+        return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0 });
+    }));
+
+    const auto session = maintenance_log::begin("sleep");
+    auto options = pyramid::BuildOptions {};
+    options.session = session;
+    const auto result = f.run(std::move(options));
+    ASSERT_EQ(result.failed, 2);   // no --abort-after: both clusters burn their attempts
+    ASSERT_EQ(result.failedTransport, 2);
+
+    const auto events = journalEvents(guard);
+    const auto digests = eventsOf(events, "pyramid.digest");
+    ASSERT_EQ(digests.size(), 2u);
+    EXPECT_EQ(digests[0]["outcome"].asString(), "failed");
+    EXPECT_EQ(digests[0]["reason"].asString(), "transport");
+    EXPECT_EQ(digests[0]["attempts"].asLongInt(), 3);
+
+    const auto done = eventsOf(events, "pyramid.done");
+    ASSERT_EQ(done.size(), 1u);
+    EXPECT_EQ(done.first()["failed_transport"].asLongInt(), 2);
+    EXPECT_EQ(done.first()["failed_format"].asLongInt(), 0);
 }
 
 // ---------------------------------------------------------------- the nightly build (buildIncremental)
@@ -1324,19 +1402,19 @@ void saveFourGroups(Fixture& f) {
     }
 }
 
-// Three digests failing in a row stop the run: nothing more is launched, and a later run resumes where it
-// stopped.
-TEST(PyramidIncrementalTest, ThreeFailuresInARowAbortAndALaterRunResumes) {
+// Three digests whose requests get no answer in a row stop the night: nothing more is launched, and a later run
+// resumes where it stopped. Rejected answers (the endpoint answering) do not stop it — the nightly build always
+// runs to the end.
+TEST(PyramidIncrementalTest, TransportFailuresAbortAndALaterRunResumes) {
     Fixture f("pyramid_incremental_abort_diary");
     saveFourGroups(f);
 
-    bool endpointBroken = true;
+    bool endpointDead = true;
     int chatCalls = 0;
     EXPECT_CALL(*f.openAI, chatStreaming(testing::_, testing::_))
         .WillRepeatedly(Invoke([&](auto, IOpenAIChat::Session messages) {
             ++chatCalls;
-            return makeStreamingResponse(endpointBroken ? AString("просто текст без заголовка и без пунктов")
-                                                        : incrementalDigestAnswerFor(messages));
+            return endpointDead ? makeNoAnswerResponse() : makeStreamingResponse(incrementalDigestAnswerFor(messages));
         }));
     EXPECT_CALL(*f.openAI, embedding(testing::_, testing::_)).WillRepeatedly(Invoke([](auto&&...) {
         return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0 });
@@ -1346,18 +1424,47 @@ TEST(PyramidIncrementalTest, ThreeFailuresInARowAbortAndALaterRunResumes) {
     options.abortAfter = 3;
     const auto first = f.runIncremental(options);
     EXPECT_EQ(first.built, 0);
-    EXPECT_EQ(first.failed, 3);            // three digests, each after its three temperature-0 attempts
+    EXPECT_EQ(first.failed, 3);            // three digests, each after its three dead requests
+    EXPECT_EQ(first.failedTransport, 3);
+    EXPECT_EQ(first.failedFormat, 0);
     EXPECT_EQ(first.abortedAfterFailures, 3);
     EXPECT_EQ(first.levels, 0);
     EXPECT_EQ(chatCalls, 9);               // the fourth cluster was never launched
     EXPECT_EQ(f.noteCount(), 0);
 
-    endpointBroken = false;
+    endpointDead = false;
     const auto second = f.runIncremental(options);
     EXPECT_EQ(second.built, 4);
     EXPECT_EQ(second.failed, 0);
     EXPECT_EQ(second.abortedAfterFailures, 0);
     EXPECT_EQ(f.noteCount(), 4);
+}
+
+// The night the rehearsal vault actually had: every request answered, the answers for the indigestible clusters
+// rejected, three (or more) of them in a row — and the build still walks every cluster to the end. The
+// abort-after guard is for a dead endpoint only.
+TEST(PyramidIncrementalTest, ContentFailuresNeverStopTheNight) {
+    Fixture f("pyramid_incremental_content_diary");
+    saveFourGroups(f);
+
+    EXPECT_CALL(*f.openAI, chatStreaming(testing::_, testing::_))
+        .Times(12)   // four clusters, three temperature-0 attempts each: every cluster gets its chance
+        .WillRepeatedly(Invoke([](auto, auto) {
+            return makeStreamingResponse(AString("просто текст без заголовка и без пунктов"));
+        }));
+    EXPECT_CALL(*f.openAI, embedding(testing::_, testing::_)).WillRepeatedly(Invoke([](auto&&...) {
+        return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0 });
+    }));
+
+    auto options = pyramid::BuildOptions {};
+    options.abortAfter = 3;
+    const auto result = f.runIncremental(std::move(options));
+    EXPECT_EQ(result.built, 0);
+    EXPECT_EQ(result.failed, 4);
+    EXPECT_EQ(result.failedFormat, 4);
+    EXPECT_EQ(result.failedTransport, 0);
+    EXPECT_EQ(result.abortedAfterFailures, 0);
+    EXPECT_EQ(f.noteCount(), 0);
 }
 
 // --limit stops the run after the given number of digests; --dry-run calls no model and writes nothing, but

@@ -57,13 +57,14 @@ def journal_text():
            outcome="built", attempts=1, links_retried=1, links_code=3, links_model=10, links_repaired=0,
            seconds=41.0),
         ev("2026-12-11T11:06:00.000Z", "20261211-110000", "cli", "pyramid.digest", level=1, id="digest-L1-0002",
-           outcome="failed", attempts=3, seconds=120.0),
+           outcome="failed", reason="transport", attempts=3, seconds=120.0),
         ev("2026-12-11T11:07:00.000Z", "20261211-110000", "cli", "pyramid.level_done", level=1, built=5,
            failed=1, kept=2, digests=30),
-        ev("2026-12-11T11:08:00.000Z", "20261211-110000", "cli", "pyramid.done", built=5, failed=1, kept=2,
+        ev("2026-12-11T11:08:00.000Z", "20261211-110000", "cli", "pyramid.done", built=5, failed=1,
+           failed_transport=1, failed_format=0, kept=2,
            levels=1, entries_used=900, entries_skipped=3, seconds=480.0, stopped_by="aborted"),
         ev("2026-12-11T11:08:01.000Z", "20261211-110000", "cli", "session.end", seconds=480.5, outcome="aborted",
-           error="3 digests failed in a row (--abort-after)"),
+           error="1 request in a row got no answer (--abort-after)"),
         # -- a dry-run linkify
         ev("2026-12-11T11:30:00.000Z", "20261211-113000", "cli", "session.begin"),
         ev("2026-12-11T11:30:04.000Z", "20261211-113000", "cli", "linkify.done", applied=False, mode="titles",
@@ -125,11 +126,12 @@ class ReportTest(unittest.TestCase):
         self.assertEqual((acted["written_titles"], acted["not_written_titles"]),
                          (["Белка"], ["Незнакомец"]))
 
-    # 2 the aborted cli build: the outcome, the digest counters, the link sums, why it stopped
+    # 2 the aborted cli build: the outcome, the digest counters split into no answer vs rejected, the link
+    #    sums, why it stopped
     def test_aborted_build(self):
         s = self.by_id("20261211-110000")
         self.assertEqual(s["outcome"], "aborted")
-        self.assertEqual(s["error"], "3 digests failed in a row (--abort-after)")
+        self.assertEqual(s["error"], "1 request in a row got no answer (--abort-after)")
         self.assertEqual(mr.duration_str(s["begin_ts"], s["end_ts"]), "0:08:01")
         p = s["pyramid"]
         self.assertEqual(p["plan"]["entries_used"], 900)
@@ -137,6 +139,7 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(p["plan"]["clusters"], 30)
         self.assertEqual(p["levels"][1], {"built": 5, "failed": 1, "kept": 2, "digests": 30})
         self.assertEqual((p["digests"], p["failed"]), (2, 1))
+        self.assertEqual((p["failed_transport"], p["failed_format"]), (1, 0))
         self.assertEqual((p["retried"], p["repaired"]), (1, 0))
         self.assertEqual((p["links_model"], p["links_code"]), (10, 3))
         self.assertEqual(p["stopped_by"], "aborted")
@@ -157,8 +160,9 @@ class ReportTest(unittest.TestCase):
         anomalies = "\n".join(self.report["anomalies"])
         self.assertIn("20261212-024000 (sleep): started", anomalies)
         self.assertIn("no session.end", anomalies)
-        self.assertIn("20261211-110000 (cli): aborted: 3 digests failed in a row (--abort-after)", anomalies)
-        self.assertIn("20261211-110000 (cli): 1 digest(s) failed", anomalies)
+        self.assertIn("20261211-110000 (cli): aborted: 1 request in a row got no answer (--abort-after)",
+                      anomalies)
+        self.assertIn("20261211-110000 (cli): 1 digest(s) failed, 1 of them without an answer", anomalies)
         self.assertIn("maintenance.error: diary-save: an entry was not stored: embedding failed", anomalies)
         self.assertIn("pages.list_enqueued at", anomalies)
         self.assertIn("never delivered", anomalies)
@@ -188,6 +192,7 @@ class ReportTest(unittest.TestCase):
         plain = mr.render_text(self.report)
         self.assertIn("20261211-024012  sleep", plain)
         self.assertIn("stopped by aborted", plain)
+        self.assertIn("digests 2 (1 failed (1 no answer, 0 rejected))", plain)
         self.assertIn("dry run, mode titles", plain)
         self.assertIn("pages written after the sleep: 1 created, 1 updated", plain)
         self.assertIn("created 1, grown 1, candidates 1", plain)

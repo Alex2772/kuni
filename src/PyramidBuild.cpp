@@ -721,6 +721,12 @@ struct Ctx {
 struct ChatResult {
     AString content;
     double seconds = 0.0;
+
+    /**
+     * @brief The request never produced an answer (timeout, connection, HTTP error): a transport failure, as
+     *       opposed to an answer that came back and was rejected.
+     */
+    bool threw = false;
 };
 
 /**
@@ -745,6 +751,7 @@ AFuture<ChatResult> chatOnce(Ctx& ctx, AString systemPrompt, AString userPrompt,
         auto response = co_await ctx.openAI.chat(std::move(params), std::move(messages));
         result.content = response.choices.at(0).message.content;
     } catch (const AException& e) {
+        result.threw = true;
         ALogger::warn(LOG_TAG) << "chat request failed: " << e.getMessage();
     }
     result.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
@@ -802,6 +809,13 @@ struct DigestOutcome {
     int linksRepaired = 0;
 
     double seconds = 0.0;
+
+    /**
+     * @brief Why the digest failed: `transport` (the endpoint gave no answer) or `format` (an answer came back
+     *       and was rejected); empty when built or budget-stopped.
+     */
+    AString failReason;
+
     AString id;
     AString fileName;
     AString title;
@@ -820,6 +834,7 @@ AFuture<DigestOutcome> buildOne(Ctx& ctx, int level, int n, const AVector<Item>&
 
     AOptional<DigestAnswer> kept;
     int attempts = 0;
+    bool lastThrew = false;   // the last request gave no answer: the endpoint, not the answer, is the problem
     for (;;) {
         if (ctx.budget.exhausted()) {
             if (attempts == 0) {
@@ -832,6 +847,7 @@ AFuture<DigestOutcome> buildOne(Ctx& ctx, int level, int n, const AVector<Item>&
         auto raw = co_await chatOnce(ctx, systemPrompt, userPrompt, 0.f);
         outcome.seconds += raw.seconds;
         ++attempts;
+        lastThrew = raw.threw;
         auto parsed = parseAnswer(raw.content);
         if (!parsed.hasValue()) {
             if (attempts < MAX_ATTEMPTS) {
@@ -864,8 +880,10 @@ AFuture<DigestOutcome> buildOne(Ctx& ctx, int level, int n, const AVector<Item>&
 
     if (!kept.hasValue()) {
         outcome.attempts = attempts;
+        outcome.failReason = lastThrew ? "transport" : "format";
         ALogger::warn(LOG_TAG)
-          << "L{} {:04} failed after {} attempts ({:.1f}s)"_format(level, n, attempts, outcome.seconds);
+          << "L{} {:04} failed after {} attempts ({:.1f}s, {})"_format(level, n, attempts, outcome.seconds,
+                                                                       outcome.failReason);
         co_return outcome;
     }
 
@@ -956,6 +974,7 @@ void journalDigest(const maintenance_log::Session& session, int level, const Dig
                                .id = outcome.id,
                                .outcome = "failed",
                                .attempts = outcome.attempts,
+                               .reason = outcome.failReason,
                                .seconds = outcome.seconds });
     }
 }
@@ -1300,7 +1319,15 @@ struct IncrementalRun {
     const maintenance_log::Session& session;
     int built = 0;                  // digests built by the whole run so far
     int failed = 0;
-    int consecutiveFailures = 0;    // completed outcomes in a row that failed, run-wide (see BuildOptions::abortAfter)
+    int failedTransport = 0;        // of the failed: the endpoint gave no answer
+    int failedFormat = 0;           // of the failed: an answer came back and was rejected
+
+    /**
+     * @brief Completed digests in a row whose requests got no answer, run-wide: the guard
+     *       {@link BuildOptions::abortAfter} was meant for. Any answer that came back — kept or rejected —
+     *       proves the endpoint alive and resets the count.
+     */
+    int consecutiveTransportFailures = 0;
 };
 
 /**
@@ -1328,7 +1355,7 @@ AFuture<BatchOutcome> buildClusterBatches(IncrementalRun& run, int level, int fi
     const auto& options = run.options;
     const auto streams = std::clamp<std::size_t>(config().pyramidBuildStreams, 1, 16);
     const auto abortTriggered = [&] {
-        return options.abortAfter > 0 && run.consecutiveFailures >= options.abortAfter;
+        return options.abortAfter > 0 && run.consecutiveTransportFailures >= options.abortAfter;
     };
     int n = firstNumber;
     std::size_t next = 0;
@@ -1367,7 +1394,7 @@ AFuture<BatchOutcome> buildClusterBatches(IncrementalRun& run, int level, int fi
                 flags += " links-repaired";
             }
             if (digest.ok) {
-                run.consecutiveFailures = 0;
+                run.consecutiveTransportFailures = 0;
                 ++run.built;
                 ++batchBuilt;
                 ++outcome.built;
@@ -1375,9 +1402,19 @@ AFuture<BatchOutcome> buildClusterBatches(IncrementalRun& run, int level, int fi
                 ALogger::info(LOG_TAG) << "L{} {:04} done {} ({:.1f}s){}"_format(
                   level, flight.n, digest.id, digest.seconds, flags);
             } else if (!digest.budgetStopped) {
-                ++run.consecutiveFailures;
+                if (digest.failReason == "transport") {
+                    ++run.consecutiveTransportFailures;
+                    ++run.failedTransport;
+                } else {
+                    // an answer came back and was rejected: the endpoint is alive, the guard above does not
+                    // care — this cluster is the give-up cache's business
+                    run.consecutiveTransportFailures = 0;
+                    ++run.failedFormat;
+                }
+                ++run.failed;
                 ++outcome.failed;
-                ALogger::warn(LOG_TAG) << "L{} {:04} failed {}"_format(level, flight.n, digest.id);
+                ALogger::warn(LOG_TAG) << "L{} {:04} failed {} ({})"_format(level, flight.n, digest.id,
+                                                                            digest.failReason);
             }
             journalDigest(run.session, level, digest);
         }
@@ -1608,16 +1645,20 @@ AFuture<BuildResult> buildIncremental(BuildOptions options, Diary& diary) {
             if (batch.stoppedBy == "budget") {
                 result.budgetStopped = true;
             } else if (batch.stoppedBy == "aborted") {
-                result.abortedAfterFailures = run.consecutiveFailures;
+                result.abortedAfterFailures = run.consecutiveTransportFailures;
             } else if (batch.stoppedBy == "limit") {
                 result.limitReached = true;
             }
+            result.failedTransport = run.failedTransport;
+            result.failedFormat = run.failedFormat;
             const auto stoppedBy = stoppedByOf();
             ALogger::info(LOG_TAG) << "STOP at level 1: {} built, {} failed ({})"_format(
               result.built, result.failed, stoppedBy);
             maintenance_log::log(session, "pyramid.done",
                                  { .built = result.built,
                                    .failed = result.failed,
+                                   .failedTransport = result.failedTransport,
+                                   .failedFormat = result.failedFormat,
                                    .kept = 0,
                                    .levels = highestBuilt,
                                    .entriesUsed = result.entriesUsed,
@@ -1713,7 +1754,7 @@ AFuture<BuildResult> buildIncremental(BuildOptions options, Diary& diary) {
             if (batch.stoppedBy == "budget") {
                 result.budgetStopped = true;
             } else if (batch.stoppedBy == "aborted") {
-                result.abortedAfterFailures = run.consecutiveFailures;
+                result.abortedAfterFailures = run.consecutiveTransportFailures;
             } else if (batch.stoppedBy == "limit") {
                 result.limitReached = true;
             }
@@ -1722,11 +1763,15 @@ AFuture<BuildResult> buildIncremental(BuildOptions options, Diary& diary) {
     }
 
     result.levels = highestBuilt;
+    result.failedTransport = run.failedTransport;
+    result.failedFormat = run.failedFormat;
     const auto wallSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - startedAt).count();
     const auto stoppedBy = stoppedByOf();
     maintenance_log::log(session, "pyramid.done",
                          { .built = result.built,
                            .failed = result.failed,
+                           .failedTransport = result.failedTransport,
+                           .failedFormat = result.failedFormat,
                            .kept = 0,
                            .levels = result.levels,
                            .entriesUsed = result.entriesUsed,
@@ -1808,11 +1853,14 @@ AFuture<BuildResult> build(BuildOptions options, Diary& diary) {
 
     int level = 1;
     int builtThisRun = 0;
-    // completed digests in a row that failed, run-wide: a success resets it, the budget-stop outcome never
-    // touches it (see BuildOptions::abortAfter)
-    int consecutiveFailures = 0;
+    int failedTransport = 0;
+    int failedFormat = 0;
+    // completed digests in a row whose requests got no answer, run-wide: the guard was meant for a dead
+    // endpoint, and any answer that came back — kept or rejected — proves it alive and resets the count. A
+    // rejected answer is the give-up cache's business, not the abort guard's.
+    int consecutiveTransportFailures = 0;
     const auto abortTriggered = [&] {
-        return options.abortAfter > 0 && consecutiveFailures >= options.abortAfter;
+        return options.abortAfter > 0 && consecutiveTransportFailures >= options.abortAfter;
     };
     for (;;) {
         if (!levelInputsReady) {
@@ -1898,7 +1946,7 @@ AFuture<BuildResult> build(BuildOptions options, Diary& diary) {
                 flags += " links-repaired";
             }
             if (outcome.ok) {
-                consecutiveFailures = 0;
+                consecutiveTransportFailures = 0;
                 ++builtThisRun;
                 ++builtLevel;
                 ++result.built;
@@ -1907,10 +1955,17 @@ AFuture<BuildResult> build(BuildOptions options, Diary& diary) {
                   level, done, total, outcome.id, outcome.seconds,
                   codepointLength(outcome.title) + codepointLength(outcome.body), flags);
             } else if (!outcome.budgetStopped) {
-                ++consecutiveFailures;
+                if (outcome.failReason == "transport") {
+                    ++consecutiveTransportFailures;
+                    ++failedTransport;
+                } else {
+                    consecutiveTransportFailures = 0;
+                    ++failedFormat;
+                }
                 ++failedLevel;
                 ++result.failed;
-                ALogger::warn(LOG_TAG) << "L{} {}/{} failed {}"_format(level, done, total, outcome.id);
+                ALogger::warn(LOG_TAG) << "L{} {}/{} failed {} ({})"_format(level, done, total, outcome.id,
+                                                                            outcome.failReason);
             }
             journalDigest(session, level, outcome);
         }
@@ -1934,11 +1989,12 @@ AFuture<BuildResult> build(BuildOptions options, Diary& diary) {
 
         if (result.budgetStopped || aborted || (options.limit > 0 && builtThisRun >= options.limit)) {
             result.limitReached = !result.budgetStopped && !aborted;
-            result.abortedAfterFailures = aborted ? consecutiveFailures : 0;
+            result.abortedAfterFailures = aborted ? consecutiveTransportFailures : 0;
             ALogger::info(LOG_TAG) << "STOP at level {}: {}/{} digests done | {}"_format(
               level, levelRows.size(), clusters.size(),
               result.budgetStopped ? "budget exhausted"
-                                   : aborted ? "{} digests failed in a row (--abort-after)"_format(consecutiveFailures)
+                                   : aborted ? "{} requests in a row got no answer (--abort-after)"_format(
+                                                 consecutiveTransportFailures)
                                              : "limit reached");
             break;
         }
@@ -1978,6 +2034,8 @@ AFuture<BuildResult> build(BuildOptions options, Diary& diary) {
     }
 
     const auto wallSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - startedAt).count();
+    result.failedTransport = failedTransport;
+    result.failedFormat = failedFormat;
     const auto stoppedBy = [&] -> const char* {
         if (result.budgetStopped) {
             return "budget";
@@ -1993,6 +2051,8 @@ AFuture<BuildResult> build(BuildOptions options, Diary& diary) {
     maintenance_log::log(session, "pyramid.done",
                          { .built = result.built,
                            .failed = result.failed,
+                           .failedTransport = result.failedTransport,
+                           .failedFormat = result.failedFormat,
                            .kept = result.kept,
                            .levels = result.levels,
                            .entriesUsed = result.entriesUsed,
