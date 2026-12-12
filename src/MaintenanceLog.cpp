@@ -135,9 +135,12 @@ AJson Fields::toJson() const {
     put("level", level);
     put("id", id);
     put("outcome", outcome);
+    put("reason", reason);
     put("attempts", attempts);
     put("built", built);
     put("failed", failed);
+    put("failed_transport", failedTransport);
+    put("failed_format", failedFormat);
     put("kept", kept);
     put("digests", digests);
     put("levels", levels);

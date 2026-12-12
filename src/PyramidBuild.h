@@ -54,13 +54,16 @@ struct BuildOptions {
     double budgetSeconds = 0.0;
 
     /**
-     * @brief Stop launching new digests once this many completed digests in a row have failed (0 = never abort);
-     *       the digests in flight finish.
+     * @brief Stop launching new digests once this many completed digests in a row got no answer from the
+     *       endpoint (0 = never abort); the digests in flight finish.
      * @details
-     * "In a row" means: no success among the last `abortAfter` completed outcomes of the run. A digest that gave
-     * up after its temperature-0 attempts is one failure, the budget-stop outcome (nothing spent) counts as
-     * neither, and every success resets the count. The run stops cleanly and a later one resumes as usual: an
-     * endpoint that went away must not burn the whole budget.
+     * The guard is for a dead endpoint, and it counts transport failures only: a request that threw (timeout,
+     * connection, HTTP error) with no answer. An answer that came back and was rejected — no heading, unparsable,
+     * a stub, broken links beyond repair — proves the endpoint alive: it is a content failure, it never counts
+     * here and never stops the night (indigestible clusters are the give-up cache's business). "In a row" means:
+     * no answered digest among the last `abortAfter` completed outcomes of the run; the budget-stop outcome
+     * (nothing spent) counts as neither. The run stops cleanly and a later one resumes as usual: an endpoint
+     * that went away must not burn the whole budget.
      */
     int abortAfter = 0;
 
@@ -144,6 +147,18 @@ struct BuildResult {
     int failed = 0;
 
     /**
+     * @brief Of {@link failed}: the requests got no answer (timeout, connection, HTTP error). Only these count
+     *       toward {@link BuildOptions::abortAfter}.
+     */
+    int failedTransport = 0;
+
+    /**
+     * @brief Of {@link failed}: an answer came back and was rejected (no heading, unparsable, a stub, broken
+     *       links beyond repair). The endpoint answered: the abort guard ignores these.
+     */
+    int failedFormat = 0;
+
+    /**
      * @brief Digests whose note already existed in the output folder and was kept, not rebuilt.
      */
     int kept = 0;
@@ -164,8 +179,8 @@ struct BuildResult {
     bool limitReached = false;
 
     /**
-     * @brief The run stopped because this many digests in a row had failed ({@link BuildOptions::abortAfter});
-     *       0 = no abort.
+     * @brief The run stopped because this many digests in a row got no answer from the endpoint
+     *       ({@link BuildOptions::abortAfter}); 0 = no abort.
      */
     int abortedAfterFailures = 0;
 

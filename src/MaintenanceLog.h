@@ -29,10 +29,11 @@
  * - `session.begin` {trigger}; `session.end` {seconds, outcome, error?} — `outcome` is one of `done`, `failed`,
  *   `aborted`, `limit`, `budget`;
  * - `pyramid.plan` {entries_used, entries_skipped, clusters} — level 1's plan; `pyramid.level_done` {level, built,
- *   failed, kept, digests}; `pyramid.digest` {level, id, outcome, attempts, links_retried, links_code, links_model,
- *   links_repaired, seconds} — one line per digest, `outcome` is `built` or `failed`; `pyramid.done` {built, failed,
- *   kept, levels, entries_used, entries_skipped, seconds, stopped_by} — `stopped_by` is one of `complete`, `limit`,
- *   `budget`, `aborted`;
+ *   failed, kept, digests}; `pyramid.digest` {level, id, outcome, reason?, attempts, links_retried, links_code,
+ *   links_model, links_repaired, seconds} — one line per digest, `outcome` is `built` or `failed` (then `reason`
+ *   tells `transport` — the endpoint gave no answer — from `format` — an answer came back and was rejected);
+ *   `pyramid.done` {built, failed, failed_transport, failed_format, kept, levels, entries_used, entries_skipped,
+ *   seconds, stopped_by} — `stopped_by` is one of `complete`, `limit`, `budget`, `aborted`;
  * - `linkify.done` {applied, mode, scanned_entries, changed_entries, links_entries, scanned_digests,
  *   changed_digests, links_digests, scanned_pages, changed_pages, links_pages, seconds} — `mode` is `titles` or
  *   `titles+aliases`; a dry run is journaled too, with `applied: false`;
@@ -69,8 +70,17 @@ struct Fields {
     AOptional<AString> outcome;
 
     AOptional<int> attempts;          ///< pyramid.digest: requests spent on the digest (the heated retry included).
+
+    /**
+     * @brief pyramid.digest, outcome `failed`: `transport` (the endpoint gave no answer) or `format` (an answer
+     *       came back and was rejected).
+     */
+    AOptional<AString> reason;
+
     AOptional<int> built;             ///< digests (or pages) written by this run / this level.
     AOptional<int> failed;            ///< digests whose answer never became a note.
+    AOptional<int> failedTransport;   ///< of `failed`: the requests got no answer (a dead endpoint's count).
+    AOptional<int> failedFormat;      ///< of `failed`: an answer came back and was rejected.
     AOptional<int> kept;              ///< digests kept from previous runs.
     AOptional<int> digests;           ///< pyramid.level_done: digests the level holds after the run.
     AOptional<int> levels;            ///< pyramid.done: the level the run stopped on.

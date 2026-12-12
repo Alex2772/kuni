@@ -280,7 +280,8 @@ static int pyramidBuildCmd(AStringVector args) {
             summary += ", {} kept"_format(result.kept);
         }
         if (result.failed > 0) {
-            summary += ", {} failed"_format(result.failed);
+            summary += ", {} failed ({} no answer, {} rejected)"_format(result.failed, result.failedTransport,
+                                                                        result.failedFormat);
         }
         summary += "; entries used {}, skipped {}"_format(result.entriesUsed, result.entriesSkipped);
         const auto outcome = [&] -> const char* {
@@ -289,7 +290,8 @@ static int pyramidBuildCmd(AStringVector args) {
                 return "budget";
             }
             if (result.abortedAfterFailures > 0) {
-                summary += "; stopped: {} digests failed in a row (--abort-after)"_format(result.abortedAfterFailures);
+                summary += "; stopped: {} requests in a row got no answer (--abort-after)"_format(
+                  result.abortedAfterFailures);
                 return "aborted";
             }
             if (result.limitReached) {
