@@ -192,12 +192,15 @@ static int diaryMigrateCmd(AStringVector args) {
  * Diary::embedMissingDigests}; at most 4 requests are in flight (the shared gate). Writes only the embedding
  * sidecar: the notes of the vault are rewritten byte for byte (what a save does), digest notes are not touched.
  * Failed requests are counted, not retried — a second run picks them up. `--dry-run` scans and reports, sends
- * nothing. `--entries` / `--digests` restrict the kinds; `--all` and the default (no flag) mean both.
+ * nothing. `--entries` / `--digests` restrict the kinds; `--all` and the default (no flag) mean both. `--diary
+ * <path>` names the diary directory (the application's working directory is not always the diary's); the default
+ * is `data/diary` next to the config of the working directory.
  */
 static int diaryEmbedCmd(AStringVector args) {
     bool dryRun = false;
     bool doEntries = false;
     bool doDigests = false;
+    AOptional<AString> diaryDir;
     for (size_t i = 0; i < args.size(); ++i) {
         if (args[i] == "--dry-run") {
             dryRun = true;
@@ -208,9 +211,12 @@ static int diaryEmbedCmd(AStringVector args) {
         } else if (args[i] == "--all") {
             doEntries = true;
             doDigests = true;
+        } else if (args[i] == "--diary" && i + 1 < args.size()) {
+            diaryDir = args[++i];
         } else {
             std::cerr << "unknown option: " << args[i].toStdString() << "\n"
-                      << "usage: kuni diary-embed [--dry-run] [--entries|--digests|--all]" << std::endl;
+                      << "usage: kuni diary-embed [--dry-run] [--entries|--digests|--all] [--diary <path>]"
+                      << std::endl;
             return 2;
         }
     }
@@ -221,20 +227,22 @@ static int diaryEmbedCmd(AStringVector args) {
     IEventLoop::Handle h(&gEventLoop);
     try {
         auto openAI = _new<OpenAIChatImpl>();
-        Diary diary(Diary::Init { .diaryDir = "data/diary", .openAI = _<IOpenAIChat>(openAI) });
+        Diary diary(Diary::Init { .diaryDir = diaryDir.valueOr("data/diary"), .openAI = _<IOpenAIChat>(openAI) });
 
         const auto missing = diary.findEmbeddingsMissing(doEntries, doDigests);
         AString scanned;
         if (doEntries) {
             scanned += "{} entr{} ({} current)"_format(missing.scannedEntries,
-                                                       missing.scannedEntries == 1 ? "y" : "ies", missing.currentEntries);
+                                                       missing.scannedEntries == 1 ? "y" : "ies",
+                                                       missing.currentEntries);
         }
         if (doEntries && doDigests) {
             scanned += " and ";
         }
         if (doDigests) {
             scanned += "{} digest{} ({} current)"_format(missing.scannedDigests,
-                                                         missing.scannedDigests == 1 ? "" : "s", missing.currentDigests);
+                                                         missing.scannedDigests == 1 ? "" : "s",
+                                                         missing.currentDigests);
         }
         const auto toEmbed = missing.entryIds.size() + missing.digests.size();
         std::cout << "diary-embed: scanned " << scanned << "\n";
