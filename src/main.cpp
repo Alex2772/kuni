@@ -233,15 +233,17 @@ static int diaryEmbedCmd(AStringVector args) {
         std::cerr << "--in-flight must be a positive number" << std::endl;
         return 2;
     }
+    // 0 means the default; anything above the cap narrows back down to it
+    const auto inFlightLimit =
+      inFlight == 0 ? Diary::MAX_LAZY_EMBEDDINGS_IN_FLIGHT
+                    : std::min<std::size_t>(inFlight, Diary::MAX_LAZY_EMBEDDINGS_IN_FLIGHT);
     IEventLoop::Handle h(&gEventLoop);
     try {
         auto openAI = _new<OpenAIChatImpl>();
         Diary diary(Diary::Init {
           .diaryDir = diaryDir.valueOr("data/diary"),
           .openAI = _<IOpenAIChat>(openAI),
-          .maxEmbeddingsInFlight =
-            inFlight == 0 ? Diary::MAX_LAZY_EMBEDDINGS_IN_FLIGHT
-                          : std::min<std::size_t>(inFlight, Diary::MAX_LAZY_EMBEDDINGS_IN_FLIGHT),
+          .maxEmbeddingsInFlight = inFlightLimit,
         });
 
         const auto missing = diary.findEmbeddingsMissing(doEntries, doDigests);
@@ -260,7 +262,10 @@ static int diaryEmbedCmd(AStringVector args) {
                                                          missing.currentDigests);
         }
         const auto toEmbed = missing.entryIds.size() + missing.digests.size();
-        std::cout << "diary-embed: scanned " << scanned << "\n";
+        const auto inFlightLimit =
+          inFlight == 0 ? Diary::MAX_LAZY_EMBEDDINGS_IN_FLIGHT
+                        : std::min<std::size_t>(inFlight, Diary::MAX_LAZY_EMBEDDINGS_IN_FLIGHT);
+        std::cout << "diary-embed: scanned " << scanned << "; in-flight " << inFlightLimit << "\n";
         if (dryRun) {
             std::cout << "diary-embed (dry run): would embed " << toEmbed << ", nothing sent\n";
             return 0;
