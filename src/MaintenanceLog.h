@@ -38,7 +38,8 @@
  * - `linkify.done` {applied, mode, scanned_entries, changed_entries, links_entries, scanned_digests,
  *   changed_digests, links_digests, scanned_pages, changed_pages, links_pages, seconds} — `mode` is `titles` or
  *   `titles+aliases`; a dry run is journaled too, with `applied: false`;
- * - `page.written` {title, created, entries_linked?} — each page the save path writes in a dump;
+ * - `page.written` {title, created, entries_linked?, dropped_aliases?} — each page the save path writes in a
+ *   dump, `dropped_aliases` naming what the collision rule stripped;
  *   `page.draft_rejected` {title, reason, about?, what?} — a draft the nightly pass wrote that is not about
  *   its subject (reason: `mechanical`, or `model-someone-else` / `model-unparsable` from the model check);
  *   `dump.saved` {entries, pages_created, pages_updated, pieces_rejected} — once per dump, at the end;
@@ -106,6 +107,11 @@ struct Fields {
      *       did not parse).
      */
     AOptional<AString> about;
+
+    /**
+     * @brief page.written: the aliases the collision rule dropped (the names another page already claims).
+     */
+    AOptional<AStringVector> droppedAliases;
 
     AOptional<int> pagesCreated;      ///< dump.saved: pages the dump created.
     AOptional<int> pagesUpdated;      ///< dump.saved: pages the dump replaced.

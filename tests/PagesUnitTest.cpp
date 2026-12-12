@@ -701,6 +701,147 @@ TEST(PagesUnit, PagePieceLinksOtherPagesButNotItselfAndKeepsHeaderLines) {
 }
 
 // =====================================================================
+// A name belongs to one page: the alias collision rule
+// =====================================================================
+
+// The first page to claim a name keeps it: a piece's alias that folds onto another page's title or alias is
+// dropped, logged and journaled (dropped_aliases on page.written). A rewrite does not collide with itself,
+// and the page's own title among its aliases is harmless.
+TEST(PagesUnit, PagePieceLosesAliasesClaimedByOtherPages) {
+    MaintenanceJournalGuard guard("pages_alias_collision.jsonl");
+    auto diaryDir = makePagesDiaryDir("pages_alias_collision_diary");
+    auto openAI = _new<OpenAIMock>();
+    Diary diary({ .diaryDir = diaryDir, .openAI = openAI });
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+    diary.pages().save(Pages::Page {
+      .title = "Белка",
+      .aliases = AStringVector { "Белочка" },
+      .note = "старшая сестра, живёт этажом выше",
+    });
+
+    auto entries = util::await_synchronously(util::diarySaveEntries(
+        diary,
+        "Page: Лиса\n"
+        "ID: 123456789\n"
+        "Aliases: Белка, белочка, Пётр Смирнов\n"
+        "Соседка сверху, для соседей она же Лисичка. Белка помогает ей с ремонтом.",
+        {}));
+
+    EXPECT_EQ(entries.size(), 0);   // a page piece, not an entry
+    const auto all = diary.pages().list();
+    ASSERT_EQ(all.size(), 2);
+    const auto& lisa = *std::find_if(all.begin(), all.end(), [](const auto& p) { return p.title == "Лиса"; });
+    // Белка collides with the other page's title, белочка (folded) with its alias: both dropped
+    ASSERT_EQ(lisa.aliases.size(), 1);
+    EXPECT_EQ(lisa.aliases.first(), "Пётр Смирнов");
+
+    const auto written = [&] {
+        for (const auto& line : readMaintenanceJournal(guard.file)) {
+            if (line["event"].asString() == "page.written") {
+                return line;
+            }
+        }
+        return AJson();
+    }();
+    ASSERT_EQ(written["title"].asString(), "Лиса");
+    const auto dropped = written["dropped_aliases"].asArray();
+    ASSERT_EQ(dropped.size(), 2);
+    EXPECT_EQ(dropped[0].asString(), "Белка");
+    EXPECT_EQ(dropped[1].asString(), "белочка");
+}
+
+TEST(PagesUnit, PageRewriteDoesNotCollideWithItself) {
+    MaintenanceJournalGuard guard("pages_alias_rewrite.jsonl");
+    auto diaryDir = makePagesDiaryDir("pages_alias_rewrite_diary");
+    auto openAI = _new<OpenAIMock>();
+    Diary diary({ .diaryDir = diaryDir, .openAI = openAI });
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+    diary.pages().save(Pages::Page {
+      .title = "Лиса",
+      .aliases = AStringVector { "Лисичка" },
+      .properties = { Pages::Property { .key = "id", .value = "123456789" } },
+      .note = "соседка сверху",
+    });
+
+    // she rewrites her own page (same title, same key) and keeps her own names
+    auto entries = util::await_synchronously(util::diarySaveEntries(
+        diary,
+        "Page: Лиса\n"
+        "ID: 123456789\n"
+        "Aliases: Лисичка, FoxRunner\n"
+        "Соседка сверху, переписанная начисто и всё ещё про то же самое.",
+        {}));
+
+    EXPECT_EQ(entries.size(), 0);
+    const auto all = diary.pages().list();
+    ASSERT_EQ(all.size(), 1);
+    ASSERT_EQ(all.first().aliases.size(), 2);
+    EXPECT_EQ(all.first().aliases[0], "Лисичка");
+    EXPECT_EQ(all.first().aliases[1], "FoxRunner");
+    bool anyDropped = false;
+    for (const auto& line : readMaintenanceJournal(guard.file)) {
+        anyDropped |= line.contains("dropped_aliases");
+    }
+    EXPECT_FALSE(anyDropped);
+}
+
+TEST(PagesUnit, OwnTitleAmongAliasesIsHarmless) {
+    MaintenanceJournalGuard guard("pages_alias_own_title.jsonl");
+    auto diaryDir = makePagesDiaryDir("pages_alias_own_title_diary");
+    auto openAI = _new<OpenAIMock>();
+    Diary diary({ .diaryDir = diaryDir, .openAI = openAI });
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+
+    auto entries = util::await_synchronously(util::diarySaveEntries(
+        diary,
+        "Page: Лиса\n"
+        "Aliases: Лиса, FoxRunner\n"
+        "Соседка сверху, довольно длинная заметка про неё и про кошек.",
+        {}));
+
+    EXPECT_EQ(entries.size(), 0);
+    const auto all = diary.pages().list();
+    ASSERT_EQ(all.size(), 1);
+    ASSERT_EQ(all.first().aliases.size(), 2);
+    EXPECT_EQ(all.first().aliases[0], "Лиса");
+    EXPECT_EQ(all.first().aliases[1], "FoxRunner");
+    bool anyDropped = false;
+    for (const auto& line : readMaintenanceJournal(guard.file)) {
+        anyDropped |= line.contains("dropped_aliases");
+    }
+    EXPECT_FALSE(anyDropped);
+}
+
+TEST(PagesUnit, FirstPageToClaimKeepsTheName) {
+    MaintenanceJournalGuard guard("pages_alias_first_claim.jsonl");
+    auto diaryDir = makePagesDiaryDir("pages_alias_first_claim_diary");
+    auto openAI = _new<OpenAIMock>();
+    Diary diary({ .diaryDir = diaryDir, .openAI = openAI });
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+
+    // one dump, two pieces: Лиса claims FoxRunner first, Белка loses it
+    auto entries = util::await_synchronously(util::diarySaveEntries(
+        diary,
+        "Page: Лиса\n"
+        "Aliases: FoxRunner\n"
+        "Соседка сверху, довольно длинная заметка про неё и про кошек.\n"
+        "---\n"
+        "Page: Белка\n"
+        "Aliases: FoxRunner\n"
+        "Старшая сестра, довольно длинная заметка про неё и про орехи.",
+        {}));
+
+    EXPECT_EQ(entries.size(), 0);
+    const auto all = diary.pages().list();
+    ASSERT_EQ(all.size(), 2);
+    const auto& lisa = *std::find_if(all.begin(), all.end(), [](const auto& p) { return p.title == "Лиса"; });
+    const auto& squirrel = *std::find_if(all.begin(), all.end(), [](const auto& p) { return p.title == "Белка"; });
+    ASSERT_EQ(lisa.aliases.size(), 1);
+    EXPECT_EQ(lisa.aliases.first(), "FoxRunner");
+    EXPECT_TRUE(squirrel.aliases.empty());
+}
+
+// =====================================================================
 // The save path journals the dump (page.written, dump.saved)
 // =====================================================================
 
