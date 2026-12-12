@@ -243,8 +243,9 @@ TEST(PageReadTest, OpensByAliasAndFileName) {
 
 TEST(InboundLinkCountsTest, EntriesDigestsAndPagesCountOncePerNote) {
     Fixture f;
-    f.savePage({ .title = "Лиса", .id = 123456789,
+    f.savePage({ .title = "Лиса",
                  .aliases = AStringVector { "FoxRunner" },
+                 .properties = { Pages::Property { .key = "id", .value = "123456789" } },
                  .note = "Соседка сверху." });
     // her own note links [[Лиса]]? no — it links other pages; a self-link would not count anyway
     f.savePage({ .title = "Белка", .note = "Старшая сестра. См. [[Лиса]] и [[Белка]]." });
@@ -268,8 +269,9 @@ TEST(InboundLinkCountsTest, EntriesDigestsAndPagesCountOncePerNote) {
 
 TEST(PageReadTest, StatesInboundCount) {
     Fixture f;
-    f.savePage({ .title = "Лиса", .id = 123456789,
+    f.savePage({ .title = "Лиса",
                  .aliases = AStringVector { "FoxRunner" },
+                 .properties = { Pages::Property { .key = "id", .value = "123456789" } },
                  .note = "Соседка сверху." });
     f.saveEntry("1739000001", "[[Лиса]] опять кормит хорька, [[Лиса|x]] снова, [[лиса]] в третий раз");
     f.saveEntry("1739000002", "[[FoxRunner]] вывесила объявление о ремонте");
@@ -291,7 +293,9 @@ TEST(PageFindTest, PageFindOrdersByInboundLinks) {
     Fixture f;
     // the listing is sorted by title: «Лиса» stands before «Лиса Хитрюга»; the chat page has the most notes
     // linking to it and must come first
-    f.savePage({ .title = "Лиса", .id = 123456789, .note = "Соседка сверху." });
+    f.savePage({ .title = "Лиса",
+                 .properties = { Pages::Property { .key = "id", .value = "123456789" } },
+                 .note = "Соседка сверху." });
     f.savePage({ .title = "Лиса Хитрюга", .note = "Чат, где она шалит." });
     f.saveEntry("1739000001", "[[Лиса Хитрюга]] и ещё кто-то болтали до утра");
     f.saveEntry("1739000002", "[[Лиса Хитрюга]] опять всех разыграла");
@@ -306,7 +310,9 @@ TEST(PageFindTest, PageFindOrdersByInboundLinks) {
 
 TEST(PageFindTest, TieKeepsTheListingOrder) {
     Fixture f;
-    f.savePage({ .title = "Лиса", .id = 111, .note = "Соседка сверху." });
+    f.savePage({ .title = "Лиса",
+                 .properties = { Pages::Property { .key = "id", .value = "111" } },
+                 .note = "Соседка сверху." });
     f.savePage({ .title = "Лиса Хитрюга", .note = "Чат, где она шалит." });
     // nobody links anywhere: both counts are zero, the order of the pages folder stands
     auto tool = tools::pageFind(f.diary);

@@ -696,7 +696,9 @@ TEST(EntrySearchTest, PageOrderFollowsInboundLinks) {
 
     // the listing is sorted by title: «Лиса» stands before «Лиса Хитрюга»; the chat page has the most notes
     // linking to it and must come first
-    diary.pages().save(Pages::Page { .title = "Лиса", .id = 123456789, .note = "Соседка сверху." });
+    diary.pages().save(Pages::Page { .title = "Лиса",
+                                      .properties = { Pages::Property { .key = "id", .value = "123456789" } },
+                                      .note = "Соседка сверху." });
     diary.pages().save(Pages::Page { .title = "Лиса Хитрюга", .note = "Чат, где она шалит." });
     saveEntry(diary, "1739000001", "[[Лиса Хитрюга]] и ещё кто-то болтали до утра",
               std::valarray<double> { 1.0, 0.0, 0.0 });
