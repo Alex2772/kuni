@@ -86,11 +86,18 @@ large for one command-line argument — else from the first line of the body). I
 
 Two more kinds of notes live in the same vault, both written outside the diary entries:
 
-- **Pages** (`data/diary/pages/<title>.md`) are Kuni's working notes about a person, a chat or a topic: who they are,
-  how she knows them, what is going on. The frontmatter carries the numeric Telegram `id` and `aliases`; names are
-  aliases, the id is the identity. A page is written by the model itself at the end of a context (a `Page:` piece of
-  the dump) and replaces the previous page about the same person; a diary piece may name the people it is about with a
-  `Users:` line of ids, and is then listed on their pages. When a chat opens, its page is shown to the model.
+- **Pages** (`data/diary/pages/<title>.md`) are Kuni's working notes about whatever deserves a page of its own: who
+  they are, how she knows them, what is going on. A page is an Obsidian note, and its frontmatter is a set of
+  properties Kuni writes herself — right in the `Page:` piece of the dump, as `key: value` lines after the title;
+  `id` and `aliases` are ordinary keys among them. `id` is a numeric key Kuni gives a page: the identity of
+  whatever the page is about outside the diary. The diary stores, matches and prints it; what it denotes is not
+  the diary's business — names change, the key does not, and matching, replacing and attaching pages by it is her
+  security. She copies it from the context, never invents it, and may add any other property she finds useful;
+  properties a rewrite does not mention keep their old values, a mentioned property replaces its old value, an
+  empty value removes it, and what a hand added in Obsidian survives a rewrite (a flow value byte for byte, a
+  block list as the same items in the flow form — the way Obsidian itself collapses lists). A diary piece may
+  name the pages it belongs to with a `Users:` line of the same keys. When a chat opens, its page is shown to
+  the model.
 - **Digests** (`data/diary/digests/digest-L<level>-<n> <title>.md`) are the digest pyramid: a level-1 digest
   summarises a handful of entries, a higher level summarises digests, up to a table of contents of the whole memory.
   A digest note has no frontmatter; its text may wrap entities in `[[wikilinks]]`, and every link of the note that
@@ -119,14 +126,34 @@ similarity or containment («Пётр Смирнов» and «Пётр» stay two
 would put one person's facts on another's page. A name that three or more entries mention and that has no page gets
 one: the harness asks the diary model for a draft in Kuni's own voice, validates it in code (the title is the name
 the pass decided on, the aliases are only the spellings the entries themselves carried, the note is within length
-bounds and carries no header lines), links it against the existing pages and writes it — the harness writes a page
+bounds and carries no header lines), then checks that the draft really is about its subject. Two checks, in this
+order: a mechanical one — whole-word counts, folded the way the app folds names, of the subject's own title and
+aliases against every other page's titles and aliases (another page's name outnumbering the subject's own, or
+occurring more than three times, rejects the draft; one- and two-letter names never count); and a model one — one
+request to the same diary LLM with `prompts/page_about_check`, the draft and the title in, `{"about": "<name>"}`
+out: anything but the subject rejects the draft, and an unparsable answer counts as a rejection. A rejected draft
+is not a page: the name goes to the candidates list of the next dump with its entries, so she writes the page
+herself, and the rejection is journaled (`page.draft_rejected` with the reason). A rejection never counts as a
+transport failure. A draft that passes the checks is linked against the existing pages and written — the harness
+writes a page
 only at creation and never overwrites a page file, so hand-edited pages stay safe without any flag. Names with one
 or two entries are not pages, and a page with ten or more linked entries newer than its file has grown: both are
 listed in the tail of the next dump (`prompts/page_lists.md`) and she decides there herself, by writing `Page:`
-pieces as usual. The whole of it is journaled (`pages.pass`, `pages.list_enqueued` / `list_delivered` / `list_acted`)
+pieces as usual. A name belongs to one page: a piece saved with an alias that folds onto another page's title, or
+onto an alias another page already carries, loses that alias — the first page to claim a name keeps it — and the
+dropped names are journaled (`dropped_aliases` on `page.written`). The whole of it is journaled (`pages.pass`,
+`pages.list_enqueued` / `list_delivered` / `list_acted`, `page.draft_rejected`)
 and held in one rebuildable cache, `data/diary/.kuni/pages_state.json`. The commands: `kuni pages-bootstrap`
 rebuilds the state from the diary without any model call (`--discover` additionally runs the extraction over all
 entries and creates the missing pages), and `kuni pages-pass` runs one nightly pass by hand.
+
+The diary is a standalone thing: notes, links, pages. Its code does not know that Telegram exists — no message
+formats, no chat records, no conversations, nothing decided by the sign of a number. Ids are data: Kuni writes
+them into the dump pieces (`ID:`, `Users:`, page properties), the diary stores, matches and prints them like any
+property, and what they denote is not the diary's business. The knowledge of what an id means — which chat is
+which page, where the numbers in a dumped context come from — lives in the application (`llmui/`, `AppBase`,
+`App`): it collects the ids of a dumped context and hands them to the save path as a plain set of numbers, and it
+injects the right page when a chat opens. Kuni herself is the application's part that knows both.
 
 The model reaches all of it through tools that hand over the raw notes — `entry_search`, `entry_read`, `entry_grep`,
 `page_find`, `page_read`, `digest_overview`, `digest_read` — next to the summarising `ask`.
