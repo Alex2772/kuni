@@ -9,6 +9,7 @@
 #include "Digests.h"
 #include "Diary.h"
 #include "EmbeddingStore.h"
+#include "PyramidFailedCache.h"
 #include "config.h"
 #include "prompts.h"
 #include "tools/page_common.h"
@@ -553,6 +554,15 @@ AString sourceDate(AStringView id) {
 }
 
 AString digestIdFor(int level, int n) { return "digest-L{}-{:04}"_format(level, n); }
+
+/**
+ * @brief Today's UTC date, the give-up cache's last-failed stamp.
+ */
+AString utcToday() {
+    const auto day = std::chrono::floor<std::chrono::days>(std::chrono::system_clock::now());
+    const std::chrono::year_month_day ymd { day };
+    return "{}-{:02d}-{:02d}"_format(int(ymd.year()), unsigned(ymd.month()), unsigned(ymd.day()));
+}
 
 // ---------------------------------------------------------------- the sources of one digest
 
@@ -1317,6 +1327,7 @@ struct IncrementalRun {
     Ctx& ctx;
     const BuildOptions& options;
     const maintenance_log::Session& session;
+    pyramid_failed::State& failedState;   // the give-up cache: loaded at the start, saved before the run returns
     int built = 0;                  // digests built by the whole run so far
     int failed = 0;
     int failedTransport = 0;        // of the failed: the endpoint gave no answer
@@ -1331,6 +1342,49 @@ struct IncrementalRun {
 };
 
 /**
+ * @brief One cluster of a level waiting for its digest: the number the note will carry, the members, and the
+ *       give-up cache key of the membership.
+ */
+struct ClusterTodo {
+    int n = 0;
+    AVector<Item> members;
+
+    /**
+     * @brief The give-up cache has written this cluster off: it is journaled and counted, no request goes out.
+     */
+    bool givenUp = false;
+
+    AString failKey;
+};
+
+/**
+ * @brief Writes the give-up cache back. A cache that cannot be written costs the counters — the next nights
+ *       retry the clusters again — never the run itself.
+ */
+void saveGiveUpState(const IncrementalRun& run) {
+    if (run.options.dryRun) {
+        return;   // a dry run makes no outcomes: nothing to write back
+    }
+    try {
+        pyramid_failed::save(run.options.diaryDir, run.failedState);
+    } catch (const AException& e) {
+        ALogger::warn(LOG_TAG) << "cannot write the give-up state: " << e.getMessage();
+    }
+}
+
+/**
+ * @brief The give-up cache decision for one cluster: written off after {@link pyramid_failed::GIVE_UP_AFTER}
+ *       nights with a content failure, unless this run retries the given-up ones.
+ */
+bool givenUpByCache(const pyramid_failed::State& failedState, const AString& failKey, bool retryGivenUp) {
+    if (retryGivenUp) {
+        return false;
+    }
+    auto it = failedState.clusters.find(failKey);
+    return it != failedState.clusters.end() && it->second.fails >= pyramid_failed::GIVE_UP_AFTER;
+}
+
+/**
  * @brief What one level's batches left behind.
  */
 struct BatchOutcome {
@@ -1341,7 +1395,7 @@ struct BatchOutcome {
 
     int built = 0;
     int failed = 0;
-    int nextNumber = 0;   // the next free digest number of the level
+    int givenUp = 0;
 };
 
 /**
@@ -1349,17 +1403,28 @@ struct BatchOutcome {
  *       selected up front, then `streams` of them go out together, and the next batch starts only after the whole
  *       previous one is done — the completed outcomes stay in order, which the abort guard counts by.
  */
-AFuture<BatchOutcome> buildClusterBatches(IncrementalRun& run, int level, int firstNumber,
-                                          AVector<AVector<Item>> clusters) {
+AFuture<BatchOutcome> buildClusterBatches(IncrementalRun& run, int level, AVector<ClusterTodo> todo) {
     BatchOutcome outcome;
     const auto& options = run.options;
     const auto streams = std::clamp<std::size_t>(config().pyramidBuildStreams, 1, 16);
     const auto abortTriggered = [&] {
         return options.abortAfter > 0 && run.consecutiveTransportFailures >= options.abortAfter;
     };
-    int n = firstNumber;
+    for (const auto& cluster : todo) {
+        if (!cluster.givenUp) {
+            continue;
+        }
+        ++outcome.givenUp;   // the run-wide count is already kept by the todo preparation
+        const auto id = digestIdFor(level, cluster.n);
+        auto it = run.failedState.clusters.find(cluster.failKey);
+        const auto fails = it == run.failedState.clusters.end() ? 0 : it->second.fails;
+        ALogger::info(LOG_TAG) << "L{} {:04} given up after {} failed night(s): {}"_format(level, cluster.n, fails,
+                                                                                           id);
+        maintenance_log::log(run.session, "pyramid.digest",
+                             { .level = level, .id = id, .outcome = "given_up", .attempts = 0 });
+    }
     std::size_t next = 0;
-    while (next < clusters.size()) {
+    while (next < todo.size()) {
         if (abortTriggered()) {
             outcome.stoppedBy = "aborted";
             break;
@@ -1375,13 +1440,19 @@ AFuture<BatchOutcome> buildClusterBatches(IncrementalRun& run, int level, int fi
         struct InFlight {
             AFuture<DigestOutcome> future;
             int n;
+            AString failKey;
         };
         AVector<InFlight> batch;
         int batchBuilt = 0;
-        while (batch.size() < streams && next < clusters.size() && !abortTriggered() &&
+        while (batch.size() < streams && next < todo.size() && !abortTriggered() &&
                !run.ctx.budget.exhausted() && (options.limit <= 0 || run.built + batchBuilt < options.limit)) {
-            batch << InFlight { .future = buildOne(run.ctx, level, n, std::move(clusters[next])), .n = n };
-            ++n;
+            if (todo[next].givenUp) {
+                ++next;   // journaled above; no request goes out
+                continue;
+            }
+            batch << InFlight { .future = buildOne(run.ctx, level, todo[next].n, std::move(todo[next].members)),
+                                .n = todo[next].n,
+                                .failKey = todo[next].failKey };
             ++next;
         }
         for (const auto& flight : batch) {
@@ -1398,6 +1469,7 @@ AFuture<BatchOutcome> buildClusterBatches(IncrementalRun& run, int level, int fi
                 ++run.built;
                 ++batchBuilt;
                 ++outcome.built;
+                run.failedState.clusters.erase(flight.failKey);   // a success clears the give-up counter
                 registerDigest(run.ctx, digest);
                 ALogger::info(LOG_TAG) << "L{} {:04} done {} ({:.1f}s){}"_format(
                   level, flight.n, digest.id, digest.seconds, flags);
@@ -1407,9 +1479,12 @@ AFuture<BatchOutcome> buildClusterBatches(IncrementalRun& run, int level, int fi
                     ++run.failedTransport;
                 } else {
                     // an answer came back and was rejected: the endpoint is alive, the guard above does not
-                    // care — this cluster is the give-up cache's business
+                    // care, and the cluster earns a failed night in the give-up cache
                     run.consecutiveTransportFailures = 0;
                     ++run.failedFormat;
+                    auto& record = run.failedState.clusters[flight.failKey];
+                    record.fails += 1;
+                    record.lastFailed = utcToday();
                 }
                 ++run.failed;
                 ++outcome.failed;
@@ -1419,7 +1494,6 @@ AFuture<BatchOutcome> buildClusterBatches(IncrementalRun& run, int level, int fi
             journalDigest(run.session, level, digest);
         }
     }
-    outcome.nextNumber = n;
     co_return outcome;
 }
 
@@ -1536,7 +1610,11 @@ AFuture<BuildResult> buildIncremental(BuildOptions options, Diary& diary) {
               .budget = budget,
               .noteNames = noteNames,
               .allDigests = allDigests };
-    IncrementalRun run { .ctx = ctx, .options = options, .session = session };
+    auto failedState = pyramid_failed::load(options.diaryDir);
+    IncrementalRun run { .ctx = ctx,
+                         .options = options,
+                         .session = session,
+                         .failedState = failedState };
 
     ALogger::info(LOG_TAG)
       << "incremental build: entries {} (skipped {} without a stored embedding); digests kept from previous runs: "
@@ -1573,23 +1651,32 @@ AFuture<BuildResult> buildIncremental(BuildOptions options, Diary& diary) {
     };
     const auto clusters = co_await selectionTask;
 
-    AVector<AVector<Item>> todo;
+    AVector<ClusterTodo> todo;
     todo.reserve(clusters.size());
+    int n = nextDigestNumber(allDigests, 1);
     for (const auto& cluster : clusters) {
         AVector<Item> members;
+        AStringVector memberIds;
         members.reserve(cluster.size());
         for (const auto i : cluster) {
             const auto& entry = clusterable[i];
             members << Item { .id = entry.id, .noteName = entry.noteName, .body = entry.body };
+            memberIds << entry.id;
         }
-        todo << std::move(members);
+        const auto failKey = pyramid_failed::clusterKey(std::move(memberIds));
+        const auto givenUp = givenUpByCache(failedState, failKey, options.retryGivenUp);
+        if (givenUp) {
+            ++result.givenUp;
+        }
+        todo << ClusterTodo { .n = n++, .members = std::move(members), .givenUp = givenUp, .failKey = failKey };
     }
 
-    maintenance_log::log(session, "pyramid.plan", { .entriesUsed = result.entriesUsed,
+    maintenance_log::log(session, "pyramid.plan", { .givenUp = result.givenUp,
+                                                    .entriesUsed = result.entriesUsed,
                                                     .entriesSkipped = result.entriesSkipped,
                                                     .clusters = static_cast<int>(clusters.size()) });
-    ALogger::info(LOG_TAG) << "level 1: {} uncovered entries -> {} digests"_format(result.entriesUsed,
-                                                                                  clusters.size());
+    ALogger::info(LOG_TAG) << "level 1: {} uncovered entries -> {} digests ({} given up)"_format(
+      result.entriesUsed, clusters.size(), result.givenUp);
 
     // how a dry run reports the climb: per level the uncovered digests and whether a roll-up is due
     const auto dueReport = [&] {
@@ -1629,7 +1716,7 @@ AFuture<BuildResult> buildIncremental(BuildOptions options, Diary& diary) {
     // -------- level 1, built
     int highestBuilt = 0;
     {
-        auto batch = co_await buildClusterBatches(run, 1, nextDigestNumber(allDigests, 1), std::move(todo));
+        auto batch = co_await buildClusterBatches(run, 1, std::move(todo));
         result.built += batch.built;
         result.failed += batch.failed;
         if (batch.built > 0) {
@@ -1638,6 +1725,7 @@ AFuture<BuildResult> buildIncremental(BuildOptions options, Diary& diary) {
         maintenance_log::log(session, "pyramid.level_done", { .level = 1,
                                                               .built = batch.built,
                                                               .failed = batch.failed,
+                                                              .givenUp = batch.givenUp,
                                                               .kept = 0,
                                                               .digests = static_cast<int>(
                                                                 digestsOfLevel(allDigests, 1).size()) });
@@ -1651,6 +1739,7 @@ AFuture<BuildResult> buildIncremental(BuildOptions options, Diary& diary) {
             }
             result.failedTransport = run.failedTransport;
             result.failedFormat = run.failedFormat;
+            saveGiveUpState(run);
             const auto stoppedBy = stoppedByOf();
             ALogger::info(LOG_TAG) << "STOP at level 1: {} built, {} failed ({})"_format(
               result.built, result.failed, stoppedBy);
@@ -1659,6 +1748,7 @@ AFuture<BuildResult> buildIncremental(BuildOptions options, Diary& diary) {
                                    .failed = result.failed,
                                    .failedTransport = result.failedTransport,
                                    .failedFormat = result.failedFormat,
+                                   .givenUp = result.givenUp,
                                    .kept = 0,
                                    .levels = highestBuilt,
                                    .entriesUsed = result.entriesUsed,
@@ -1721,24 +1811,34 @@ AFuture<BuildResult> buildIncremental(BuildOptions options, Diary& diary) {
         // the due rule walks the computed clusters: build only while the still-uncovered count stays past the
         // threshold (an intermediate level rolls up while at least TARGET have accumulated, the top level only
         // while more than topNotes sit uncovered)
-        AVector<AVector<Item>> levelTodo;
+        AVector<ClusterTodo> levelTodo;
         int remaining = static_cast<int>(clusterableRows.size());
         const auto threshold = rollUp.aboveExists ? options.target : options.topNotes + 1;
+        int levelN = nextDigestNumber(allDigests, buildLevel);
         for (const auto& cluster : levelClusters) {
             if (remaining < threshold) {
                 break;
             }
             AVector<Item> members;
+            AStringVector memberIds;
             for (const auto i : cluster) {
                 const auto& row = clusterableRows[i];
                 members << Item { .id = row.id, .noteName = row.fileName, .body = row.text };
+                memberIds << row.id;
             }
-            levelTodo << std::move(members);
+            const auto failKey = pyramid_failed::clusterKey(std::move(memberIds));
+            const auto givenUp = givenUpByCache(failedState, failKey, options.retryGivenUp);
+            if (givenUp) {
+                ++result.givenUp;
+            }
+            levelTodo << ClusterTodo { .n = levelN++,
+                                       .members = std::move(members),
+                                       .givenUp = givenUp,
+                                       .failKey = failKey };
             remaining -= static_cast<int>(cluster.size());
         }
 
-        auto batch = co_await buildClusterBatches(run, buildLevel, nextDigestNumber(allDigests, buildLevel),
-                                                  std::move(levelTodo));
+        auto batch = co_await buildClusterBatches(run, buildLevel, std::move(levelTodo));
         result.built += batch.built;
         result.failed += batch.failed;
         if (batch.built > 0) {
@@ -1747,6 +1847,7 @@ AFuture<BuildResult> buildIncremental(BuildOptions options, Diary& diary) {
         maintenance_log::log(session, "pyramid.level_done", { .level = buildLevel,
                                                               .built = batch.built,
                                                               .failed = batch.failed,
+                                                              .givenUp = batch.givenUp,
                                                               .kept = 0,
                                                               .digests = static_cast<int>(
                                                                 digestsOfLevel(allDigests, buildLevel).size()) });
@@ -1765,6 +1866,7 @@ AFuture<BuildResult> buildIncremental(BuildOptions options, Diary& diary) {
     result.levels = highestBuilt;
     result.failedTransport = run.failedTransport;
     result.failedFormat = run.failedFormat;
+    saveGiveUpState(run);
     const auto wallSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - startedAt).count();
     const auto stoppedBy = stoppedByOf();
     maintenance_log::log(session, "pyramid.done",
@@ -1772,6 +1874,7 @@ AFuture<BuildResult> buildIncremental(BuildOptions options, Diary& diary) {
                            .failed = result.failed,
                            .failedTransport = result.failedTransport,
                            .failedFormat = result.failedFormat,
+                           .givenUp = result.givenUp,
                            .kept = 0,
                            .levels = result.levels,
                            .entriesUsed = result.entriesUsed,

@@ -52,16 +52,18 @@ def journal_text():
         # -- a cli pyramid build that aborted after repeated failures
         ev("2026-12-11T11:00:00.000Z", "20261211-110000", "cli", "session.begin"),
         ev("2026-12-11T11:00:01.000Z", "20261211-110000", "cli", "pyramid.plan", entries_used=900,
-           entries_skipped=3, clusters=30),
+           entries_skipped=3, clusters=30, given_up=1),
         ev("2026-12-11T11:05:00.000Z", "20261211-110000", "cli", "pyramid.digest", level=1, id="digest-L1-0001",
            outcome="built", attempts=1, links_retried=1, links_code=3, links_model=10, links_repaired=0,
            seconds=41.0),
         ev("2026-12-11T11:06:00.000Z", "20261211-110000", "cli", "pyramid.digest", level=1, id="digest-L1-0002",
            outcome="failed", reason="transport", attempts=3, seconds=120.0),
+        ev("2026-12-11T11:06:30.000Z", "20261211-110000", "cli", "pyramid.digest", level=1, id="digest-L1-0003",
+           outcome="given_up", attempts=0, seconds=0.0),
         ev("2026-12-11T11:07:00.000Z", "20261211-110000", "cli", "pyramid.level_done", level=1, built=5,
-           failed=1, kept=2, digests=30),
+           failed=1, given_up=1, kept=2, digests=30),
         ev("2026-12-11T11:08:00.000Z", "20261211-110000", "cli", "pyramid.done", built=5, failed=1,
-           failed_transport=1, failed_format=0, kept=2,
+           failed_transport=1, failed_format=0, given_up=1, kept=2,
            levels=1, entries_used=900, entries_skipped=3, seconds=480.0, stopped_by="aborted"),
         ev("2026-12-11T11:08:01.000Z", "20261211-110000", "cli", "session.end", seconds=480.5, outcome="aborted",
            error="1 request in a row got no answer (--abort-after)"),
@@ -138,8 +140,9 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(p["plan"]["entries_skipped"], 3)
         self.assertEqual(p["plan"]["clusters"], 30)
         self.assertEqual(p["levels"][1], {"built": 5, "failed": 1, "kept": 2, "digests": 30})
-        self.assertEqual((p["digests"], p["failed"]), (2, 1))
+        self.assertEqual((p["digests"], p["failed"]), (3, 1))
         self.assertEqual((p["failed_transport"], p["failed_format"]), (1, 0))
+        self.assertEqual(p["given_up"], 1)
         self.assertEqual((p["retried"], p["repaired"]), (1, 0))
         self.assertEqual((p["links_model"], p["links_code"]), (10, 3))
         self.assertEqual(p["stopped_by"], "aborted")
@@ -183,7 +186,7 @@ class ReportTest(unittest.TestCase):
 
     # 6 the truncated last line is skipped with a note; the events before it survived
     def test_truncated_line(self):
-        self.assertEqual(len(self.events), 27)   # everything but the truncated fragment
+        self.assertEqual(len(self.events), 28)   # everything but the truncated fragment
         self.assertEqual(len(self.notes), 1)
         self.assertIn("truncated last line skipped", self.notes[0])
 
@@ -192,7 +195,8 @@ class ReportTest(unittest.TestCase):
         plain = mr.render_text(self.report)
         self.assertIn("20261211-024012  sleep", plain)
         self.assertIn("stopped by aborted", plain)
-        self.assertIn("digests 2 (1 failed (1 no answer, 0 rejected))", plain)
+        self.assertIn("digests 3 (1 failed (1 no answer, 0 rejected))", plain)
+        self.assertIn("given up 1 (--retry-given-up retries)", plain)
         self.assertIn("dry run, mode titles", plain)
         self.assertIn("pages written after the sleep: 1 created, 1 updated", plain)
         self.assertIn("created 1, grown 1, candidates 1", plain)
@@ -230,7 +234,7 @@ class ReportTest(unittest.TestCase):
             report = mr.build_report(events)
             self.assertEqual(len(report["sessions"]), 5)
             self.assertEqual(report["sessions"][-1]["id"], "20261213-020000")
-            self.assertEqual(notes, [f"{self.path}:28: truncated last line skipped"])
+            self.assertEqual(notes, [f"{self.path}:29: truncated last line skipped"])
         finally:
             os.unlink(second)
 

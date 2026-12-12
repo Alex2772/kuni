@@ -81,6 +81,7 @@ struct Fields {
     AOptional<int> failed;            ///< digests whose answer never became a note.
     AOptional<int> failedTransport;   ///< of `failed`: the requests got no answer (a dead endpoint's count).
     AOptional<int> failedFormat;      ///< of `failed`: an answer came back and was rejected.
+    AOptional<int> givenUp;           ///< clusters skipped: the give-up cache has written them off.
     AOptional<int> kept;              ///< digests kept from previous runs.
     AOptional<int> digests;           ///< pyramid.level_done: digests the level holds after the run.
     AOptional<int> levels;            ///< pyramid.done: the level the run stopped on.

@@ -73,6 +73,12 @@ struct BuildOptions {
     bool dryRun = false;
 
     /**
+     * @brief Retry the clusters the give-up cache has written off ({@link pyramid_failed}): a run for repairs.
+     *       Without it a cluster with {@link pyramid_failed::GIVE_UP_AFTER} failed nights is skipped outright.
+     */
+    bool retryGivenUp = false;
+
+    /**
      * @brief A level with this many digests or fewer is the top of the pyramid.
      */
     int topNotes = 50;
@@ -183,6 +189,13 @@ struct BuildResult {
      *       ({@link BuildOptions::abortAfter}); 0 = no abort.
      */
     int abortedAfterFailures = 0;
+
+    /**
+     * @brief Clusters skipped because the give-up cache has written them off ({@link pyramid_failed}; a dry run
+     *       counts the ones it would skip). Their sources stay uncovered until `--retry-given-up` or the cache
+     *       file is deleted.
+     */
+    int givenUp = 0;
 
     /**
      * @brief Dry run of {@link buildIncremental} only: the level-1 digests the uncovered entries would be built
