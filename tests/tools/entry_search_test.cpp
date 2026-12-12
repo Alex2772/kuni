@@ -688,3 +688,36 @@ TEST(EntrySearchTest, NoPageMatchedKeepsTheOldShape) {
     EXPECT_TRUE(result.contains("<diary_search shown=\"2\">")) << "result = " << result;
     EXPECT_TRUE(lineAround(result, "id=1738000001").contains("relatedness=")) << "result = " << result;
 }
+
+TEST(EntrySearchTest, PageOrderFollowsInboundLinks) {
+    auto openAI = _new<OpenAIMock>();
+    auto diaryDir = makeDiaryDir("entry_search_rank_diary");
+    Diary diary({.diaryDir = diaryDir, .openAI = openAI});
+
+    // the listing is sorted by title: «Лиса» stands before «Лиса Хитрюга»; the chat page has the most notes
+    // linking to it and must come first
+    diary.pages().save(Pages::Page { .title = "Лиса", .id = 123456789, .note = "Соседка сверху." });
+    diary.pages().save(Pages::Page { .title = "Лиса Хитрюга", .note = "Чат, где она шалит." });
+    saveEntry(diary, "1739000001", "[[Лиса Хитрюга]] и ещё кто-то болтали до утра",
+              std::valarray<double> { 1.0, 0.0, 0.0 });
+    saveEntry(diary, "1739000002", "[[Лиса Хитрюга]] опять всех разыграла", std::valarray<double> { 1.0, 0.1, 0.0 });
+    saveEntry(diary, "1739000003", "[[Лиса]] кормит хорька соседей", std::valarray<double> { 1.0, 0.2, 0.0 });
+
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).WillRepeatedly([](auto&&...) {
+        return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0, 0.0 });
+    });
+
+    auto tool = tools::entrySearch(diary);
+    OpenAITools tools {};
+
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
+                                                                            {"query", "лис"},
+                                                                            {"max_results", AJson()},
+                                                                          })));
+
+    const auto chatCard = result.find("<page title=\"Лиса Хитрюга\"");
+    const auto personCard = result.find("<page title=\"Лиса\"");
+    ASSERT_NE(chatCard, AString::NPOS) << "result = " << result;
+    ASSERT_NE(personCard, AString::NPOS) << "result = " << result;
+    EXPECT_LT(chatCard, personCard) << "result = " << result;
+}

@@ -3,6 +3,7 @@
 #include "AUI/Common/AMap.h"
 #include "AUI/Common/AObject.h"
 #include "AUI/Common/AOptional.h"
+#include "AUI/Common/ASet.h"
 #include "AUI/IO/APath.h"
 #include "AUI/Thread/AAsyncHolder.h"
 #include "AUI/Thread/AEventLoop.h"
@@ -513,6 +514,56 @@ public:
     }
 
     /**
+     * @brief The targets of a note's `[[wikilinks]]`, case-folded ({@link util::foldCase}) and deduplicated:
+     *        `[[Title]]`, `[[Title|as written]]` and `[[Title#heading]]` give one target.
+     * @details
+     * The same links the page tools resolve ({@link page_tools::outgoingLinks}); entries, digests and pages all
+     * keep them in the note text, so counting who links where needs nothing but the note itself.
+     */
+    [[nodiscard]]
+    static ASet<AString> foldedLinkTargets(AStringView note) {
+        ASet<AString> result;
+        const auto bytes = AStringView(note).bytes();
+        for (auto pos = bytes.find("[["); pos != std::string_view::npos;) {
+            const auto end = bytes.find("]]", pos + 2);
+            if (end == std::string_view::npos) {
+                break;
+            }
+            auto target = AString(bytes.substr(pos + 2, end - pos - 2));
+            if (auto bar = target.find('|'); bar != AString::NPOS) {
+                // Obsidian display syntax: [[page|shown text]]
+                target = AString(AStringView(target).substr(0, bar).trim());
+            }
+            if (auto anchor = target.find('#'); anchor != AString::NPOS) {
+                // Obsidian anchor syntax: [[page#heading]]
+                target = AString(AStringView(target).substr(0, anchor).trim());
+            }
+            target = target.trim();
+            pos = bytes.find("[[", end + 2);
+            if (!target.empty()) {
+                result.emplace(util::foldCase(target));
+            }
+        }
+        return result;
+    }
+
+    /**
+     * @brief Per folded link target ({@link foldedLinkTargets}), how many distinct entries of the cached listing
+     *        contain a link with this target.
+     * @details
+     * Serves the page ranking of the search tools: a page that more notes link to is the main page about the
+     * thing a query named. The counts are keyed by the folded target, not by the page a target resolves to, so
+     * the index outlives page renames: resolving a target onto a page (a title claim beats an alias claim, the
+     * way {@link page_tools::findPage} resolves) happens at query time against the pages listing as it is then.
+     * Built lazily over the cached listing like {@link NameIndex} and reset wherever that one is: the counts
+     * answer for the listing they were built over.
+     */
+    [[nodiscard]]
+    const AMap<AString, int>& entryLinkCounts() const {
+        return *mEntryLinkCounts;
+    }
+
+    /**
      * @brief Finds a cached entry by its note name (the file name without `.md`).
      * @details
      * Digests cite their sources as note names (see {@link Digests}); the digest tools resolve a name over the
@@ -541,8 +592,9 @@ public:
     void reload() {
         ALOG_TRACE("Diary") << "reload";
         mCachedDiary.reset();
-        // the index held pointers into the old listing
+        // the indexes hold pointers into, and answer for, the old listing
         mNameIndex.reset();
+        mEntryLinkCounts.reset();
     }
 
     /**
@@ -699,16 +751,26 @@ private:
     aui::lazy<NameIndex> mNameIndex = [this] { return buildNameIndex(*mCachedDiary); };
 
     /**
+     * @brief The per-target entry link counts of the cached listing (see {@link entryLinkCounts}), built lazily
+     *       on the first use and reset wherever the listing or the name index is.
+     */
+    aui::lazy<AMap<AString, int>> mEntryLinkCounts = [this] { return buildEntryLinkCounts(*mCachedDiary); };
+
+    /**
      * @brief Builds a name index over the given listing (see {@link NameIndex}).
      */
     static NameIndex buildNameIndex(const std::list<EntryEx>& listing);
 
+    /**
+     * @brief Builds the per-target entry link counts over the given listing (see {@link entryLinkCounts}).
+     */
+    static AMap<AString, int> buildEntryLinkCounts(const std::list<EntryEx>& listing);
 
     /**
      * @brief Read all markdown files from the diary directory.
      *
      * The method scans the directory for files with the `.md` extension and returns a vector of {@link Entry} objects
-     * containing the file name (without extension) and the raw file content.
+     * containing the raw file content.
      */
     static AVector<Entry> read(const APath& path);
 

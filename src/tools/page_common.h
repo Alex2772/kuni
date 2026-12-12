@@ -5,6 +5,7 @@
 
 #include <AUI/Common/AMap.h>
 #include <AUI/Common/ASet.h>
+#include <AUI/Common/AUtf8.hpp>
 
 #include <algorithm>
 #include <range/v3/range/conversion.hpp>
@@ -108,11 +109,90 @@ inline bool matchesByQuery(const Pages::Page& page, AStringView query) {
 }
 
 /**
- * @brief The pages a query names, at most `limit`, in the order of the pages folder.
+ * @brief How many distinct notes link to each page, keyed by the page title.
+ * @details
+ * The search-engine ordering of the page tools: a page that more notes link to is the main page about the
+ * thing a query named, ahead of a page that merely shares a spelling. A note is an entry, a digest or another
+ * page; a link counts through any spelling that resolves to the page — `[[Title]]`, `[[Title|as written]]`, a
+ * link written through an alias — resolved the way {@link findPage} resolves: a title claim beats an alias
+ * claim, an alias claim beats a file name, the first claimant in the listing order wins. One note linking
+ * twice counts once; a page's own note does not count for the page itself.
+ *
+ * The entries answer from the diary's link index (built once per listing, see {@link Diary::entryLinkCounts});
+ * the digests carry their link targets pre-parsed ({@link Digests::Digest::links}); the pages folder is read
+ * fresh on every call anyway, so the page notes are scanned in place.
  */
-inline AVector<Pages::Page> pagesNamedBy(const AVector<Pages::Page>& pages, AStringView query, std::size_t limit) {
-    return pages | ranges::views::filter([&](const Pages::Page& page) { return matchesByQuery(page, query); })
-           | ranges::view::take(limit) | ranges::to<AVector<Pages::Page>>;
+inline AMap<AString, int> inboundLinkCounts(Diary& diary) {
+    const auto pages = diary.pages().list();
+    AMap<AString, int> counts;
+    // folded name -> canonical title; findPage's precedence: all titles first, then aliases, then file names,
+    // the first claimant in the listing order wins on each pass
+    AMap<AString, AString> resolver;
+    for (const auto& page : pages) {
+        resolver.emplace(entry_tools::foldCase(page.title), page.title);
+    }
+    for (const auto& page : pages) {
+        for (const auto& alias : page.aliases) {
+            resolver.emplace(entry_tools::foldCase(alias), page.title);
+        }
+    }
+    for (const auto& page : pages) {
+        resolver.emplace(entry_tools::foldCase(page.fileName), page.title);
+    }
+
+    // entries: per-target counts of distinct entries, answered by the index
+    for (const auto& [foldedTarget, n] : diary.entryLinkCounts()) {
+        if (auto it = resolver.find(foldedTarget); it != resolver.end()) {
+            counts[it->second] += n;
+        }
+    }
+    // digests: the listing carries the link targets pre-parsed; one digest counts once per page even when its
+    // links reach the page through two different spellings
+    for (const auto& digest : diary.digests().list()) {
+        ASet<AString> resolvedHere;
+        for (const auto& target : digest.links) {
+            if (auto it = resolver.find(entry_tools::foldCase(target.trim()));
+                it != resolver.end() && resolvedHere.insert(it->second).second) {
+                ++counts[it->second];
+            }
+        }
+    }
+    // other pages: scanned in place; a page's own note does not count for the page itself
+    for (const auto& page : pages) {
+        ASet<AString> resolvedHere;
+        for (const auto& target : Diary::foldedLinkTargets(page.note)) {
+            if (auto it = resolver.find(target);
+                it != resolver.end() && it->second != page.title && resolvedHere.insert(it->second).second) {
+                ++counts[it->second];
+            }
+        }
+    }
+    return counts;
+}
+
+/**
+ * @brief The pages a query names, at most `limit`, the page that the most notes link to first.
+ * @details
+ * A tie keeps the order of the pages folder (the listing is sorted by title). The counts are
+ * {@link inboundLinkCounts} — one pass over the cached listings answers for every matched page at once, and a
+ * query that names one page or none pays nothing.
+ */
+inline AVector<Pages::Page> pagesNamedBy(Diary& diary, AStringView query, std::size_t limit) {
+    // the listing reads the folder per call and comes back by value: hold it, so the filter pipes an lvalue
+    const auto all = diary.pages().list();
+    auto matches = all | ranges::views::filter([&](const Pages::Page& page) { return matchesByQuery(page, query); })
+                   | ranges::to<AVector<Pages::Page>>;
+    if (matches.size() > 1) {
+        const auto counts = inboundLinkCounts(diary);
+        const auto countOf = [&](const Pages::Page& page) {
+            auto it = counts.find(page.title);
+            return it == counts.end() ? 0 : it->second;
+        };
+        std::stable_sort(matches.begin(), matches.end(), [&](const Pages::Page& a, const Pages::Page& b) {
+            return countOf(a) > countOf(b);
+        });
+    }
+    return matches | ranges::view::take(limit) | ranges::to<AVector<Pages::Page>>;
 }
 
 /**
@@ -682,10 +762,16 @@ inline AString renderPageHead(Diary& diary, const Pages::Page& page) {
 
 /**
  * @brief The full page output of #page_read (also returned by #page_find on an exactly one match): the note
- * verbatim, the resolved [[links]], and the attached entries as compact cards.
+ * verbatim, the resolved [[links]], how many notes link to the page, and the attached entries as compact
+ * cards.
  */
 inline AString renderPageFull(Diary& diary, const Pages::Page& page) {
     AString out = renderPageHead(diary, page);
+
+    const auto inbound = inboundLinkCounts(diary);
+    if (auto it = inbound.find(page.title); it != inbound.end() && it->second > 0) {
+        out += "\n{} notes link to this page: #entry_grep \"[[{}]]\" finds them."_format(it->second, page.title);
+    }
 
     const auto attached = attachedEntries(diary.list(), page);
     if (!attached.empty()) {

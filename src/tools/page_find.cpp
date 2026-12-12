@@ -19,8 +19,10 @@ OpenAITools::Tool tools::pageFind(Diary& diary) {
         .name = "page_find",
         .description = "Finds YOUR pages - the short working notes you keep about specific people, chats and "
                        "topics (name, numeric id, aliases). Matches titles and aliases by words as well as by "
-                       "substring, case-insensitively: \"лиса-хитрюга\" finds the page \"Лиса Хитрюга\". A numeric query also "
-                       "matches ids. When exactly one page matches, it is returned in full right away. Use "
+                       "substring, case-insensitively: \"лиса-хитрюга\" finds the page \"Лиса Хитрюга\". "
+                       "A numeric query also matches ids. "
+                       "Several matches come with the page that the most notes link to first - the main page about "
+                       "the thing. When exactly one page matches, it is returned in full right away. Use "
                        "#page_read to open a page.",
         .parameters =
             {
@@ -59,6 +61,17 @@ OpenAITools::Tool tools::pageFind(Diary& diary) {
             if (matches.empty()) {
                 co_return "No page found for \"{}\". Pages appear when you write a Page: piece in your diary "
                           "dump; for diary entries use #entry_search / #entry_grep."_format(query);
+            }
+            if (matches.size() > 1) {
+                // search-engine ordering: the page that the most notes link to is the main page about the thing
+                // the query named; a tie keeps the order of the pages folder
+                const auto counts = page_tools::inboundLinkCounts(diary);
+                const auto countOf = [&](const Pages::Page* page) {
+                    auto it = counts.find(page->title);
+                    return it == counts.end() ? 0 : it->second;
+                };
+                std::stable_sort(matches.begin(), matches.end(),
+                                 [&](const Pages::Page* a, const Pages::Page* b) { return countOf(a) > countOf(b); });
             }
             if (matches.size() == 1) {
                 // exactly one match: return the page in full, saving a round trip

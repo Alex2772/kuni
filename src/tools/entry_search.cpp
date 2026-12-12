@@ -139,7 +139,9 @@ OpenAITools::Tool tools::entrySearch(Diary& diary) {
                        "you know something about a person, event or topic. Follow up with #entry_read on a "
                        "promising id to open the full entry. For an exact word, name or quote use #entry_grep "
                        "instead. When the query names a person or a chat you have a page about, the page's note "
-                       "comes first (its links included), and a card that belongs to such a page carries "
+                       "comes first (its links included) - the page that the most notes link to wins, so the main "
+                       "page of a person outranks a page that merely shares a spelling - and a card that belongs "
+                       "to such a page carries "
                        "page=\"...\" naming it; after the card list every matched page adds its remaining "
                        "entries, best-matching first - the newest-first list of a page's entries is #page_read. "
                        "The memory_digests block lists digest summaries of whole areas of your "
@@ -159,11 +161,12 @@ OpenAITools::Tool tools::entrySearch(Diary& diary) {
             const int maxResults = entry_tools::parseLimit(ctx.args["max_results"], DEFAULT_MAX_RESULTS, MAX_RESULTS);
 
             // a page is the distilled knowledge about whoever the query names: it comes before the raw cards,
-            // so one search is enough even if the model never learns about #page_find. The page comes without
-            // its attached-entries block: newest first, that block spends up to 30 lines on whatever was
-            // written last before the first card that actually answers the query — it is #page_read's answer
-            // to "what is new about this person", not this tool's.
-            const auto pages = page_tools::pagesNamedBy(diary.pages().list(), query, MAX_PAGES_SHOWN);
+            // so one search is enough even if the model never learns about #page_find. The most linked-to page
+            // comes first, so the main page of a person outranks a page that merely shares a spelling. The page
+            // comes without its attached-entries block: newest first, that block spends up to 30 lines on
+            // whatever was written last before the first card that actually answers the query — it is
+            // #page_read's answer to "what is new about this person", not this tool's.
+            const auto pages = page_tools::pagesNamedBy(diary, query, MAX_PAGES_SHOWN);
             AString out;
             for (const auto& page : pages) {
                 out += page_tools::renderPageHead(diary, page) + "\n";

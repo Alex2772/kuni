@@ -10,6 +10,8 @@
 #include "../common.h"
 #include "util/await_synchronously.h"
 
+#include <AUI/IO/AFileOutputStream.h>
+
 #include <gmock/gmock.h>
 
 namespace {
@@ -22,6 +24,12 @@ APath makePageToolsDiaryDir(AStringView name) {
         dir.makeDirs();
     }
     return dir;
+}
+
+void writeDigest(const APath& diaryDir, AStringView fileStem, AStringView text) {
+    auto digestsDir = diaryDir / "digests";
+    digestsDir.makeDirs();
+    AFileOutputStream(digestsDir / "{}.md"_format(AString(fileStem))) << AString(text);
 }
 
 OpenAITools::Ctx ctxFor(OpenAITools& tools, AJson args) {
@@ -228,6 +236,88 @@ TEST(PageReadTest, OpensByAliasAndFileName) {
     auto byFileName = f.run(tool, AJson::Object { { "title", "Лиса.md" } });
     EXPECT_FALSE(byFileName.contains("not found")) << byFileName;
 }
+
+// =====================================================================
+// The search-engine ordering: a page ranks by the notes that link to it
+// =====================================================================
+
+TEST(InboundLinkCountsTest, EntriesDigestsAndPagesCountOncePerNote) {
+    Fixture f;
+    f.savePage({ .title = "Лиса", .id = 123456789,
+                 .aliases = AStringVector { "FoxRunner" },
+                 .note = "Соседка сверху." });
+    // her own note links [[Лиса]]? no — it links other pages; a self-link would not count anyway
+    f.savePage({ .title = "Белка", .note = "Старшая сестра. См. [[Лиса]] и [[Белка]]." });
+
+    // one note, three spellings of the same page: counts once
+    f.saveEntry("1739000001", "[[Лиса]] опять кормит хорька, [[Лиса|x]] снова, [[лиса]] в третий раз");
+    // a link through an alias counts for the page the alias names
+    f.saveEntry("1739000002", "[[FoxRunner]] вывесила объявление о ремонте");
+    // a digest linking to the page counts as a note of its own
+    writeDigest(f.diaryDir, "digest-L1-0001 Лиса и хорёк",
+                "# Лиса и хорёк\n[[Лиса]] кормит хорька.\n## Sources\n- [[2025-06-01 00-00-00 Deleted]]\n");
+
+    const auto counts = page_tools::inboundLinkCounts(f.diary);
+    const auto countOf = [&](const AString& title) {
+        auto it = counts.find(title);
+        return it == counts.end() ? 0 : it->second;
+    };
+    EXPECT_EQ(countOf("Лиса"), 4) << "entry + alias entry + digest + Белка's note";
+    EXPECT_EQ(countOf("Белка"), 0) << "the [[Белка]] of Белка's own note does not count for Белка";
+}
+
+TEST(PageReadTest, StatesInboundCount) {
+    Fixture f;
+    f.savePage({ .title = "Лиса", .id = 123456789,
+                 .aliases = AStringVector { "FoxRunner" },
+                 .note = "Соседка сверху." });
+    f.saveEntry("1739000001", "[[Лиса]] опять кормит хорька, [[Лиса|x]] снова, [[лиса]] в третий раз");
+    f.saveEntry("1739000002", "[[FoxRunner]] вывесила объявление о ремонте");
+    writeDigest(f.diaryDir, "digest-L1-0001 Лиса и хорёк",
+                "# Лиса и хорёк\n[[Лиса]] кормит хорька.\n## Sources\n- [[2025-06-01 00-00-00 Deleted]]\n");
+    f.savePage({ .title = "Белка", .note = "Старшая сестра. См. [[Лиса]]." });
+
+    auto tool = tools::pageRead(f.diary);
+    auto result = f.run(tool, AJson::Object { { "title", "Лиса" } });
+
+    EXPECT_TRUE(result.contains("4 notes link to this page: #entry_grep \"[[Лиса]]\" finds them.")) << result;
+
+    // nobody links to Белка: the count line is not printed at all
+    auto belka = f.run(tool, AJson::Object { { "title", "Белка" } });
+    EXPECT_FALSE(belka.contains("notes link to this page")) << belka;
+}
+
+TEST(PageFindTest, PageFindOrdersByInboundLinks) {
+    Fixture f;
+    // the listing is sorted by title: «Лиса» stands before «Лиса Хитрюга»; the chat page has the most notes
+    // linking to it and must come first
+    f.savePage({ .title = "Лиса", .id = 123456789, .note = "Соседка сверху." });
+    f.savePage({ .title = "Лиса Хитрюга", .note = "Чат, где она шалит." });
+    f.saveEntry("1739000001", "[[Лиса Хитрюга]] и ещё кто-то болтали до утра");
+    f.saveEntry("1739000002", "[[Лиса Хитрюга]] опять всех разыграла");
+
+    auto tool = tools::pageFind(f.diary);
+    auto result = f.run(tool, AJson::Object { { "query", "лис" } });
+
+    ASSERT_NE(result.find("title=\"Лиса Хитрюга\""), AString::NPOS) << result;
+    ASSERT_NE(result.find("title=\"Лиса\""), AString::NPOS) << result;
+    EXPECT_LT(result.find("title=\"Лиса Хитрюга\""), result.find("title=\"Лиса\"")) << result;
+}
+
+TEST(PageFindTest, TieKeepsTheListingOrder) {
+    Fixture f;
+    f.savePage({ .title = "Лиса", .id = 111, .note = "Соседка сверху." });
+    f.savePage({ .title = "Лиса Хитрюга", .note = "Чат, где она шалит." });
+    // nobody links anywhere: both counts are zero, the order of the pages folder stands
+    auto tool = tools::pageFind(f.diary);
+    auto result = f.run(tool, AJson::Object { { "query", "лис" } });
+
+    EXPECT_TRUE(result.contains("<pages found=\"2\" shown=\"2\">")) << result;
+    ASSERT_NE(result.find("title=\"Лиса\""), AString::NPOS) << result;
+    ASSERT_NE(result.find("title=\"Лиса Хитрюга\""), AString::NPOS) << result;
+    EXPECT_LT(result.find("title=\"Лиса\""), result.find("title=\"Лиса Хитрюга\"")) << result;
+}
+
 
 // =====================================================================
 // linkifyPageTitles: every occurrence of an existing page's title becomes a link, in code

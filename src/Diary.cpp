@@ -618,9 +618,21 @@ std::list<Diary::EntryEx> Diary::parse(AVector<Entry> diary) {
 void Diary::unload(std::list<EntryEx>::const_iterator it) {
     ALOG_TRACE(LOG_TAG) << "Diary::unload: " << it->id;
     save(*it);
-    // the index holds pointers into the cached listing: the erasure invalidates it
+    // the indexes hold pointers into, and answer for, the cached listing: the erasure invalidates them
     mNameIndex.reset();
+    mEntryLinkCounts.reset();
     mCachedDiary->erase(it);
+}
+
+AMap<AString, int> Diary::buildEntryLinkCounts(const std::list<EntryEx>& listing) {
+    ALOG_TRACE(LOG_TAG) << "Diary::buildEntryLinkCounts";
+    AMap<AString, int> counts;
+    for (const auto& entry : listing) {
+        for (const auto& target : foldedLinkTargets(entry.freeformBody)) {
+            ++counts[target];
+        }
+    }
+    return counts;
 }
 
 AString Diary::titleFromBody(AStringView body) {
