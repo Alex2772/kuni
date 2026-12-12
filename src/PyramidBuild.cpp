@@ -13,6 +13,7 @@
 #include "config.h"
 #include "prompts.h"
 #include "tools/page_common.h"
+#include "util/file_mtime.h"
 #include "util/frontmatter.h"
 #include "util/visible_text.h"
 
@@ -1021,13 +1022,16 @@ AFuture<DigestOutcome> buildOne(Ctx& ctx, int level, int n, const AVector<Item>&
     outcome.linksCode =
       static_cast<int>(countWikilinks(title) + countWikilinks(body)) - static_cast<int>(modelLinks);
 
-    // the vector is computed from what a reader sees: the [[…]] markup stripped
-    AString embeddingText = util::visibleText(title);
-    embeddingText += "\n";
-    embeddingText += util::visibleText(body);
+    // the vector is computed from what a reader sees: the [[…]] markup stripped. The record is born knowing its
+    // input — the canonical form the digest reader reconstructs from the note (Digests::embeddingInput), so a hand
+    // edit of the digest invalidates the vector, and a re-run that keeps the note reuses it.
+    AString embeddingText = Digests::embeddingInput(title, body);
+    const auto inputFingerprint = EmbeddingStore::fingerprint(embeddingText);
     auto embedding = co_await embedText(ctx, std::move(embeddingText));
     if (embedding.size() > 0) {
-        ctx.store.store(outcome.id, normalized(std::move(embedding)));
+        ctx.store.store(outcome.id,
+                        EmbeddingStore::Record { .wholeText = normalized(std::move(embedding)),
+                                                 .inputFingerprint = inputFingerprint });
     } else {
         ALogger::warn(LOG_TAG) << "{}: embedding failed; will retry at the level transition"_format(outcome.id);
     }
@@ -1289,7 +1293,15 @@ AVector<EntryRow> loadEmbeddedEntries(Diary& diary, EmbeddingStore& store, int& 
     AVector<EntryRow> entries;
     for (const auto& entry : diary.list()) {
         auto stored = store.load(entry.id);
-        if (!stored || stored->wholeText.size() == 0) {
+        // a record that does not describe the note's current text (a hand edit since the vector was computed) is
+        // as good as absent: the builder never embeds entries, so the entry is skipped this run and re-embedded
+        // lazily by the first query
+        if (!stored || stored->wholeText.size() == 0 ||
+            !EmbeddingStore::isCurrent(*stored,
+                                       EmbeddingStore::fingerprint(Diary::embeddingInput(entry.freeformBody)),
+                                       stored->inputFingerprint == 0
+                                         ? util::modifiedAt(diary.directory() / (entry.fileStemOrId() + ".md"))
+                                         : 0)) {
             ++skipped;
             continue;
         }
@@ -1309,6 +1321,25 @@ AVector<EntryRow> loadEmbeddedEntries(Diary& diary, EmbeddingStore& store, int& 
         return a.id < b.id;
     });
     return entries;
+}
+
+/**
+ * @brief The stored sidecar vector of a digest, when it is current for the note's text; an empty vector otherwise.
+ * @details
+ * The same staleness rule everywhere ({@link EmbeddingStore::isCurrent}): a record that was computed over an older
+ * text of the digest (a hand edit since the builder wrote it) is as good as absent.
+ */
+std::valarray<double> loadCurrentDigestVector(Ctx& ctx, const DigestRow& row) {
+    auto stored = ctx.store.load(row.id);
+    if (!stored || stored->wholeText.size() == 0 ||
+        !EmbeddingStore::isCurrent(*stored,
+                                   EmbeddingStore::fingerprint(Digests::embeddingInput(row.title, row.text)),
+                                   stored->inputFingerprint == 0
+                                     ? util::modifiedAt(ctx.digestsDir / (row.fileName + ".md"))
+                                     : 0)) {
+        return {};
+    }
+    return std::move(stored->wholeText);
 }
 
 /**
@@ -1873,19 +1904,20 @@ AFuture<BuildResult> buildIncremental(BuildOptions options, Diary& diary) {
         pyramid_cluster::VectorMatrix levelMatrix;
         AVector<DigestRow> clusterableRows;
         for (const auto& row : rollUp.uncovered) {
-            std::valarray<double> vector;
-            if (auto stored = ctx.store.load(row.id); stored && stored->wholeText.size() > 0) {
-                vector = std::move(stored->wholeText);
-            } else {
-                AString text = util::visibleText(row.title);
-                text += "\n";
-                text += util::visibleText(row.text);
+            std::valarray<double> vector = loadCurrentDigestVector(ctx, row);
+            if (vector.size() == 0) {
+                AString text = Digests::embeddingInput(row.title, row.text);
                 vector = co_await embedText(ctx, std::move(text));
                 if (vector.size() == 0) {
                     ALogger::warn(LOG_TAG) << "{}: no embedding; skipped from tonight's roll-up"_format(row.id);
                     continue;
                 }
-                ctx.store.store(row.id, normalized(std::move(vector)));
+                ctx.store.store(row.id,
+                                EmbeddingStore::Record {
+                                  .wholeText = normalized(std::move(vector)),
+                                  .inputFingerprint =
+                                    EmbeddingStore::fingerprint(Digests::embeddingInput(row.title, row.text)),
+                                });
             }
             if (appendVectorForClustering(levelMatrix, vector)) {
                 clusterableRows << row;
@@ -2205,19 +2237,20 @@ AFuture<BuildResult> build(BuildOptions options, Diary& diary) {
         // embeddings into the clustering
         AVector<std::valarray<double>> nextVectors;
         for (const auto& row : levelRows) {
-            std::valarray<double> vector;
-            if (auto stored = ctx.store.load(row.id); stored && stored->wholeText.size() > 0) {
-                vector = std::move(stored->wholeText);
-            } else {
-                AString text = util::visibleText(row.title);
-                text += "\n";
-                text += util::visibleText(row.text);
+            std::valarray<double> vector = loadCurrentDigestVector(ctx, row);
+            if (vector.size() == 0) {
+                AString text = Digests::embeddingInput(row.title, row.text);
                 ALogger::info(LOG_TAG) << "{}: no sidecar from the previous run, embedding now"_format(row.id);
                 vector = co_await embedText(ctx, std::move(text));
                 if (vector.size() == 0) {
                     throw AException("{}: no embedding; cannot cluster the next level"_format(row.id));
                 }
-                ctx.store.store(row.id, normalized(vector));
+                ctx.store.store(row.id,
+                                EmbeddingStore::Record {
+                                  .wholeText = normalized(vector),
+                                  .inputFingerprint =
+                                    EmbeddingStore::fingerprint(Digests::embeddingInput(row.title, row.text)),
+                                });
             }
             nextVectors << std::move(vector);
         }

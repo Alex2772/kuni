@@ -15,7 +15,12 @@
 
 #include <gmock/gmock.h>
 
+#include <fcntl.h>
+#include <sys/stat.h>
+
 #include <atomic>
+#include <cstring>
+#include <ctime>
 #include <thread>
 
 using namespace std::chrono_literals;
@@ -23,6 +28,7 @@ using namespace std::chrono_literals;
 namespace {
 
 const auto TEST_DIR = APath("test_data") / "diary_storage";
+const auto MIGRATE_DIR = APath("test_data") / "diary_migrate";
 
 void resetTestDir(const APath& path) {
     if (path.isDirectoryExists()) {
@@ -41,6 +47,43 @@ Diary::EntryEx entryForSave(AString id, AString body) {
         .extraFrontmatter = AStringVector { "tags: [storage, test]" },
         .freeformBody = std::move(body),
     };
+}
+
+/**
+ * @brief A sidecar record of the old format (version 1: no fingerprint), built byte for byte.
+ */
+AByteBuffer legacyRecordBytes(const std::valarray<double>& vector) {
+    AByteBuffer buffer;
+    buffer.resize(16 + vector.size() * sizeof(float));
+    auto* dst = buffer.data();
+    std::memcpy(dst, "KEMB", 4);
+    const std::uint32_t fields[] = {1, std::uint32_t(vector.size()), 1};
+    for (std::size_t i = 0; i < std::size(fields); ++i) {
+        dst[4 + i * 4 + 0] = static_cast<char>(fields[i] & 0xff);
+        dst[4 + i * 4 + 1] = static_cast<char>((fields[i] >> 8) & 0xff);
+        dst[4 + i * 4 + 2] = static_cast<char>((fields[i] >> 16) & 0xff);
+        dst[4 + i * 4 + 3] = static_cast<char>((fields[i] >> 24) & 0xff);
+    }
+    auto* floats = reinterpret_cast<float*>(dst + 16);
+    for (std::size_t i = 0; i < vector.size(); ++i) {
+        floats[i] = static_cast<float>(vector[i]);
+    }
+    return buffer;
+}
+
+void writeLegacyRecord(const APath& storeDir, AStringView id, const std::valarray<double>& vector) {
+    EmbeddingStore store(storeDir);
+    storeDir.makeDirs();
+    AFileOutputStream(store.pathTo(id)) << legacyRecordBytes(vector);
+}
+
+/**
+ * @brief Sets the file's modification time explicitly: the mtime-based rule of the old-format records is proven
+ *       against real times, and consecutive writes within one test would otherwise land in the same second.
+ */
+void setMtimeSeconds(const APath& file, std::int64_t seconds) {
+    const struct timespec times[2] = {{static_cast<time_t>(seconds), 0}, {static_cast<time_t>(seconds), 0}};
+    ASSERT_EQ(::utimensat(AT_FDCWD, file.toStdString().c_str(), times, 0), 0) << file;
 }
 
 }   // namespace
@@ -206,7 +249,7 @@ TEST(DiaryStorageUnit, SidecarRoundTripWithChunks) {
 namespace {
 AByteBuffer validRecordBytes() {
     EmbeddingStore store(APath("test_data") / "diary_storage" / "embeddings");
-    store.store("1792838402", std::valarray<double> { 1.0, 2.0, 3.0 });
+    store.store("1792838402", std::valarray<double> { 1.0, 2.0, 3.0 }, EmbeddingStore::fingerprint("whatever"));
     return AByteBuffer::fromStream(AFileInputStream(store.pathTo("1792838402")));
 }
 }
@@ -249,6 +292,13 @@ TEST(DiaryStorageUnit, SidecarRecordMissingEmptyOrCorruptYieldsNoEmbedding) {
         AByteBuffer zeroCount = valid;
         zeroCount.data()[12] = 0;
         AFileOutputStream(store.pathTo("broken")) << zeroCount;
+        EXPECT_FALSE(store.load("broken").hasValue());
+    }
+    // a record claiming the fingerprint format but truncated inside its header is corrupt, not readable
+    {
+        AByteBuffer shortV2(valid);
+        shortV2.resize(20);   // 16 bytes of the v1-sized header + 4 bytes: not enough for the fingerprint
+        AFileOutputStream(store.pathTo("broken")) << shortV2;
         EXPECT_FALSE(store.load("broken").hasValue());
     }
     // a good record still loads after all that
@@ -364,9 +414,11 @@ TEST(DiaryStorageUnit, QuerySurvivesEmbeddingFailure) {
 
     AFileOutputStream(TEST_DIR / "broken.md") << AString(mocks.noteBody + "\n");
     AFileOutputStream(TEST_DIR / "fine.md") << AString("Unrelated text that embeds fine\n");
-    // the fine note keeps its record; the broken note has to be embedded during the query
+    // the fine note keeps its record (over its own text, as the app would have written it); the broken note has to
+    // be embedded during the query
     EmbeddingStore store(TEST_DIR / ".kuni" / "embeddings");
-    store.store("fine", mocks.otherEmbedding);
+    store.store("fine", mocks.otherEmbedding,
+                EmbeddingStore::fingerprint(Diary::embeddingInput("Unrelated text that embeds fine")));
     mocks.embeddingDown = true;
 
     // the query itself must not fail; the note without an embedding is scored as unrelated, the rest as usual
@@ -427,12 +479,264 @@ TEST(DiaryStorageUnit, LazyEmbeddingsAreBounded) {
 }
 
 // =====================================================================
+// Embedding staleness: the record knows its input, a note edited by hand gets a fresh embedding
+// =====================================================================
+
+TEST(DiaryStorageUnit, FingerprintIsDeterministic) {
+    EXPECT_EQ(EmbeddingStore::fingerprint("Anna moved to Prague"), EmbeddingStore::fingerprint("Anna moved to Prague"));
+    EXPECT_NE(EmbeddingStore::fingerprint("Anna moved to Prague"), EmbeddingStore::fingerprint("Anna moved to Praha"));
+    EXPECT_NE(EmbeddingStore::fingerprint(""), EmbeddingStore::fingerprint("\t"));
+}
+
+TEST(DiaryStorageUnit, EditedNoteIsReembeddedOnNextQuery) {
+    resetTestDir(TEST_DIR);
+    auto openAI = _new<OpenAIMock>();
+    Diary diary(Diary::Init { .diaryDir = TEST_DIR, .openAI = openAI });
+
+    // the note as Kuni saved it: the body and a sidecar record over the same text
+    auto entry = entryForSave("1792838400", "Kuni remembers the old text");
+    entry.fileName = Diary::fileNameFor(entry.id, entry.freeformBody);
+    entry.metadata.embedding = std::valarray<double> { 1.0, 0.0, 0.0 };
+    diary.save(entry);
+
+    // the owner fixes the note by hand tonight
+    const auto notePath = TEST_DIR / (entry.fileName + ".md");
+    AFileOutputStream(notePath)
+        << AString("---\nid: 1792838400\nscore: 0.5\nlastUsed: \"never\"\nusageCount: 0\ntags: [storage, test]\n---\n"
+                   "the owner fixed the note by hand\n");
+
+    AString embeddedText;
+    EXPECT_CALL(*openAI, embedding)
+        .Times(1)   // exactly the edited note; the rest of the vault is empty
+        .WillOnce(testing::Invoke([&](IOpenAIChat::Params, AString input) {
+            embeddedText = input;
+            return AFuture<std::valarray<double>>::fromValue(std::valarray<double> { 0.0, 1.0, 0.0 });
+        }));
+
+    Diary fresh(Diary::Init { .diaryDir = TEST_DIR, .openAI = openAI });
+    const std::valarray<double> queryVector { 0.0, 1.0, 0.0 };
+    auto results = util::await_synchronously(fresh.query(queryVector, { .maxEntryCount = 5 }));
+    ASSERT_EQ(results.size(), 1);
+    EXPECT_DOUBLE_EQ(results.first().relatedness, 1.0);
+    EXPECT_EQ(embeddedText, "the owner fixed the note by hand");
+
+    // the rewritten record knows the text it was computed over now
+    EmbeddingStore store(TEST_DIR / ".kuni" / "embeddings");
+    auto record = store.load("1792838400");
+    ASSERT_TRUE(record.hasValue());
+    EXPECT_EQ(record->inputFingerprint, EmbeddingStore::fingerprint("the owner fixed the note by hand"));
+    EXPECT_EQ(record->wholeText.size(), 3);
+
+    // the next query, even after a reload, needs no request: the record is current
+    EXPECT_CALL(*openAI, embedding).Times(0);
+    fresh.reload();
+    auto again = util::await_synchronously(fresh.query(queryVector, { .maxEntryCount = 5 }));
+    ASSERT_EQ(again.size(), 1);
+    EXPECT_DOUBLE_EQ(again.first().relatedness, 1.0);
+}
+
+// The fingerprint is taken over the visible text: wrapping a name into [[markup]] is not a change for the reader,
+// and the linkified old note keeps its vector.
+TEST(DiaryStorageUnit, AddingLinksDoesNotReembed) {
+    resetTestDir(TEST_DIR);
+    auto openAI = _new<OpenAIMock>();
+    Diary diary(Diary::Init { .diaryDir = TEST_DIR, .openAI = openAI });
+
+    auto entry = entryForSave("1792838400", "Kuni remembers the old text");
+    entry.fileName = Diary::fileNameFor(entry.id, entry.freeformBody);
+    entry.metadata.embedding = std::valarray<double> { 1.0, 0.0, 0.0 };
+    diary.save(entry);
+
+    // the owner wraps a name into a link; the visible text stays byte for byte the same
+    const auto notePath = TEST_DIR / (entry.fileName + ".md");
+    AFileOutputStream(notePath)
+        << AString("---\nid: 1792838400\nscore: 0.5\nlastUsed: \"never\"\nusageCount: 0\ntags: [storage, test]\n---\n"
+                   "Kuni remembers the [[Prague|old]] text\n");
+
+    EXPECT_CALL(*openAI, embedding).Times(0);
+    Diary fresh(Diary::Init { .diaryDir = TEST_DIR, .openAI = openAI });
+    auto results =
+        util::await_synchronously(fresh.query(std::valarray<double> { 1.0, 0.0, 0.0 }, { .maxEntryCount = 5 }));
+    ASSERT_EQ(results.size(), 1);
+    EXPECT_DOUBLE_EQ(results.first().relatedness, 1.0);
+}
+
+// The explicit rule for the records of the old format (no fingerprint): valid only until their note changes. The
+// record written after the note still covers it; the record of a note edited later is a miss.
+TEST(DiaryStorageUnit, OldFormatRecordIsValidUntilNoteChanges) {
+    resetTestDir(TEST_DIR);
+    auto openAI = _new<OpenAIMock>();
+    const auto now = std::time(nullptr);
+
+    // an old-format record over the note's text, written after the note: still valid
+    const auto unchangedBody = AString("Anna and Lara went to the gym");
+    AFileOutputStream(TEST_DIR / "unchanged.md") << unchangedBody + "\n";
+    writeLegacyRecord(TEST_DIR / ".kuni" / "embeddings", "unchanged", std::valarray<double> { 1.0, 0.0, 0.0 });
+
+    // the same, but the note was edited after its record was written: the record is a miss
+    const auto editedBody = AString("Anna and Lara went to the pool instead");
+    AFileOutputStream(TEST_DIR / "edited.md") << editedBody + "\n";
+    writeLegacyRecord(TEST_DIR / ".kuni" / "embeddings", "edited", std::valarray<double> { 0.0, 1.0, 0.0 });
+    setMtimeSeconds(TEST_DIR / ".kuni" / "embeddings" / "edited.bin", now - 120);
+
+    int requests = 0;
+    AVector<AString> embeddedInputs;
+    ON_CALL(*openAI, embedding).WillByDefault(testing::Invoke([&](IOpenAIChat::Params, AString input) {
+        ++requests;
+        embeddedInputs << input;
+        return AFuture<std::valarray<double>>::fromValue(std::valarray<double> { 0.0, 1.0, 0.0 });
+    }));
+
+    Diary diary(Diary::Init { .diaryDir = TEST_DIR, .openAI = openAI });
+    auto results =
+        util::await_synchronously(diary.query(std::valarray<double> { 1.0, 0.0, 0.0 }, { .maxEntryCount = 5 }));
+    ASSERT_EQ(results.size(), 2);
+
+    // exactly one request was made: for the edited note only
+    EXPECT_EQ(requests, 1);
+    ASSERT_EQ(embeddedInputs.size(), 1);
+    EXPECT_EQ(embeddedInputs.first(), editedBody);
+
+    // the unchanged note was scored by its stored old-format vector, untouched
+    EmbeddingStore store(TEST_DIR / ".kuni" / "embeddings");
+    auto unchanged = store.load("unchanged");
+    ASSERT_TRUE(unchanged.hasValue());
+    EXPECT_EQ(unchanged->inputFingerprint, 0u);
+    EXPECT_DOUBLE_EQ(unchanged->wholeText[0], 1.0);
+}
+
+// The adoption of the old-format records without a single embedding request: the migration stamps the fingerprint
+// of each note's current text into its record, the vector is kept. Entries and digests alike; idempotent.
+TEST(DiaryMigrationUnit, MigrationStampsOldRecordsWithoutRequests) {
+    resetTestDir(MIGRATE_DIR);
+    const auto body = AString("Kuni remembers the old text");
+    AFileOutputStream(MIGRATE_DIR / "1792838400.md")
+        << AString("---\nid: 1792838400\nscore: 0.5\nlastUsed: \"never\"\nusageCount: 0\n---\n" + body + "\n");
+    writeLegacyRecord(MIGRATE_DIR / ".kuni" / "embeddings", "1792838400", std::valarray<double> { 1.0, 0.0, 0.0 });
+
+    // a digest with an old-format record from the pyramid builder of the past
+    (MIGRATE_DIR / "digests").makeDirs();
+    AFileOutputStream(MIGRATE_DIR / "digests" / "digest-L1-0001 Week.md") << AString("# Week\nthe week was quiet\n");
+    writeLegacyRecord(MIGRATE_DIR / ".kuni" / "embeddings", "digest-L1-0001", std::valarray<double> { 0.0, 1.0, 0.0 });
+
+    // the notes are older than their records (written just now, in this order)
+    const auto now = std::time(nullptr);
+    setMtimeSeconds(MIGRATE_DIR / "1792838400.md", now - 120);
+    setMtimeSeconds(MIGRATE_DIR / "digests" / "digest-L1-0001 Week.md", now - 120);
+
+    const auto result = Diary::diaryMigrate(MIGRATE_DIR, std::nullopt, false);
+    EXPECT_EQ(result.migrated, 0);   // nothing legacy to convert; the run only adopts the records
+    EXPECT_EQ(result.stampedRecords, 2);
+
+    // both records keep their vectors and now know their inputs
+    EmbeddingStore store(MIGRATE_DIR / ".kuni" / "embeddings");
+    auto entryRecord = store.load("1792838400");
+    ASSERT_TRUE(entryRecord.hasValue());
+    EXPECT_EQ(entryRecord->inputFingerprint, EmbeddingStore::fingerprint(body));
+    EXPECT_DOUBLE_EQ(entryRecord->wholeText[0], 1.0);
+    auto digestRecord = store.load("digest-L1-0001");
+    ASSERT_TRUE(digestRecord.hasValue());
+    EXPECT_EQ(digestRecord->inputFingerprint, EmbeddingStore::fingerprint("Week\nthe week was quiet"));
+
+    // a query needs no embedding request at all
+    auto openAI = _new<OpenAIMock>();
+    EXPECT_CALL(*openAI, embedding).Times(0);
+    Diary diary(Diary::Init { .diaryDir = MIGRATE_DIR, .openAI = openAI });
+    util::await_synchronously(diary.query(std::valarray<double> { 1.0, 0.0, 0.0 }, { .maxEntryCount = 5 }));
+
+    // re-running the migration stamps nothing: idempotent
+    EXPECT_EQ(Diary::diaryMigrate(MIGRATE_DIR, std::nullopt, false).stampedRecords, 0);
+}
+
+// A hand edit made before the stamp is not adopted with the stale vector: the record of a note newer than the
+// record itself stays fingerprintless, and the first query re-embeds the note.
+TEST(DiaryMigrationUnit, MigrationSkipsRecordOfNoteChangedBeforeStamp) {
+    resetTestDir(MIGRATE_DIR);
+    const auto editedBody = AString("the owner fixed the note by hand");
+    AFileOutputStream(MIGRATE_DIR / "1792838400.md")
+        << AString("---\nid: 1792838400\nscore: 0.5\nlastUsed: \"never\"\nusageCount: 0\n---\n" + editedBody + "\n");
+    writeLegacyRecord(MIGRATE_DIR / ".kuni" / "embeddings", "1792838400", std::valarray<double> { 1.0, 0.0, 0.0 });
+    // the record predates the note's current text
+    setMtimeSeconds(MIGRATE_DIR / ".kuni" / "embeddings" / "1792838400.bin", std::time(nullptr) - 120);
+
+    const auto result = Diary::diaryMigrate(MIGRATE_DIR, std::nullopt, false);
+    EXPECT_EQ(result.stampedRecords, 0);
+
+    // the record was not adopted: the first query embeds the note exactly once
+    auto openAI = _new<OpenAIMock>();
+    AString embeddedText;
+    EXPECT_CALL(*openAI, embedding).Times(1).WillOnce(testing::Invoke([&](IOpenAIChat::Params, AString input) {
+        embeddedText = input;
+        return AFuture<std::valarray<double>>::fromValue(std::valarray<double> { 0.0, 1.0, 0.0 });
+    }));
+    Diary diary(Diary::Init { .diaryDir = MIGRATE_DIR, .openAI = openAI });
+    util::await_synchronously(diary.query(std::valarray<double> { 0.0, 1.0, 0.0 }, { .maxEntryCount = 5 }));
+    EXPECT_EQ(embeddedText, editedBody);
+
+    // the fresh record knows the edited text
+    EmbeddingStore store(MIGRATE_DIR / ".kuni" / "embeddings");
+    auto record = store.load("1792838400");
+    ASSERT_TRUE(record.hasValue());
+    EXPECT_EQ(record->inputFingerprint, EmbeddingStore::fingerprint(editedBody));
+}
+
+TEST(DiaryStorageUnit, CorruptedRecordIsReembeddedOnQuery) {
+    resetTestDir(TEST_DIR);
+    auto openAI = _new<OpenAIMock>();
+    const auto body = AString("Anna and Lara went to the gym");
+    AFileOutputStream(TEST_DIR / "gym.md") << body + "\n";
+    (TEST_DIR / ".kuni" / "embeddings").makeDirs();
+    AFileOutputStream(TEST_DIR / ".kuni" / "embeddings" / "gym.bin") << AString("i am not a record at all.....");
+
+    EXPECT_CALL(*openAI, embedding).Times(1).WillOnce(testing::Invoke([&](IOpenAIChat::Params, AString) {
+        return AFuture<std::valarray<double>>::fromValue(std::valarray<double> { 1.0, 0.0, 0.0 });
+    }));
+    Diary diary(Diary::Init { .diaryDir = TEST_DIR, .openAI = openAI });
+    auto results =
+        util::await_synchronously(diary.query(std::valarray<double> { 1.0, 0.0, 0.0 }, { .maxEntryCount = 5 }));
+    ASSERT_EQ(results.size(), 1);
+}
+
+// embedMissing embeds every note without a VALID record: the stale one (the text changed since the vector was
+// computed) is embedded again; the second call is a no-op.
+TEST(DiaryStorageUnit, EmbedMissingReembedsStaleRecord) {
+    resetTestDir(TEST_DIR);
+    auto openAI = _new<OpenAIMock>();
+    const auto newBody = AString("the owner fixed the note by hand");
+    AFileOutputStream(TEST_DIR / "fixed.md")
+        << AString("---\nid: 1792838400\nscore: 0.5\nlastUsed: \"never\"\nusageCount: 0\n---\n" + newBody + "\n");
+    // a record of the current format, but over the text the note had before the edit
+    EmbeddingStore store(TEST_DIR / ".kuni" / "embeddings");
+    store.store("1792838400", std::valarray<double> { 1.0, 0.0, 0.0 },
+                EmbeddingStore::fingerprint("Kuni remembers the old text"));
+
+    int requests = 0;
+    ON_CALL(*openAI, embedding).WillByDefault(testing::Invoke([&](IOpenAIChat::Params, AString input) {
+        ++requests;
+        EXPECT_EQ(input, newBody);
+        return AFuture<std::valarray<double>>::fromValue(std::valarray<double> { 0.0, 1.0, 0.0 });
+    }));
+
+    Diary diary(Diary::Init { .diaryDir = TEST_DIR, .openAI = openAI });
+    const auto embeddings = util::await_synchronously(diary.embedMissing(AVector<AString> { "1792838400" }));
+    EXPECT_EQ(embeddings.embedded, 1);
+    EXPECT_EQ(embeddings.failed, 0);
+    EXPECT_EQ(requests, 1);
+
+    // the record is current now: the next run sends no request and counts the entry as embedded
+    auto record = store.load("1792838400");
+    ASSERT_TRUE(record.hasValue());
+    EXPECT_EQ(record->inputFingerprint, EmbeddingStore::fingerprint(newBody));
+    const auto second = util::await_synchronously(diary.embedMissing(AVector<AString> { "1792838400" }));
+    EXPECT_EQ(second.embedded, 1);
+    EXPECT_EQ(requests, 1);
+}
+
+// =====================================================================
 // diary-migrate
 // =====================================================================
 
 namespace {
-
-const auto MIGRATE_DIR = APath("test_data") / "diary_migrate";
 
 // U+FF5C FULLWIDTH VERTICAL LINE, the marker of the leaked DeepSeek DSML tool-call markup
 constexpr AStringView UFF5C = "\xEF\xBD\x9C";

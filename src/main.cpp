@@ -111,14 +111,17 @@ static Diary::EmbedMissingResult embedCleanedEntries(const AVector<AString>& ids
 /**
  * @brief "diary-migrate" mode: converts a legacy diary directory (<unix-seconds>.md, one-line JSON headers) in place.
  * @details
- * Each legacy entry gets the block-YAML header, its embedding moved into the sidecar store and a new
- * `YYYY-MM-DD HH-MM-SS <title>.md` name built from `--titles <json>` (a flat `{"<id>": "<title>"}` object; the same
- * object as a file with `--titles-file <path>`, for a diary too large for one command-line argument), else from the
- * first line of its body. Leaked tool-call markup is cleaned from the body; a cleaned entry loses its legacy
- * embedding (it was computed over the dirty text), and the entries that lost theirs this way are re-embedded right
- * away, so the diary is query-ready when the command ends. `--no-embed` skips that step (for a machine without the
- * embedding endpoint): the cleaned entries are then re-embedded lazily by the first query, as before. Idempotent and
- * safe to re-run.
+ * Each legacy entry gets the block-YAML header, its embedding moved into the sidecar store (stamped with the
+ * fingerprint of the migrated text) and a new `YYYY-MM-DD HH-MM-SS <title>.md` name built from `--titles <json>` (a
+ * flat `{"<id>": "<title>"}` object; the same object as a file with `--titles-file <path>`, for a diary too large
+ * for one command-line argument), else from the first line of its body. Leaked tool-call markup is cleaned from the
+ * body; a cleaned entry loses its legacy embedding (it was computed over the dirty text), and the entries that lost
+ * theirs this way are re-embedded right away, so the diary is query-ready when the command ends. `--no-embed` skips
+ * that step (for a machine without the embedding endpoint): the cleaned entries are then re-embedded lazily by the
+ * first query, as before. After the conversion the sidecar records of the old format (written by an older binary,
+ * before the records carried a fingerprint of their input) are adopted without any embedding request: the records
+ * whose note has not changed since the record was written are stamped with the fingerprint of the note's current
+ * text, the rest are left for the first query to re-embed. Idempotent and safe to re-run.
  */
 static int diaryMigrateCmd(AStringVector args) {
     AOptional<AString> titlesJson;
@@ -155,6 +158,10 @@ static int diaryMigrateCmd(AStringVector args) {
         }
         AString summary = "{}{} entr{}"_format(dryRun ? "would migrate " : "migrated ", result.migrated,
                                                result.migrated == 1 ? "y" : "ies");
+        if (!dryRun && result.stampedRecords > 0) {
+            // the adoption of the pre-fingerprint records: no embedding request was made for them
+            summary += ", stamped {} record{}"_format(result.stampedRecords, result.stampedRecords == 1 ? "" : "s");
+        }
         if (!dryRun && !result.cleanedEntryIds.empty()) {
             summary += ", cleaned {}"_format(result.cleanedEntryIds.size());
             if (!noEmbed) {

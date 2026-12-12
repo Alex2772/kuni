@@ -149,6 +149,15 @@ const Diary::EntryEx* entryForLink(const Diary& diary, AStringView link) {
 
 }   // namespace
 
+AString Digests::embeddingInput(AStringView title, AStringView text) {
+    // the vector describes what a reader sees: the [[…]] markup stripped, the same rule the Python builder embeds
+    // by. The trimming makes the form canonical for parsed notes and for the builder's in-memory copies alike.
+    AString result = util::visibleText(util::trimAscii(title));
+    result += "\n";
+    result += util::visibleText(util::trimAscii(text));
+    return result;
+}
+
 bool Digests::isSourcesHeading(AStringView line) {
     if (line.empty() || line.front() != '#') {
         return false;
@@ -262,11 +271,11 @@ AFuture<AVector<Digests::DigestAndRelatedness>> Digests::related(Diary& diary, c
     };
     AVector<Scored> scored;
     for (auto& digest : list()) {
-        // the embedding text is the note content as a reader sees it: the [[…]] markup stripped (visibleText, the
-        // same rule the Python builder embeds by), the heading line followed by the digest text; the future is
+        // the embedding text is the note content as a reader sees it: the [[…]] markup stripped (embeddingInput,
+        // the same rule the Python builder embeds by), the heading line followed by the digest text; the future is
         // created before the digest is moved into Scored, so its eager start reads the intact digest
-        auto relatedness =
-            relatednessOf(diary, digest.id, util::visibleText(digest.title + "\n" + digest.text), queryVector);
+        auto relatedness = relatednessOf(diary, digest.id, embeddingInput(digest.title, digest.text), queryVector,
+                                         directory() / (digest.fileName + ".md"));
         scored << Scored { .digest = std::move(digest), .relatedness = std::move(relatedness) };
     }
     AVector<DigestAndRelatedness> result;
@@ -284,33 +293,37 @@ AFuture<AVector<Digests::DigestAndRelatedness>> Digests::related(Diary& diary, c
     co_return result;
 }
 
-AOptional<std::valarray<double>> Digests::cachedEmbedding(AStringView id, std::size_t dimension) const {
+AOptional<std::valarray<double>> Digests::cachedEmbedding(AStringView id, std::size_t dimension,
+                                                           std::uint64_t inputFingerprint) const {
     std::unique_lock lock(mCache->mutex);
     if (auto it = mCache->embeddings.find(AString(id));
-        it != mCache->embeddings.end() && it->second.size() == dimension) {
-        return it->second;   // copied out under the mutex, used without it
+        it != mCache->embeddings.end() && it->second.vector.size() == dimension &&
+        it->second.fingerprint == inputFingerprint) {
+        return it->second.vector;   // copied out under the mutex, used without it
     }
     return std::nullopt;
 }
 
-void Digests::cacheEmbedding(AStringView id, std::valarray<double> embedding) const {
+void Digests::cacheEmbedding(AStringView id, std::valarray<double> embedding, std::uint64_t inputFingerprint) const {
     std::unique_lock lock(mCache->mutex);
-    mCache->embeddings[AString(id)] = std::move(embedding);
+    mCache->embeddings[AString(id)] = CachedEmbedding { .vector = std::move(embedding),
+                                                        .fingerprint = inputFingerprint };
 }
 
 AFuture<double> Digests::relatednessOf(Diary& diary, AString id, AString embeddingText,
-                                       const std::valarray<double>& queryVector) const {
-    if (auto cached = cachedEmbedding(id, queryVector.size())) {
+                                       const std::valarray<double>& queryVector, APath notePath) const {
+    const auto inputFingerprint = EmbeddingStore::fingerprint(embeddingText);
+    if (auto cached = cachedEmbedding(id, queryVector.size(), inputFingerprint)) {
         auto task = AUI_THREADPOOL_X [&queryVector, vector = std::move(*cached)] {
             return (util::cosine_similarity(queryVector, vector) + 1.0) / 2.0;
         };
         co_return co_await task;
     }
-    auto result = co_await diary.embedAndRelatedness(id, std::move(embeddingText), queryVector);
+    auto result = co_await diary.embedAndRelatedness(id, std::move(embeddingText), queryVector, std::move(notePath));
     if (result.embedding.size() != 0) {
-        // the freshly obtained vector is remembered, so the next search needs neither the sidecar store nor the
-        // embedding endpoint for this digest
-        cacheEmbedding(id, std::move(result.embedding));
+        // the freshly obtained vector is remembered together with the input it was computed over, so the next
+        // search needs neither the sidecar store nor the embedding endpoint for this digest
+        cacheEmbedding(id, std::move(result.embedding), inputFingerprint);
     }
     co_return result.relatedness;
 }

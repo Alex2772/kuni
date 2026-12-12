@@ -68,7 +68,13 @@ usageCount: 5
 Properties that Kuni does not understand (the user's `tags`, `aliases`, ...) are preserved verbatim when Kuni rewrites
 the entry. Embedding vectors are not stored in the notes: they live in a rebuildable sidecar cache
 (`data/diary/.kuni/embeddings/<id>.bin`), so a note stays human-sized. An entry without a sidecar record simply has no
-embedding until one is generated on demand during a query.
+embedding until one is generated on demand during a query. Every record knows the text its vector was computed from (a
+64-bit fingerprint of the note's visible text — the `[[wikilink]]` markup stripped, so adding links never invalidates a
+stored vector): the owner fixing notes by hand in Obsidian is picked up on the next query, which re-embeds exactly the
+notes whose text changed and sends no request for a vault of unchanged notes. Records written before the fingerprints
+existed carry none; such a record is trusted only until its note changes (the note's modification time against the
+record's own time — an edit made later is always caught), and `kuni diary-migrate` adopts the unchanged ones without a
+single embedding request by stamping the fingerprint of each note's current text into its record (the vector is kept).
 
 Old-style notes (`<unix-seconds>.md` with a one-line JSON header carrying the embedding) are still readable and get the
 new header on their next save, keeping their old file name. `kuni diary-migrate [--titles <json> | --titles-file
