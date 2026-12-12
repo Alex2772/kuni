@@ -181,6 +181,16 @@ public:
         APath diaryDir;
 
         _<IOpenAIChat> openAI;
+
+        /**
+         * @brief How many lazy embedding requests may be in flight at once, capped at {@link
+         *        MAX_LAZY_EMBEDDINGS_IN_FLIGHT}.
+         * @details
+         * The default is the cap itself. `kuni diary-embed` narrows it: on a host where a large generative model
+         * lives next to the embedding model, four in flight make the server swap the models for every request,
+         * and one at a time is faster.
+         */
+        std::size_t maxEmbeddingsInFlight = MAX_LAZY_EMBEDDINGS_IN_FLIGHT;
     };
 
     /**
@@ -678,6 +688,12 @@ private:
     class EmbeddingGate {
     public:
         /**
+         * @brief How many requests may be in flight at once; {@link MAX_LAZY_EMBEDDINGS_IN_FLIGHT} unless the
+         *       caller narrows it ({@link Init::maxEmbeddingsInFlight}).
+         */
+        explicit EmbeddingGate(std::size_t maxInFlight) : mMaxInFlight(maxInFlight) {}
+
+        /**
          * @brief A held slot; released when it goes out of scope, on every path (exceptions and abandoned
          *       coroutines included, since the slot lives in the caller's coroutine frame).
          */
@@ -714,14 +730,14 @@ private:
         AFuture<Slot> acquire() {
             {
                 std::unique_lock lock(mMutex);
-                if (mInFlight < MAX_LAZY_EMBEDDINGS_IN_FLIGHT) {
+                if (mInFlight < mMaxInFlight) {
                     ++mInFlight;
                     return AFuture<Slot>::fromValue(Slot(*this));
                 }
             }
             return AFuture<Slot>::create([this](AFuture<Slot>::Resolver resolver) {
                 std::unique_lock lock(mMutex);
-                if (mInFlight < MAX_LAZY_EMBEDDINGS_IN_FLIGHT) {
+                if (mInFlight < mMaxInFlight) {
                     // a slot was released between the check above and now: take it instead of queueing, otherwise it
                     // would sit idle until the next release
                     ++mInFlight;
@@ -753,6 +769,7 @@ private:
         }
 
         std::mutex mMutex;
+        std::size_t mMaxInFlight;
         std::size_t mInFlight = 0;
         AVector<AFuture<Slot>::Resolver> mWaiters;
     };
@@ -780,7 +797,7 @@ private:
      * Lives behind a shared pointer: a copied Diary is a real thing (#ask runs on a copy), and the copies talk to
      * one and the same embedding endpoint, so they share one gate.
      */
-    _<EmbeddingGate> mEmbeddingGate = _new<EmbeddingGate>();
+    _<EmbeddingGate> mEmbeddingGate = _new<EmbeddingGate>(mInit.maxEmbeddingsInFlight);
 
     /**
      * @brief Lazily cached list of parsed diary entries.

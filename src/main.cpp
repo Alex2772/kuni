@@ -194,13 +194,16 @@ static int diaryMigrateCmd(AStringVector args) {
  * Failed requests are counted, not retried — a second run picks them up. `--dry-run` scans and reports, sends
  * nothing. `--entries` / `--digests` restrict the kinds; `--all` and the default (no flag) mean both. `--diary
  * <path>` names the diary directory (the application's working directory is not always the diary's); the default
- * is `data/diary` next to the config of the working directory.
+ * is `data/diary` next to the config of the working directory. `--in-flight <n>` narrows how many embedding
+ * requests run at once (at most 4): on a host where a large generative model lives next to the embedding model,
+ * four in flight make the server swap the models for every request, and one at a time is faster.
  */
 static int diaryEmbedCmd(AStringVector args) {
     bool dryRun = false;
     bool doEntries = false;
     bool doDigests = false;
     AOptional<AString> diaryDir;
+    int inFlight = 0;
     for (size_t i = 0; i < args.size(); ++i) {
         if (args[i] == "--dry-run") {
             dryRun = true;
@@ -213,10 +216,12 @@ static int diaryEmbedCmd(AStringVector args) {
             doDigests = true;
         } else if (args[i] == "--diary" && i + 1 < args.size()) {
             diaryDir = args[++i];
+        } else if (args[i] == "--in-flight" && i + 1 < args.size()) {
+            inFlight = args[++i].toInt().valueOr(0);
         } else {
             std::cerr << "unknown option: " << args[i].toStdString() << "\n"
-                      << "usage: kuni diary-embed [--dry-run] [--entries|--digests|--all] [--diary <path>]"
-                      << std::endl;
+                      << "usage: kuni diary-embed [--dry-run] [--entries|--digests|--all]"
+                         " [--diary <path>] [--in-flight <n>]" << std::endl;
             return 2;
         }
     }
@@ -224,10 +229,20 @@ static int diaryEmbedCmd(AStringVector args) {
         doEntries = true;
         doDigests = true;   // by default both kinds
     }
+    if (inFlight < 0) {
+        std::cerr << "--in-flight must be a positive number" << std::endl;
+        return 2;
+    }
     IEventLoop::Handle h(&gEventLoop);
     try {
         auto openAI = _new<OpenAIChatImpl>();
-        Diary diary(Diary::Init { .diaryDir = diaryDir.valueOr("data/diary"), .openAI = _<IOpenAIChat>(openAI) });
+        Diary diary(Diary::Init {
+          .diaryDir = diaryDir.valueOr("data/diary"),
+          .openAI = _<IOpenAIChat>(openAI),
+          .maxEmbeddingsInFlight =
+            inFlight == 0 ? Diary::MAX_LAZY_EMBEDDINGS_IN_FLIGHT
+                          : std::min<std::size_t>(inFlight, Diary::MAX_LAZY_EMBEDDINGS_IN_FLIGHT),
+        });
 
         const auto missing = diary.findEmbeddingsMissing(doEntries, doDigests);
         AString scanned;

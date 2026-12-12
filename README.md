@@ -87,7 +87,10 @@ embeds every entry and digest that has no current record (missing, unreadable, o
 note), by default both kinds, at most 4 requests in flight, with a scanned/current/embedded/failed summary. `--dry-run`
 scans and reports, sends nothing. Failed requests are counted, not retried — a second run picks them up. This is the
 way out of a mass invalidation (an old-format store whose notes changed since, a switch of the embedding model): one
-bulk run instead of the first query paying for tens of thousands of lazy embeddings.
+bulk run instead of the first query paying for tens of thousands of lazy embeddings. With a large generative model
+resident on the same Ollama host, four requests in flight make the server swap the embedding model in and out for each
+of them — measured 0.7 records/s against about 3/s with `--in-flight 1` (and about 66/s when the embedding model is
+alone on the host) — so pass `--in-flight 1` there.
 
 ### Pages and digests
 
