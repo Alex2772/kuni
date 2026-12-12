@@ -223,7 +223,9 @@ EndpointAndModel effectiveLlm(const BuildOptions& options);
  * For every cluster one request to the diary LLM endpoint with the same parameters the Python builder used
  * (temperature 0, reasoning effort none, max_tokens 800); the answer is parsed into title + bullets, its
  * `[[markup]]` is guarded (a broken answer gets one retry at temperature 0.1, then a conservative mechanical
- * repair), the links are normalised against the pages, the visible text is embedded and the note is written next
+ * repair; a heading-less but substantive answer gets the same one retry with the format instruction made
+ * explicit, and a still heading-less substantive answer is taken with a conservative title — a stub stays a
+ * failure), the links are normalised against the pages, the visible text is embedded and the note is written next
  * to its sidecar embedding. Resumable: a digest whose note already exists in the output folder is kept, not
  * rebuilt; a resumed note whose sources contradict the fresh clustering (the diary changed since the previous
  * run) makes the build throw — use a fresh output folder. The command never touches entries or pages: it writes

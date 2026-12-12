@@ -1469,6 +1469,26 @@ TEST(PyramidIncrementalTest, ContentFailuresNeverStopTheNight) {
 }
 
 /**
+ * @brief Twelve entries in two tight groups of six: whatever entry seeds a cluster, the seed's five nearest
+ *       neighbours are its own group, so every night clusters the same two memberships no matter which entry the
+ *       (deterministic, engine-state-dependent) seed picker starts from. The give-up cache keys on exactly that.
+ */
+void saveTwoGroupsOfSix(Fixture& f) {
+    EmbeddingStore store(f.diaryDir / ".kuni" / "embeddings");
+    for (int i = 0; i < 12; ++i) {
+        const auto id = "{}"_format(1'776'310'400L + i * 100);
+        const bool lisa = i < 6;
+        f.diary.save(Diary::EntryEx {
+          .id = id,
+          .freeformBody =
+            lisa ? "Лиса гуляла по парку номер {}"_format(i) : "Белка собирала орехи номер {}"_format(i),
+        });
+        store.store(id, lisa ? std::valarray<double> { 1.0, 0.01 * (i + 1) }
+                             : std::valarray<double> { 0.01 * (i - 5), 1.0 });
+    }
+}
+
+/**
  * @brief The give-up state on disk: the failed nights summed over every cluster of the vault.
  */
 int sumFails(const APath& diaryDir) {
@@ -1484,7 +1504,7 @@ int sumFails(const APath& diaryDir) {
 TEST(PyramidIncrementalTest, GivenUpAfterThreeFailedNights) {
     MaintenanceJournalGuard guard("maintenance_log/pyramid_give_up.jsonl");
     Fixture f("pyramid_incremental_give_up_diary");
-    f.saveEntries();
+    saveTwoGroupsOfSix(f);
 
     // every re-arm also re-arms the embeddings: the digests that get built need their sidecar vectors
     const auto rearmChat = [&](bool healthy, int* callCounter = nullptr) {
@@ -1571,7 +1591,7 @@ TEST(PyramidIncrementalTest, GivenUpAfterThreeFailedNights) {
 // and the nights it wasted do not push the clusters closer to being written off.
 TEST(PyramidIncrementalTest, TransportFailuresNeverTouchTheGiveUpCounter) {
     Fixture f("pyramid_incremental_give_up_transport_diary");
-    f.saveEntries();
+    saveTwoGroupsOfSix(f);
 
     bool endpointDead = false;
     EXPECT_CALL(*f.openAI, chatStreaming(testing::_, testing::_))
@@ -1601,6 +1621,121 @@ TEST(PyramidFailedCacheTest, ClusterKeyIsTheMembership) {
     EXPECT_NE(key, pyramid_failed::clusterKey(AVector<AString> { "b", "aaa" }));
     EXPECT_EQ(pyramid_failed::clusterKey(AVector<AString> {}),
               pyramid_failed::clusterKey(AVector<AString> {}));
+}
+
+/**
+ * @brief The prose the rehearsal night actually got: substantive, two sentences, no heading, no bullets (the
+ *       fiction of the incident, minus the real names).
+ */
+AString proseAnswer() {
+    return "Куни весь день чинила прожектор в клубе. Потом спорила с Белкой из-за орехов, а Лиса принесла чай.";
+}
+
+// A substantive answer that never grew a heading gets one more attempt at temperature 0.1 with the format
+// instruction made explicit; an answer that comes back still heading-less but substantive is taken with a
+// conservative title — the first sentence — and the rest as the body.
+TEST(PyramidIncrementalTest, HeadingFallbackKeepsSubstantiveProseWithAConservativeTitle) {
+    MaintenanceJournalGuard guard("maintenance_log/pyramid_title_fallback.jsonl");
+    Fixture f("pyramid_incremental_prose_diary");
+    f.saveEntries();
+
+    AVector<float> temperatures;
+    EXPECT_CALL(*f.openAI, chatStreaming(testing::_, testing::_))
+        .Times(8)   // two clusters: three temperature-0 attempts and one heated retry each
+        .WillRepeatedly(Invoke([&](IOpenAIChat::Params params, auto) {
+            temperatures << params.temperature.valueOr(-1.f);
+            return makeStreamingResponse(proseAnswer());
+        }));
+    EXPECT_CALL(*f.openAI, embedding(testing::_, testing::_)).WillRepeatedly(Invoke([](auto&&...) {
+        return AFuture<std::valarray<double>>(std::valarray<double> { 3.0, 4.0 });
+    }));
+
+    const auto result = f.runIncremental({});
+    ASSERT_EQ(result.built, 2);
+    EXPECT_EQ(result.failed, 0);
+    EXPECT_EQ(f.noteCount(), 2);
+    ASSERT_EQ(temperatures.size(), 8u);
+    for (std::size_t i = 0; i < temperatures.size(); ++i) {
+        EXPECT_FLOAT_EQ(temperatures[i], (i % 4) == 3 ? 0.1f : 0.f) << i;   // only the fallback retry heats
+    }
+
+    // the conservative title is the first sentence, the body is what is left of it
+    Digests digests({ .diaryDir = f.diaryDir });
+    const auto all = digests.list();
+    ASSERT_EQ(all.size(), 2u);
+    for (const auto& digest : all) {
+        EXPECT_EQ(digest.title, "Куни весь день чинила прожектор в клубе");
+        EXPECT_EQ(digest.text, "Потом спорила с Белкой из-за орехов, а Лиса принесла чай.");
+    }
+
+    const auto done = eventsOf(journalEvents(guard), "pyramid.digest");
+    ASSERT_EQ(done.size(), 2u);
+    for (const auto& digest : done) {
+        EXPECT_EQ(digest["outcome"].asString(), "built");
+        EXPECT_EQ(digest["title_fallback"].asLongInt(), 1);
+        EXPECT_EQ(digest["attempts"].asLongInt(), 4);
+    }
+}
+
+// When the heated retry parses, the digest goes the ordinary way — no conservative title.
+TEST(PyramidIncrementalTest, HeadingFallbackRetryThatParsesIsKeptNormally) {
+    Fixture f("pyramid_incremental_prose_retry_diary");
+    f.saveEntries();
+
+    int chatCalls = 0;
+    EXPECT_CALL(*f.openAI, chatStreaming(testing::_, testing::_))
+        .WillRepeatedly(Invoke([&](auto, IOpenAIChat::Session messages) {
+            return makeStreamingResponse(++chatCalls % 4 == 0 ? incrementalDigestAnswerFor(messages)
+                                                              : proseAnswer());
+        }));
+    EXPECT_CALL(*f.openAI, embedding(testing::_, testing::_)).WillRepeatedly(Invoke([](auto&&...) {
+        return AFuture<std::valarray<double>>(std::valarray<double> { 3.0, 4.0 });
+    }));
+
+    const auto result = f.runIncremental({});
+    EXPECT_EQ(result.built, 2);
+    EXPECT_EQ(result.failed, 0);
+    EXPECT_EQ(chatCalls, 8);
+
+    Digests digests({ .diaryDir = f.diaryDir });
+    for (const auto& digest : digests.list()) {
+        EXPECT_EQ(digest.title, "Тестовая тема");
+    }
+}
+
+// A stub — an answer shorter than the substantive bar — stays a content failure and gets no extra request; an
+// answer that has a heading never reaches the fallback either (its problem is the missing second bullet).
+TEST(PyramidIncrementalTest, StubsAndHeadedAnswersStayContentFailures) {
+    Fixture f("pyramid_incremental_stubs_diary");
+    f.saveEntries();
+
+    EXPECT_CALL(*f.openAI, chatStreaming(testing::_, testing::_))
+        .Times(6)   // two clusters, three temperature-0 attempts each: nothing more
+        .WillRepeatedly(Invoke([](auto, auto) {
+            return makeStreamingResponse(AString("просто текст без заголовка и без пунктов"));
+        }));
+    EXPECT_CALL(*f.openAI, embedding(testing::_, testing::_)).WillRepeatedly(Invoke([](auto&&...) {
+        return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0 });
+    }));
+    EXPECT_EQ(f.runIncremental({}).failed, 2);
+    EXPECT_EQ(f.noteCount(), 0);
+
+    {
+        Fixture g("pyramid_incremental_one_bullet_diary");
+        g.saveEntries();
+        EXPECT_CALL(*g.openAI, chatStreaming(testing::_, testing::_))
+            .Times(6)   // a headed answer with a single bullet: the fallback does not fire for it
+            .WillRepeatedly(Invoke([](auto, auto) {
+                return makeStreamingResponse(AString("# Тема\n- источник один-единственный"));
+            }));
+        EXPECT_CALL(*g.openAI, embedding(testing::_, testing::_)).WillRepeatedly(Invoke([](auto&&...) {
+            return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0 });
+        }));
+        const auto result = g.runIncremental({});
+        EXPECT_EQ(result.failed, 2);
+        EXPECT_EQ(result.failedFormat, 2);
+        EXPECT_EQ(g.noteCount(), 0);
+    }
 }
 
 // --limit stops the run after the given number of digests; --dry-run calls no model and writes nothing, but
