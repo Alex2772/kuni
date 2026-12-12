@@ -514,7 +514,9 @@ inline AString linkifyPageTitles(AStringView note, const AVector<Pages::Page>& p
  * The model writes whatever it remembers — [[Лиса]], [[лисичка]], [[Лиса Смирнова]] may be the same person — and
  * the saved note must link the way the vault reads. Every link is normalized against the existing pages through
  * {@link findPage} (title, then alias, then file name; case- and whitespace-tolerant), never by similarity: a name
- * is not an identity, two people can share one. `[[X|X]]` collapses to `[[X]]`; a target that is the page's title
+ * is not an identity, two people can share one. `[[X|X]]` collapses to `[[X]]` — as does a link whose alias is the
+ * page's exact title while its target is that title's alias or case/spacing variant, which the as-written collapse
+ * above cannot see; a target that is the page's title
  * (up to case and spacing) becomes the exact title; a target that is a known alias or file name of a page becomes
  * `[[<title>|<target as written>]]`, so the link resolves to the main page and the visible word stays as written.
  * A target that names a diary entry or a digest, and anything that names no page at all, is untouched. Idempotent:
@@ -543,7 +545,13 @@ inline AString normalizeLinks(const AVector<Pages::Page>& pages, AStringView not
         }
         result += AString(bytes.substr(copied, pos - copied));
         if (auto page = findPage(pages, target)) {
-            if (Diary::foldedNoteName(target) == Diary::foldedNoteName(page->title)) {
+            // Alex2772 (12 Dec 2026): the alias can equal the page's exact title while the target resolves
+            // through an alias or a case/spacing variant ([[alias-spelling|ExactTitle]], [[lowercase|Title]):
+            // canonicalizing the target would print [[Title|Title]] — the very [[X|X]] the collapse above
+            // exists to prevent. Such a link prints as [[Title]]: the visible word stays what the model showed.
+            if (alias == page->title) {
+                result += "[[{}]]"_format(page->title);
+            } else if (Diary::foldedNoteName(target) == Diary::foldedNoteName(page->title)) {
                 // already the page's title (up to case and spacing): canonicalize the spelling
                 if (alias.empty()) {
                     result += "[[{}]]"_format(page->title);
