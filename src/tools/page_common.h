@@ -101,7 +101,7 @@ inline AString compactName(AStringView name) {
  * A page is rarely asked for the way its title is spelled: "лиса-хитрюга" against "Лиса Хитрюга", "кто такая сестра Белки"
  * against an alias "сестра Белки". The query names the page when it contains the title or an alias, when the
  * title or an alias contains the whole query, or when they share a word. On top of that the query matches
- * through the compact form ({@link compactName}): a run-together spelling ("annamaria", "лисахитрюга") names the
+ * through the compact form ({@link compactName}): a run-together spelling ("annamaria", "Anna-Maria") names the
  * page it belongs to. A compact form shorter than three letters matches nothing — "KP" would otherwise sit
  * inside half of the dictionary.
  */
