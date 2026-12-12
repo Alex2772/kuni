@@ -3,6 +3,7 @@
 #include <Diary.h>
 #include <IOpenAIChat.h>
 #include <MaintenanceLog.h>
+#include <Pages.h>
 
 #include <AUI/Common/AOptional.h>
 #include <AUI/Common/AString.h>
@@ -62,6 +63,9 @@ constexpr std::size_t NOTE_MAX_CODEPOINTS = 3'000;  ///< a longer draft note is 
 constexpr std::size_t DRAFT_OPENING_CODEPOINTS = 600;   ///< the opening of one entry in the draft prompt.
 constexpr std::size_t DRAFT_BUDGET_CODEPOINTS = 8'000;  ///< the total budget of the entries in the draft prompt.
 constexpr std::size_t EXTRACT_BODY_CODEPOINTS = 4'000;  ///< the body cap of one entry in the extraction prompt.
+constexpr int ABOUT_CHECK_MAX_TOKENS = 120;           ///< the model check's answer is one small JSON object.
+constexpr int ABOUT_OTHER_NAME_MAX = 3;               ///< occurrences of another page's name that reject a draft.
+constexpr std::size_t ABOUT_NAME_MIN_CODEPOINTS = 3;  ///< one- and two-letter names never count in the about check.
 
 /**
  * @brief One entity item the extraction returned: the name as the entry spells it and the other spellings of the
@@ -290,5 +294,29 @@ AString renderListTail(const PendingList& list);
  *       nullopt when neither carries a date.
  */
 AOptional<std::int64_t> entryDateUnix(const Diary::EntryEx& entry);
+
+/**
+ * @brief The mechanical about-subject check of a draft: whole-word counts of the subject's own names (its title
+ *       and aliases) against every other page's titles and aliases, all folded the way the app folds names.
+ * @details
+ * Another page's name outnumbering the subject's own, or occurring more than {@link ABOUT_OTHER_NAME_MAX} times,
+ * means the draft is about somebody else - a wrong page is worse than no page, and a page that swallowed a
+ * stranger once cost a person his own page. One- and two-letter names ({@link ABOUT_NAME_MIN_CODEPOINTS}) never
+ * count: too short to mean anybody.
+ *
+ * @return the rejection reason, nullopt when the draft passed.
+ */
+AOptional<AString> aboutRejectReason(AStringView note,
+                                     const AStringVector& subjectNames,
+                                     const AVector<Pages::Page>& otherPages);
+
+/**
+ * @brief The model check's verdict: true when the answer states the page is mainly about the subject.
+ * @details
+ * The answer is the one JSON object `prompts/page_about_check` asks for, {"about": "<name>"}; it names the
+ * subject when its folded spelling equals the subject's title or one of the subject's aliases. Anything else -
+ * another name, or an answer that does not parse - rejects the draft.
+ */
+bool aboutCheckAccepts(AStringView answer, const AString& title, const AStringVector& subjectNames);
 
 }   // namespace page_lifecycle

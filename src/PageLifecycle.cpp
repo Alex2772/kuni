@@ -9,6 +9,7 @@
 #include "prompts.h"
 #include "tools/page_common.h"
 #include "util/diary_save_entries.h"
+#include "util/fold_case.h"
 #include "util/json_utils.h"
 #include "util/stop_words.h"
 
@@ -94,6 +95,31 @@ AString truncateCodepoints(AStringView s, std::size_t maxCodepoints) {
 }
 
 /**
+/**
+ * @brief Non-overlapping whole-word occurrences of an already-folded `name` in an already-folded `body`.
+ * @details
+ * The same discipline the title linkify follows: a match stands between neighbours that are not word codepoints
+ * (letters, digits, `_`, `@` — the Cyrillic block included), exact folded spelling only.
+ */
+std::size_t countWholeWords(std::string_view foldedBody, std::string_view foldedName) {
+    if (foldedName.empty()) {
+        return 0;
+    }
+    std::size_t count = 0;
+    for (auto pos = foldedBody.find(foldedName); pos != std::string_view::npos;
+         pos = foldedBody.find(foldedName, pos + foldedName.size())) {
+        const auto end = pos + foldedName.size();
+        const bool leftOk = pos == 0 || !page_tools::isWordCodepoint(page_tools::codepointBefore(foldedBody, pos));
+        const bool rightOk = end >= foldedBody.size() || !page_tools::isWordCodepoint(
+                                                                   page_tools::decodeCodepoint(foldedBody, end));
+        if (leftOk && rightOk) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+/**
  * @brief An original spelling with its occurrences, kept by the folded form it folds onto.
  */
 struct SpellingCount {
@@ -145,9 +171,9 @@ AFuture<ChatOutcome> chatOnce(const PassOptions& options, AString systemPrompt, 
 }
 
 /**
- * @brief Strips the markdown fences the model may wrap its JSON in and cuts out the `[...]` array.
+ * @brief Strips the markdown fences the model may wrap its JSON in.
  */
-AOptional<AString> jsonArraySpan(AStringView raw) {
+AStringView stripJsonFences(AStringView raw) {
     auto text = AStringView(util::trimAscii(raw));
     if (text.startsWith("```")) {
         text = text.substr(3);
@@ -167,12 +193,35 @@ AOptional<AString> jsonArraySpan(AStringView raw) {
             text = text.substr(0, text.size() - 1);
         }
     }
-    const auto bytes = text.bytes();
+    return text;
+}
+
+/**
+ * @brief Cuts out the `[...]` array of a model answer.
+ */
+AOptional<AString> jsonArraySpan(AStringView raw) {
+    const auto bytes = stripJsonFences(raw).bytes();
     const auto begin = bytes.find('[');
     if (begin == std::string_view::npos) {
         return std::nullopt;
     }
     const auto end = bytes.rfind(']');
+    if (end == std::string_view::npos || end <= begin) {
+        return std::nullopt;
+    }
+    return AString(bytes.substr(begin, end - begin + 1));
+}
+
+/**
+ * @brief Cuts out the `{...}` object of a model answer.
+ */
+AOptional<AString> jsonObjectSpan(AStringView raw) {
+    const auto bytes = stripJsonFences(raw).bytes();
+    const auto begin = bytes.find('{');
+    if (begin == std::string_view::npos) {
+        return std::nullopt;
+    }
+    const auto end = bytes.rfind('}');
     if (end == std::string_view::npos || end <= begin) {
         return std::nullopt;
     }
@@ -532,6 +581,98 @@ AOptional<std::int64_t> entryDateUnix(const Diary::EntryEx& entry) {
     return std::nullopt;
 }
 
+AOptional<AString> aboutRejectReason(AStringView note,
+                                     const AStringVector& subjectNames,
+                                     const AVector<Pages::Page>& otherPages) {
+    const auto foldedBody = util::foldCase(note).bytes();
+    const auto countable = [](AStringView name) {
+        return page_tools::lengthInCodepoints(name) >= ABOUT_NAME_MIN_CODEPOINTS;
+    };
+    std::size_t subjectCount = 0;
+    ASet<AString> subjectFolds;
+    for (const auto& name : subjectNames) {
+        const auto folded = util::foldCase(AString(name).trim());
+        if (folded.empty() || !countable(folded) || !subjectFolds.insert(folded).second) {
+            continue;
+        }
+        subjectCount += countWholeWords(foldedBody, folded.bytes());
+    }
+    for (const auto& page : otherPages) {
+        AStringVector names;
+        names << page.title;
+        names << page.aliases;
+        for (const auto& name : names) {
+            const auto folded = util::foldCase(AString(name).trim());
+            if (folded.empty() || !countable(folded) || subjectFolds.contains(folded)) {
+                continue;   // noise, too short to mean anybody, or the subject's own spelling
+            }
+            const auto occurrences = countWholeWords(foldedBody, folded.bytes());
+            if (occurrences > ABOUT_OTHER_NAME_MAX) {
+                return "имя «{}» чужой страницы встречается в записке {} раз"_format(name, occurrences);
+            }
+            if (occurrences > subjectCount) {
+                return "чужое имя «{}» ({}) перевешивает имя субъекта ({})"_format(name, occurrences, subjectCount);
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+namespace {
+
+/**
+ * @brief Parses the model check's answer: the {"about": "<name>"} object it was asked for. Defensive — anything
+ *       that is not such an object is nullopt, and a nullopt verdict rejects the draft.
+ */
+AOptional<AString> parseAboutAnswer(AStringView raw) {
+    auto span = jsonObjectSpan(raw);
+    if (!span) {
+        return std::nullopt;
+    }
+    AJson json;
+    try {
+        json = AJson::fromString(*span);
+    } catch (const AException&) {
+        return std::nullopt;
+    }
+    auto object = json.asObjectOpt();
+    if (!object) {
+        return std::nullopt;
+    }
+    if (auto field = object->contains("about"); field && field->second.isString()) {
+        auto trimmed = field->second.asString().trim();
+        if (!trimmed.empty()) {
+            return trimmed;
+        }
+    }
+    return std::nullopt;
+}
+
+/**
+ * @brief True when a parsed verdict names the subject: its folded spelling equals the title's or an alias's.
+ */
+bool namesSubject(AStringView verdict, const AString& title, const AStringVector& subjectNames) {
+    const auto folded = foldSpelling(verdict);
+    if (folded == foldSpelling(title)) {
+        return true;
+    }
+    for (const auto& name : subjectNames) {
+        if (folded == foldSpelling(name)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+}   // namespace
+
+bool aboutCheckAccepts(AStringView answer, const AString& title, const AStringVector& subjectNames) {
+    if (auto verdict = parseAboutAnswer(answer)) {
+        return namesSubject(*verdict, title, subjectNames);
+    }
+    return false;
+}
+
 BootstrapResult bootstrap(Diary& diary, const APath& diaryDir, bool dryRun) {
     State state;
     const auto rows = orderedEntries(diary);
@@ -859,10 +1000,30 @@ AFuture<PassResult> runPass(PassOptions options, Diary& diary) {
         }
 
         // the draft: one request plus one retry; a draft that fails validation is given up for this sleep and
-        // retried on a later one, at most DRAFT_GIVE_UP_AFTER times
+        // retried on a later one, at most DRAFT_GIVE_UP_AFTER times. The draft is built from the entries alone.
         const auto userPrompt = buildDraftPrompt(title, group, rows);
+
+        // the subject's own names the about-subject checks count by: the decided title and the validated aliases.
+        // Alex2772 (12 Dec 2026): copied by hand - AUI's operator<< appends a non-const lvalue container through
+        // make_move_iterator and empties it, and aliases must survive until the page is built from it.
+        AStringVector subjectNames = aliases;
+        subjectNames << title;
+
         AOptional<AString> note;
-        for (int attempt = 0; attempt < MAX_ATTEMPTS && !note.hasValue() && !guardTriggered(); ++attempt) {
+
+        /**
+         * @brief A draft that is not about its subject: the journal's reason token, the model's verdict and the
+         *       human-readable detail.
+         */
+        struct Rejection {
+            AString reason;
+            AOptional<AString> about;
+            AOptional<AString> what;
+        };
+        AOptional<Rejection> rejection;
+        for (int attempt = 0; attempt < MAX_ATTEMPTS && !note.hasValue() && !rejection.hasValue() &&
+                               !guardTriggered();
+             ++attempt) {
             auto answer = co_await chatOnce(options, prompts().pageDraft, userPrompt, 1500);
             ++result.requests;
             if (answer.failed) {
@@ -871,6 +1032,36 @@ AFuture<PassResult> runPass(PassOptions options, Diary& diary) {
             }
             consecutiveFailures = 0;
             note = validateDraft(title, answer.content, folds);
+            if (!note.hasValue()) {
+                continue;   // a junk answer: retried, then given up for this sleep, as before
+            }
+            // the mechanical check first: another page's name outweighing the subject's own is already a draft
+            // about somebody else, and it costs no model call
+            if (auto reason = aboutRejectReason(*note, subjectNames, pages)) {
+                rejection = Rejection { .reason = "mechanical",
+                                        .what = AString(util::trimAscii(AStringView(*reason))) };
+                note.reset();
+                break;
+            }
+            auto verdict = co_await chatOnce(options, prompts().pageAboutCheck,
+                                             "Заголовок страницы: {}\n\n{}"_format(title, *note),
+                                             ABOUT_CHECK_MAX_TOKENS);
+            ++result.requests;
+            if (verdict.failed) {
+                ++consecutiveFailures;
+                note.reset();
+                continue;   // a gone endpoint is any other transport failure; the attempt loop may redraft
+            }
+            consecutiveFailures = 0;
+            auto said = parseAboutAnswer(verdict.content);
+            if (!said || !namesSubject(*said, title, subjectNames)) {
+                rejection = Rejection { .reason = said ? AString("model-someone-else") : AString("model-unparsable"),
+                                        .about = said,
+                                        .what = said ? "the model check said: «{}»"_format(*said)
+                                                     : AString("the model check's answer did not parse") };
+                note.reset();
+                break;
+            }
         }
         if (guardTriggered()) {
             result.stoppedByFailures = true;
@@ -879,6 +1070,21 @@ AFuture<PassResult> runPass(PassOptions options, Diary& diary) {
                                    .what = "{} requests failed in a row (--abort-after {})"_format(
                                      consecutiveFailures, abortAfter) });
             break;
+        }
+        if (rejection.hasValue()) {
+            // Alex2772 (12 Dec 2026): a draft that is not about its subject is definitive — at temperature 0 the
+            // same input writes the same wrong page, so the harness stops drafting the name and hands it to her:
+            // draftFailures reaches DRAFT_GIVE_UP_AFTER, which is exactly the candidates path of the list below.
+            // A rejection is not a transport failure: the guard above stays untouched.
+            state.names[folded].draftFailures = DRAFT_GIVE_UP_AFTER;
+            maintenance_log::log(session, "page.draft_rejected",
+                                 { .reason = rejection->reason,
+                                   .title = title,
+                                   .about = rejection->about,
+                                   .what = rejection->what });
+            ALogger::warn(LOG_TAG) << "page \"" << title << "\": the draft is not about its subject ("
+                                   << rejection->reason << "); the name goes to her candidates";
+            continue;
         }
         if (!note.hasValue()) {
             ++state.names[folded].draftFailures;

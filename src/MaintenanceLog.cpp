@@ -152,6 +152,7 @@ AJson Fields::toJson() const {
     put("title", title);
     put("created", created);
     put("entries_linked", entriesLinked);
+    put("about", about);
     put("pages_created", pagesCreated);
     put("pages_updated", pagesUpdated);
     put("pieces_rejected", piecesRejected);

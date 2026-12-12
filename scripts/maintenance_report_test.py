@@ -41,6 +41,8 @@ def journal_text():
            pieces_rejected=1, seconds=190.5),
         ev("2026-12-11T10:43:10.000Z", "20261211-024012", "sleep", "pages.pass", entries_scanned=200,
            created_titles=["Лиса"], grown_titles=["Белка"], candidates_titles=["Незнакомец"]),
+        ev("2026-12-11T10:43:15.000Z", "20261211-024012", "sleep", "page.draft_rejected",
+           title="Незнакомец", reason="model-someone-else", about="Белка"),
         ev("2026-12-11T10:44:00.000Z", "", "dump", "pages.list_delivered",
            grown_titles=["Белка"], candidates_titles=["Незнакомец"]),
         ev("2026-12-11T10:45:00.000Z", "", "dump", "pages.list_acted",
@@ -115,11 +117,14 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(s["sleep"]["sleep_minutes"], 480)
         self.assertEqual(s["sleep"]["slept_minutes"], 480)
         self.assertEqual(s["sleep"]["extended_minutes"], 0)
-        # the unknown sleep.dream event left no trace
-        self.assertEqual(len(s["pages_lists"]), 1)
+        # the unknown sleep.dream event left no trace; the draft rejection is a row of its own
+        self.assertEqual(len(s["pages_lists"]), 2)
         self.assertEqual(s["pages_lists"][0]["event"], "pages.pass")
         self.assertEqual(s["pages_lists"][0]["entries_scanned"], 200)
         self.assertEqual(s["pages_lists"][0]["created"], ["Лиса"])
+        self.assertEqual(s["pages_lists"][1]["event"], "page.draft_rejected")
+        self.assertEqual((s["pages_lists"][1]["title"], s["pages_lists"][1]["reason"], s["pages_lists"][1]["about"]),
+                         ("Незнакомец", "model-someone-else", "Белка"))
         # the dump that followed carried the list (delivered) and she answered it (acted):
         # written_titles/not_written_titles render as list columns
         delivered = next(r for r in self.events if r["event"] == "pages.list_delivered")
@@ -186,7 +191,7 @@ class ReportTest(unittest.TestCase):
 
     # 6 the truncated last line is skipped with a note; the events before it survived
     def test_truncated_line(self):
-        self.assertEqual(len(self.events), 28)   # everything but the truncated fragment
+        self.assertEqual(len(self.events), 29)   # everything but the truncated fragment
         self.assertEqual(len(self.notes), 1)
         self.assertIn("truncated last line skipped", self.notes[0])
 
@@ -200,6 +205,7 @@ class ReportTest(unittest.TestCase):
         self.assertIn("dry run, mode titles", plain)
         self.assertIn("pages written after the sleep: 1 created, 1 updated", plain)
         self.assertIn("created 1, grown 1, candidates 1", plain)
+        self.assertIn("rejected \"Незнакомец\" (model-someone-else: Белка)", plain)   # the draft rejection row
         self.assertIn("written 1, not_written 1", plain)   # the acted list of the dump
         self.assertNotIn("Лиса [", plain)            # no titles without --verbose
         self.assertIn("anomalies:", plain)
@@ -234,7 +240,7 @@ class ReportTest(unittest.TestCase):
             report = mr.build_report(events)
             self.assertEqual(len(report["sessions"]), 5)
             self.assertEqual(report["sessions"][-1]["id"], "20261213-020000")
-            self.assertEqual(notes, [f"{self.path}:29: truncated last line skipped"])
+            self.assertEqual(notes, [f"{self.path}:30: truncated last line skipped"])
         finally:
             os.unlink(second)
 

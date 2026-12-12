@@ -15,6 +15,7 @@ struct Prompts {
     AString diarySave;
     AString entityExtract;
     AString pageDraft;
+    AString pageAboutCheck;
     AString pageLists;
     AString pyramidBuild;
     AString pyramidBuildHigher;
