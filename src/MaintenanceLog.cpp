@@ -153,6 +153,7 @@ AJson Fields::toJson() const {
     put("created", created);
     put("entries_linked", entriesLinked);
     put("about", about);
+    putList("dropped_aliases", droppedAliases);
     put("pages_created", pagesCreated);
     put("pages_updated", pagesUpdated);
     put("pieces_rejected", piecesRejected);

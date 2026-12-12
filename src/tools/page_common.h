@@ -612,6 +612,42 @@ inline AString linkifyPageOwnNote(AStringView note,
 }
 
 /**
+ * @brief Drops the aliases that belong to another page: a name is claimed by the first page that carries it.
+ * @details
+ * An alias that folds onto another page's title, or onto an alias another page already carries, is dropped — the
+ * first page to claim a name keeps it, so two pages never answer to the same name (a folded spelling resolves to
+ * exactly one page, the way {@link findPage} resolves). The page's own title among its aliases is harmless: it
+ * does not collide with anything. A page this save replaces (same title or same numeric key) is not another
+ * page: a rewrite does not collide with itself.
+ *
+ * @return the dropped aliases, in order; the page keeps the rest.
+ */
+inline AStringVector dropCollidingAliases(Pages::Page& page, const AVector<Pages::Page>& pages) {
+    ASet<AString> claimed;
+    for (const auto& existing : pages) {
+        const bool isSelf = existing.title == page.title || (page.id() && existing.id() == *page.id());
+        if (isSelf) {
+            continue;
+        }
+        claimed << foldName(existing.title);
+        for (const auto& alias : existing.aliases) {
+            claimed << foldName(alias);
+        }
+    }
+    AStringVector kept;
+    AStringVector dropped;
+    for (const auto& alias : page.aliases) {
+        if (claimed.contains(foldName(alias))) {
+            dropped << alias;
+        } else {
+            kept << alias;
+        }
+    }
+    page.aliases = std::move(kept);
+    return dropped;
+}
+
+/**
  * @brief The page and its resolved outgoing `[[links]]`: the head of {@link renderPageFull}, without the attached
  *        entries.
  * @details

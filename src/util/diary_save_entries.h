@@ -176,6 +176,17 @@ diarySaveEntries(Diary& diary, AString llmSummartization, ASet<std::int64_t> con
                 ++piecesRejected;
                 continue;
             }
+            // Alex2772 (12 Dec 2026): a name belongs to one page - the first page to claim it keeps it. The
+            // model's aliases that fold onto another page's title or alias are dropped: two pages answering to
+            // the same name is how one page ends up swallowing another's person.
+            AOptional<AStringVector> droppedAliases;
+            auto dropped = page_tools::dropCollidingAliases(*page, diary.pages().list());
+            if (!dropped.empty()) {
+                ALogger::info("diarySaveEntries")
+                    << "page \"" << page->title << "\": dropped alias(es) [" << dropped.join(", ")
+                    << "]: the name is claimed by another page";
+                droppedAliases = std::move(dropped);
+            }
             const bool created = !pageExists(diary, *page);
             // the note links every occurrence of an existing page's title too (aliases behind
             // misc.linkify_page_aliases); the page does not link itself, and the header lines (Page:, ID:, Aliases:)
@@ -191,7 +202,8 @@ diarySaveEntries(Diary& diary, AString llmSummartization, ASet<std::int64_t> con
             writtenPageTitles << page->title;
             maintenance_log::log(session, "page.written", { .title = page->title,
                                                             .created = created,
-                                                            .entriesLinked = countEntryLinks(diary, page->note) });
+                                                            .entriesLinked = countEntryLinks(diary, page->note),
+                                                            .droppedAliases = std::move(droppedAliases) });
             continue;
         }
 
