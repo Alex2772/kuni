@@ -473,7 +473,7 @@ TEST(EntrySearchTest, PageCardComesWithoutAttachedEntriesBlock) {
     // two entries a page_read would print as attached (they mention the page title)
     saveEntry(diary, "1739000001", "Лиса опять кормила хорька соседей", std::valarray<double> { 1.0, 0.0, 0.0 });
     saveEntry(diary, "1739000002", "Лиса вывесила объявление о ремонте", std::valarray<double> { 1.0, 0.2, 0.0 });
-    diary.pages().save(Pages::Page { .title = "Лиса", .id = 123456789, .note = "Соседка сверху. См. [[Белка]]." });
+    diary.pages().save(Pages::Page { .title = "Лиса", .properties = { Pages::Property { .key = "id", .value = "123456789" } }, .note = "Соседка сверху. См. [[Белка]]." });
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).WillRepeatedly([](auto&&...) {
         return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0, 0.0 });
@@ -506,8 +506,9 @@ TEST(EntrySearchTest, CardsAreAnnotatedWithTheirPage) {
     auto diaryDir = makeDiaryDir("entry_search_annotation_diary");
     Diary diary({.diaryDir = diaryDir, .openAI = openAI});
 
-    diary.pages().save(Pages::Page { .title = "Лиса", .id = 123456789,
+    diary.pages().save(Pages::Page { .title = "Лиса",
                                      .aliases = AStringVector { "Пётр Смирнов", "FoxRunner" },
+                                     .properties = { Pages::Property { .key = "id", .value = "123456789" } },
                                      .note = "Соседка сверху." });
 
     // attached by the validated users id, by an alias mention, and by the title mention
@@ -547,10 +548,11 @@ TEST(EntrySearchTest, CardAttachedToTwoPagesNamesBoth) {
     Diary diary({.diaryDir = diaryDir, .openAI = openAI});
 
     // the person and the chat she haunts: the query names both pages
-    diary.pages().save(Pages::Page { .title = "Лиса", .id = 123456789,
+    diary.pages().save(Pages::Page { .title = "Лиса",
                                      .aliases = AStringVector { "Пётр Смирнов", "FoxRunner" },
+                                     .properties = { Pages::Property { .key = "id", .value = "123456789" } },
                                      .note = "Соседка сверху." });
-    diary.pages().save(Pages::Page { .title = "Лиса Хитрюга", .id = 987654321, .note = "Чат, где она шалит." });
+    diary.pages().save(Pages::Page { .title = "Лиса Хитрюга", .properties = { Pages::Property { .key = "id", .value = "987654321" } }, .note = "Чат, где она шалит." });
 
     saveEntry(diary, "1739000001", "Пётр Смирнов закинул в чат стикерпак", std::valarray<double> { 1.0, 0.0, 0.0 },
               { 123456789, 987654321 });
@@ -583,7 +585,7 @@ TEST(EntrySearchTest, PerPageBlockListsTheRestByRelevanceCappedAtTen) {
     auto diaryDir = makeDiaryDir("entry_search_per_page_diary");
     Diary diary({.diaryDir = diaryDir, .openAI = openAI});
 
-    diary.pages().save(Pages::Page { .title = "Лиса", .id = 123456789, .note = "Соседка сверху." });
+    diary.pages().save(Pages::Page { .title = "Лиса", .properties = { Pages::Property { .key = "id", .value = "123456789" } }, .note = "Соседка сверху." });
 
     // thirteen entries attached to the page, each strictly less related than the previous one
     for (int i = 0; i < 13; ++i) {
@@ -632,7 +634,7 @@ TEST(EntrySearchTest, PageWithNothingBeyondTheMainListPrintsNoBlock) {
     Diary diary({.diaryDir = diaryDir, .openAI = openAI});
 
     // two pages the query names: one has its only attached entry in the main list, the other has none at all
-    diary.pages().save(Pages::Page { .title = "Лиса", .id = 123456789, .note = "Соседка сверху." });
+    diary.pages().save(Pages::Page { .title = "Лиса", .properties = { Pages::Property { .key = "id", .value = "123456789" } }, .note = "Соседка сверху." });
     diary.pages().save(Pages::Page { .title = "Незнакомец", .note = "Пока не представился." });
 
     saveEntry(diary, "1739000001", "Лиса попросила передать ключи", std::valarray<double> { 1.0, 0.0, 0.0 },

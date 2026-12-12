@@ -48,8 +48,8 @@ TEST(PagesUnit, PagePieceParsed) {
 
     ASSERT_TRUE(page.hasValue());
     EXPECT_EQ(page->title, "Лиса");
-    ASSERT_TRUE(page->id.hasValue());
-    EXPECT_EQ(*page->id, 123456789);
+    ASSERT_TRUE(page->id().hasValue());
+    EXPECT_EQ(*page->id(), 123456789);
     ASSERT_EQ(page->aliases.size(), 2);
     EXPECT_EQ(page->aliases[0], "Пётр Смирнов");
     EXPECT_EQ(page->aliases[1], "FoxRunner");
@@ -61,7 +61,7 @@ TEST(PagesUnit, PagePieceKeysAreCaseInsensitiveAndOptional) {
 
     ASSERT_TRUE(page.hasValue());
     EXPECT_EQ(page->title, "Курсы английского");
-    EXPECT_FALSE(page->id.hasValue());
+    EXPECT_FALSE(page->id().hasValue());
     EXPECT_TRUE(page->aliases.empty());
     EXPECT_EQ(page->note, "просто заметка без шапки");
 }
@@ -85,12 +85,12 @@ TEST(PagesUnit, PagePieceNonNumericIdDropped) {
     auto page = Pages::fromPiece("Page: Лиса\nID: abc123\nзаметка про соседку");
 
     ASSERT_TRUE(page.hasValue());
-    EXPECT_FALSE(page->id.hasValue());
+    EXPECT_FALSE(page->id().hasValue());
     EXPECT_EQ(page->note, "заметка про соседку");
 
     auto hugeIdPage = Pages::fromPiece("Page: Лиса\nID: 123456789012345678901234\nзаметка");
     ASSERT_TRUE(hugeIdPage.hasValue());
-    EXPECT_FALSE(hugeIdPage->id.hasValue());
+    EXPECT_FALSE(hugeIdPage->id().hasValue());
 }
 
 // =====================================================================
@@ -102,16 +102,16 @@ TEST(PagesUnit, PageFileRoundTrip) {
     Pages pages({ .diaryDir = diaryDir });
     pages.save(Pages::Page {
       .title = "Лиса",
-      .id = 123456789,
       .aliases = AStringVector { "Пётр Смирнов", "FoxRunner" },
+      .properties = { Pages::Property { .key = "id", .value = "123456789" } },
       .note = "Соседка сверху.\nСм. [[Барсик]] и [[Незнакомец]].",
     });
 
     const auto all = pages.list();
     ASSERT_EQ(all.size(), 1);
     EXPECT_EQ(all.first().title, "Лиса");
-    ASSERT_TRUE(all.first().id.hasValue());
-    EXPECT_EQ(*all.first().id, 123456789);
+    ASSERT_TRUE(all.first().id().hasValue());
+    EXPECT_EQ(*all.first().id(), 123456789);
     ASSERT_EQ(all.first().aliases.size(), 2);
     EXPECT_EQ(all.first().aliases[0], "Пётр Смирнов");
     EXPECT_EQ(all.first().aliases[1], "FoxRunner");
@@ -135,19 +135,24 @@ TEST(PagesUnit, PageFileObsidianStyleRoundTrip) {
     const auto all = pages.list();
     ASSERT_EQ(all.size(), 1);
     EXPECT_EQ(all.first().title, "Барсик");
-    ASSERT_TRUE(all.first().id.hasValue());
-    EXPECT_EQ(*all.first().id, 55);
+    ASSERT_TRUE(all.first().id().hasValue());
+    EXPECT_EQ(*all.first().id(), 55);
     ASSERT_EQ(all.first().aliases.size(), 2);
     EXPECT_EQ(all.first().aliases[0], "Барсик");
     EXPECT_EQ(all.first().aliases[1], "Кот Барсик");
     EXPECT_EQ(all.first().note, "кот соседей");
-    ASSERT_EQ(all.first().extraFrontmatter.size(), 1);
-    EXPECT_EQ(all.first().extraFrontmatter[0], "mood: sleepy");
+    // id is a property too, as Obsidian wrote it (quoted); mood is a custom one, as written
+    ASSERT_EQ(all.first().properties.size(), 2);
+    EXPECT_EQ(all.first().properties[0].key, "id");
+    EXPECT_EQ(all.first().properties[0].value, "\"55\"");
+    EXPECT_EQ(all.first().properties[1].key, "mood");
+    EXPECT_EQ(all.first().properties[1].value, "sleepy");
 
-    // ...and the rewritten file keeps the user's own properties
+    // ...and the rewritten file keeps the user's own properties, byte for byte
     pages.save(all.first());
     auto rewritten = AString::fromUtf8(AByteBuffer::fromStream(AFileInputStream(diaryDir / "pages" / "Барсик.md")));
     EXPECT_TRUE(rewritten.contains("mood: sleepy\n")) << rewritten;
+    EXPECT_TRUE(rewritten.contains("id: \"55\"\n")) << rewritten;
 }
 
 TEST(PagesUnit, PageFileWithoutHeadingTakesStemAsTitle) {
@@ -163,27 +168,136 @@ TEST(PagesUnit, PageFileWithoutHeadingTakesStemAsTitle) {
 }
 
 // =====================================================================
+// A page piece carries its frontmatter properties
+// =====================================================================
+
+TEST(PagesUnit, PagePieceCarriesCustomProperties) {
+    auto page = Pages::fromPiece("Page: Лиса\n"
+                                 "id: 123456789\n"
+                                 "color: рыжая\n"
+                                 "listeners: Пётр Смирнов, FoxRunner\n"
+                                 "Aliases: Лисичка\n"
+                                 "Соседка сверху, любит кошек.");
+
+    ASSERT_TRUE(page.hasValue());
+    // id and aliases are ordinary keys: id lands among the properties, aliases feed the interpreted list
+    EXPECT_EQ(*page->id(), 123456789);
+    ASSERT_EQ(page->aliases.size(), 1);
+    EXPECT_EQ(page->aliases.first(), "Лисичка");
+    // custom properties in order, values as written; the comma value becomes a list on disk
+    ASSERT_EQ(page->properties.size(), 3);
+    EXPECT_EQ(page->properties[0].key, "id");
+    EXPECT_EQ(page->properties[1].key, "color");
+    EXPECT_EQ(page->properties[1].value, "рыжая");
+    EXPECT_EQ(page->properties[2].key, "listeners");
+    EXPECT_EQ(page->properties[2].value, "Пётр Смирнов, FoxRunner");
+    EXPECT_EQ(page->property("COLOR"), "рыжая");   // lookups are case-insensitive
+
+    const auto text = Pages::serialize(*page);
+    EXPECT_TRUE(text.contains("id: 123456789\n")) << text;
+    EXPECT_TRUE(text.contains("color: рыжая\n")) << text;
+    EXPECT_TRUE(text.contains("listeners: [Пётр Смирнов, FoxRunner]\n")) << text;
+    EXPECT_TRUE(text.contains("aliases:\n  - Лисичка\n")) << text;
+
+    // the file round-trips: parse what was written, read the same properties
+    const auto reparsed = Pages::parseFile("Лиса", text);
+    EXPECT_EQ(reparsed.property("color"), "рыжая");
+    EXPECT_EQ(reparsed.property("listeners"), "[Пётр Смирнов, FoxRunner]");
+    EXPECT_EQ(*reparsed.id(), 123456789);
+}
+
+TEST(PagesUnit, PagePiecePropertyBlockEndsAtTheFirstNoteLine) {
+    // the note's first line carries no ASCII-word key: the property block ends there, and a later
+    // `key: value`-looking line stays in the note
+    auto page = Pages::fromPiece("Page: Лиса\n"
+                                 "id: 5\n"
+                                 "Понедельник: встреча с соседкой\n"
+                                 "цвет: рыжий\n"
+                                 "конец записи");
+
+    ASSERT_TRUE(page.hasValue());
+    ASSERT_EQ(page->properties.size(), 1);
+    EXPECT_EQ(page->properties[0].key, "id");
+    EXPECT_EQ(page->note, "Понедельник: встреча с соседкой\nцвет: рыжий\nконец записи");
+}
+
+TEST(PagesUnit, PageReplaceMergesProperties) {
+    auto diaryDir = makePagesDiaryDir("pages_properties_merge_diary");
+    Pages pages({ .diaryDir = diaryDir });
+
+    const auto piece = Pages::fromPiece("Page: Лиса\n"
+                                        "id: 111\n"
+                                        "color: рыжая\n"
+                                        "listeners: Пётр Смирнов, Белка\n"
+                                        "старая заметка, довольно длинная для теста");
+    pages.save(*piece);
+
+    // the rewrite mentions color (replaces), empties listeners (removes), does not mention id (kept)
+    const auto rewrite = Pages::fromPiece("Page: Лиса\n"
+                                          "color: белая\n"
+                                          "listeners:\n"
+                                          "новая заметка, тоже достаточно длинная");
+    ASSERT_TRUE(rewrite.hasValue());
+    pages.save(*rewrite);
+
+    const auto all = pages.list();
+    ASSERT_EQ(all.size(), 1);
+    EXPECT_EQ(all.first().note, "новая заметка, тоже достаточно длинная");
+    // id: not mentioned by the piece, keeps its old value; color: replaced; listeners: removed
+    EXPECT_EQ(*all.first().id(), 111);
+    EXPECT_EQ(all.first().property("color"), "белая");
+    EXPECT_FALSE(all.first().property("listeners").hasValue());
+    ASSERT_EQ(all.first().properties.size(), 2);
+}
+
+TEST(PagesUnit, HandEditedListsSurviveAReplace) {
+    auto diaryDir = makePagesDiaryDir("pages_properties_lists_diary");
+    Pages pages({ .diaryDir = diaryDir });
+    (diaryDir / "pages").makeDirs();
+
+    // Obsidian block style, as a hand writes it
+    AFileOutputStream(diaryDir / "pages" / "Лиса.md")
+        << "---\nid: \"55\"\nlisteners:\n  - Пётр Смирнов\n  - Белка\nmood: тихое\n---\n# Лиса\nсоседка";
+
+    const auto all = pages.list();
+    ASSERT_EQ(all.size(), 1);
+    // the block list is read as the same list of items, in the flow form
+    EXPECT_EQ(all.first().property("listeners"), "[Пётр Смирнов, Белка]");
+    EXPECT_EQ(all.first().property("mood"), "тихое");
+
+    // a rewrite that does not mention the custom properties keeps them; the flow value round-trips
+    pages.save(Pages::Page { .title = "Лиса", .note = "переписанная соседка, тоже достаточно длинная" });
+    const auto rewritten =
+      AString::fromUtf8(AByteBuffer::fromStream(AFileInputStream(diaryDir / "pages" / "Лиса.md")));
+    EXPECT_TRUE(rewritten.contains("listeners: [Пётр Смирнов, Белка]\n")) << rewritten;
+    EXPECT_TRUE(rewritten.contains("mood: тихое\n")) << rewritten;
+    EXPECT_TRUE(rewritten.contains("id: \"55\"\n")) << rewritten;   // byte for byte, as Obsidian wrote it
+    EXPECT_TRUE(rewritten.contains("# Лиса\nпереписанная соседка")) << rewritten;
+}
+
+// =====================================================================
 // Replacement: by title and by id
 // =====================================================================
 
 TEST(PagesUnit, PageReplacedByTitle) {
     auto diaryDir = makePagesDiaryDir("pages_replace_diary");
     Pages pages({ .diaryDir = diaryDir });
-    pages.save(Pages::Page { .title = "Лиса", .id = 111, .note = "старая заметка, довольно длинная для теста" });
+    pages.save(Pages::Page { .title = "Лиса", .properties = { Pages::Property { .key = "id", .value = "111" } }, .note = "старая заметка, довольно длинная для теста" });
     pages.save(Pages::Page { .title = "Лиса", .note = "новая заметка, тоже достаточно длинная" });
 
     ASSERT_EQ(pages.list().size(), 1);
     EXPECT_EQ(pages.list().first().note, "новая заметка, тоже достаточно длинная");
-    // the id was dropped by the new page (a page without an id is a topic page)
-    EXPECT_FALSE(pages.list().first().id.hasValue());
+    // the new piece does not mention id: the property keeps its old value, and the page stays keyed
+    ASSERT_TRUE(pages.list().first().id().hasValue());
+    EXPECT_EQ(*pages.list().first().id(), 111);
     ASSERT_EQ((diaryDir / "pages").listDir().size(), 1);
 }
 
 TEST(PagesUnit, PageReplacedById) {
     auto diaryDir = makePagesDiaryDir("pages_replace_diary");
     Pages pages({ .diaryDir = diaryDir });
-    pages.save(Pages::Page { .title = "Лиса", .id = 111, .note = "старая заметка про соседку сверху" });
-    pages.save(Pages::Page { .title = "Лиса Смирнова", .id = 111, .note = "переименованная заметка про соседку" });
+    pages.save(Pages::Page { .title = "Лиса", .properties = { Pages::Property { .key = "id", .value = "111" } }, .note = "старая заметка про соседку сверху" });
+    pages.save(Pages::Page { .title = "Лиса Смирнова", .properties = { Pages::Property { .key = "id", .value = "111" } }, .note = "переименованная заметка про соседку" });
 
     ASSERT_EQ(pages.list().size(), 1);
     EXPECT_EQ(pages.list().first().title, "Лиса Смирнова");
@@ -234,7 +348,7 @@ TEST(PagesUnit, PagePieceIsNotStoredAsEntryAndNotEmbedded) {
 TEST(PagesUnit, PagesFolderIsNotScannedAsEntries) {
     auto diaryDir = makePagesDiaryDir("pages_not_entries_diary");
     Pages pages({ .diaryDir = diaryDir });
-    pages.save(Pages::Page { .title = "Лиса", .id = 123456789, .note = "заметка про соседку сверху" });
+    pages.save(Pages::Page { .title = "Лиса", .properties = { Pages::Property { .key = "id", .value = "123456789" } }, .note = "заметка про соседку сверху" });
 
     auto openAI = _new<OpenAIMock>();
     Diary diary({ .diaryDir = diaryDir, .openAI = openAI });
@@ -246,39 +360,12 @@ TEST(PagesUnit, PagesFolderIsNotScannedAsEntries) {
 // Users: line validation against the dumped context
 // =====================================================================
 
-TEST(PagesUnit, CollectContextIds) {
-    IOpenAIChat::Session context;
-    context << IOpenAIChat::Message {
-      .role = IOpenAIChat::Message::Role::USER,
-      .content = R"(<message message_id="1" chat_id="100" sender_id="200">привет</message>)",
-    };
-    context << IOpenAIChat::Message {
-      .role = IOpenAIChat::Message::Role::ASSISTANT,
-      .content = R"(<message message_id="2" chat_id="-300" sender_id="111">ответ</message>)",
-    };
-    context << IOpenAIChat::Message {
-      .role = IOpenAIChat::Message::Role::USER,
-      .content = "You switched to the chat \"Группа\" in Telegram. chat_id = -300. Your own user_id = 111.",
-    };
-
-    const auto ids = util::collectContextIds(context);
-    EXPECT_TRUE(ids.contains(100));
-    EXPECT_TRUE(ids.contains(200));
-    EXPECT_TRUE(ids.contains(111));
-    EXPECT_TRUE(ids.contains(-300));
-    // ids written without quotes (the open-chat line) are not counted: only the attribute forms are scanned
-    EXPECT_EQ(ids.size(), 4);
-}
-
 TEST(PagesUnit, UsersLineValidatedAgainstContext) {
-    IOpenAIChat::Session context;
-    context << IOpenAIChat::Message {
-      .role = IOpenAIChat::Message::Role::USER,
-      .content = R"(<message message_id="1" chat_id="100" sender_id="200">привет</message>)",
-    };
+    // the ids arrive as a plain set: the save path knows nothing about where the numbers come from
+    const ASet<std::int64_t> contextIds = { 100, 200, 111, -300 };
 
     auto parsed = util::extractUsersLine("Запись про человека, которого нет в контексте, и про соседку\nUsers: 200, 999, енот",
-                                         util::collectContextIds(context));
+                                         contextIds);
     EXPECT_EQ(parsed.body, "Запись про человека, которого нет в контексте, и про соседку");
     ASSERT_EQ(parsed.users.size(), 1);
     EXPECT_EQ(parsed.users[0], 200);
@@ -299,16 +386,10 @@ TEST(PagesUnit, UsersIdsEndUpInFrontmatter) {
         .Times(1)
         .WillRepeatedly([](auto&&...) { return AFuture<std::valarray<double>>(std::valarray<double>(0.0, 3)); });
 
-    IOpenAIChat::Session context;
-    context << IOpenAIChat::Message {
-      .role = IOpenAIChat::Message::Role::USER,
-      .content = R"(<message message_id="1" chat_id="100" sender_id="200">привет</message>)",
-    };
-
     auto entries = util::await_synchronously(util::diarySaveEntries(
         diary,
         "Запись про разговор с человеком из контекста, довольно длинная для теста\nUsers: 200, 999",
-        util::collectContextIds(context)));
+        ASet<std::int64_t> { 200 }));
 
     ASSERT_EQ(entries.size(), 1);
     ASSERT_EQ(entries.front().users.size(), 1);
@@ -351,8 +432,8 @@ TEST(PagesUnit, UsersFlowFormSurvivesObsidianRewrite) {
 TEST(PagesUnit, AttachedEntriesByIdAndByMention) {
     const Pages::Page page {
       .title = "Лиса",
-      .id = 123456789,
       .aliases = AStringVector { "Пётр Смирнов" },
+      .properties = { Pages::Property { .key = "id", .value = "123456789" } },
       .note = "соседка",
     };
     Diary::EntryEx byId {
@@ -396,8 +477,8 @@ TEST(PagesUnit, NormalizeLinksBranches) {
     Diary diary({ .diaryDir = diaryDir, .openAI = openAI });
     diary.pages().save(Pages::Page {
       .title = "Лиса Смирнова",
-      .id = 123456789,
       .aliases = {"Лиса", "Лисичка"},
+      .properties = { Pages::Property { .key = "id", .value = "123456789" } },
       .note = "соседка сверху",
     });
     diary.save(Diary::EntryEx { .id = "1776310404", .freeformBody = "Anna moved to Prague" });
@@ -440,8 +521,8 @@ TEST(PagesUnit, NormalizeLinksCollapsesTitleAliasWhenTheTargetIsASpellingVariant
     Diary diary({ .diaryDir = diaryDir, .openAI = openAI });
     diary.pages().save(Pages::Page {
       .title = "Лиса Хитрюга",
-      .id = 123456789,
       .aliases = {"FoxRunner", "лиса хитрюга"},
+      .properties = { Pages::Property { .key = "id", .value = "123456789" } },
       .note = "соседка сверху",
     });
 
@@ -462,8 +543,8 @@ TEST(PagesUnit, SavedEntryLinksAreNormalized) {
     Diary diary({ .diaryDir = diaryDir, .openAI = openAI });
     diary.pages().save(Pages::Page {
       .title = "Лиса Смирнова",
-      .id = 123456789,
       .aliases = {"Лиса"},
+      .properties = { Pages::Property { .key = "id", .value = "123456789" } },
       .note = "соседка сверху",
     });
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_))
@@ -505,8 +586,8 @@ TEST(PagesUnit, SavedEntryBodyGetsLinksAndEmbeddingGetsVisibleText) {
     Diary diary({ .diaryDir = diaryDir, .openAI = openAI });
     diary.pages().save(Pages::Page {
       .title = "Лиса",
-      .id = 123456789,
       .aliases = {"Пётр Смирнов"},
+      .properties = { Pages::Property { .key = "id", .value = "123456789" } },
       .note = "соседка сверху",
     });
 
@@ -541,8 +622,8 @@ TEST(PagesUnit, SavedEntryBodyLinksAliasesWhenTheKnobAsks) {
     Diary diary({ .diaryDir = diaryDir, .openAI = openAI });
     diary.pages().save(Pages::Page {
       .title = "Лиса",
-      .id = 123456789,
       .aliases = {"Пётр Смирнов"},
+      .properties = { Pages::Property { .key = "id", .value = "123456789" } },
       .note = "соседка сверху",
     });
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_))
@@ -566,24 +647,18 @@ TEST(PagesUnit, UsersLineIsOffTheLinkifiedBody) {
     Diary diary({ .diaryDir = diaryDir, .openAI = openAI });
     diary.pages().save(Pages::Page {
       .title = "Лиса",
-      .id = 123456789,
+      .properties = { Pages::Property { .key = "id", .value = "123456789" } },
       .note = "соседка сверху",
     });
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_))
         .Times(1)
         .WillRepeatedly([](auto&&...) { return AFuture<std::valarray<double>>(std::valarray<double>(0.0, 3)); });
 
-    IOpenAIChat::Session context;
-    context << IOpenAIChat::Message {
-      .role = IOpenAIChat::Message::Role::USER,
-      .content = R"(<message message_id="1" chat_id="100" sender_id="200">привет</message>)",
-    };
-
     // the Users: line is extracted before the linking (it is not prose and never links); the id survives
     auto entries = util::await_synchronously(util::diarySaveEntries(
         diary,
         "Лиса опять шумит сверху, длинная запись про это самое\nUsers: 200, 999",
-        util::collectContextIds(context)));
+        ASet<std::int64_t> { 200 }));
 
     ASSERT_EQ(entries.size(), 1);
     EXPECT_EQ(entries.front().freeformBody, "[[Лиса]] опять шумит сверху, длинная запись про это самое");

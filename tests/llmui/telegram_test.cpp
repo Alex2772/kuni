@@ -866,8 +866,8 @@ TEST(TelegramTest, FormatOpenChatPages_PrivateChatInjectsPageById) {
     Pages pages({ .diaryDir = makePagesTestDir("open_chat_pages_private") });
     pages.save(Pages::Page {
       .title = "Лиса",
-      .id = 200,
       .aliases = AStringVector { "Пётр Смирнов", "FoxRunner" },
+      .properties = { Pages::Property { .key = "id", .value = "200" } },
       .note = "Соседка сверху, любит кошек.",
     });
 
@@ -886,10 +886,10 @@ TEST(TelegramTest, FormatOpenChatPages_PrivateChatInjectsPageById) {
 
 TEST(TelegramTest, FormatOpenChatPages_GroupInjectsChatAndSenderPages) {
     Pages pages({ .diaryDir = makePagesTestDir("open_chat_pages_group") });
-    pages.save(Pages::Page { .title = "Группа Котов", .id = -300, .note = "Группа про соседских котов." });
-    pages.save(Pages::Page { .title = "Барсик", .id = 400, .note = "Кот Андрея, рыжий." });
-    pages.save(Pages::Page { .title = "Мурзик", .id = 500, .note = "Кот с первого этажа." });
-    pages.save(Pages::Page { .title = "Лиса", .id = 600, .note = "Хорька не имеет, в группе не пишет." });
+    pages.save(Pages::Page { .title = "Группа Котов", .properties = { Pages::Property { .key = "id", .value = "-300" } }, .note = "Группа про соседских котов." });
+    pages.save(Pages::Page { .title = "Барсик", .properties = { Pages::Property { .key = "id", .value = "400" } }, .note = "Кот Андрея, рыжий." });
+    pages.save(Pages::Page { .title = "Мурзик", .properties = { Pages::Property { .key = "id", .value = "500" } }, .note = "Кот с первого этажа." });
+    pages.save(Pages::Page { .title = "Лиса", .properties = { Pages::Property { .key = "id", .value = "600" } }, .note = "Хорька не имеет, в группе не пишет." });
 
     td::td_api::chat chat;
     chat.id_ = -300;
@@ -914,10 +914,10 @@ TEST(TelegramTest, FormatOpenChatPages_BudgetTruncatesAndStops) {
     Pages pages({ .diaryDir = makePagesTestDir("open_chat_pages_budget") });
     pages.save(Pages::Page {
       .title = "Лиса",
-      .id = 200,
+      .properties = { Pages::Property { .key = "id", .value = "200" } },
       .note = "Соседка сверху, любит кошек и очень громко слушает музыку по вечерам и выходным дням.",
     });
-    pages.save(Pages::Page { .title = "Барсик", .id = 201, .note = "Рыжий кот соседей." });
+    pages.save(Pages::Page { .title = "Барсик", .properties = { Pages::Property { .key = "id", .value = "201" } }, .note = "Рыжий кот соседей." });
 
     td::td_api::chat chat;
     chat.id_ = 200;
@@ -934,7 +934,7 @@ TEST(TelegramTest, FormatOpenChatPages_BudgetTruncatesAndStops) {
 
 TEST(TelegramTest, FormatOpenChatPages_SwitchedOff) {
     Pages pages({ .diaryDir = makePagesTestDir("open_chat_pages_off") });
-    pages.save(Pages::Page { .title = "Лиса", .id = 200, .note = "Соседка сверху, любит кошек." });
+    pages.save(Pages::Page { .title = "Лиса", .properties = { Pages::Property { .key = "id", .value = "200" } }, .note = "Соседка сверху, любит кошек." });
 
     td::td_api::chat chat;
     chat.id_ = 200;
@@ -964,8 +964,8 @@ TEST(TelegramTest, FormatOpenChatPages_SpoofWarning) {
     Pages pages({ .diaryDir = makePagesTestDir("open_chat_pages_spoof") });
     pages.save(Pages::Page {
       .title = "Лиса",
-      .id = 200,
       .aliases = AStringVector { "Пётр Смирнов", "FoxRunner" },
+      .properties = { Pages::Property { .key = "id", .value = "200" } },
       .note = "Соседка сверху, любит кошек.",
     });
 

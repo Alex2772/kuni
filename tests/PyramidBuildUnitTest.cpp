@@ -155,8 +155,8 @@ struct Fixture {
 
     void savePages() {
         diary.pages().save(Pages::Page { .title = "Лиса",
-                                         .id = 123456789,
                                          .aliases = AStringVector { "Пётр Смирнов", "FoxRunner" },
+                                         .properties = { Pages::Property { .key = "id", .value = "123456789" } },
                                          .note = "Соседка сверху, любит кошек." });
         diary.pages().save(Pages::Page { .title = "Белка Хитрюга", .note = "Воровала корм с балкона." });
     }
