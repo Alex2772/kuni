@@ -20,6 +20,7 @@ OpenAITools::Tool tools::pageFind(Diary& diary) {
         .description = "Finds YOUR pages - the short working notes you keep about specific people, chats and "
                        "topics (name, numeric id, aliases). Matches titles and aliases by words as well as by "
                        "substring, case-insensitively: \"лиса-хитрюга\" finds the page \"Лиса Хитрюга\". "
+                       "A run-together spelling works too: \"лисахитрюга\" finds the same page. "
                        "A numeric query also matches ids. "
                        "Several matches come with the page that the most notes link to first - the main page about "
                        "the thing. When exactly one page matches, it is returned in full right away. Use "

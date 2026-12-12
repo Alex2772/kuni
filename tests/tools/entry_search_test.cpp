@@ -721,3 +721,27 @@ TEST(EntrySearchTest, PageOrderFollowsInboundLinks) {
     ASSERT_NE(personCard, AString::NPOS) << "result = " << result;
     EXPECT_LT(chatCard, personCard) << "result = " << result;
 }
+
+TEST(EntrySearchTest, CompactQueryFindsThePage) {
+    auto openAI = _new<OpenAIMock>();
+    auto diaryDir = makeDiaryDir("entry_search_compact_diary");
+    Diary diary({.diaryDir = diaryDir, .openAI = openAI});
+
+    diary.pages().save(Pages::Page { .title = "Лиса Хитрюга", .note = "Чат, где она шалит." });
+    saveEntry(diary, "1739000001", "болтали в чате до утра", std::valarray<double> { 1.0, 0.0, 0.0 });
+
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).WillRepeatedly([](auto&&...) {
+        return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0, 0.0 });
+    });
+
+    auto tool = tools::entrySearch(diary);
+    OpenAITools tools {};
+
+    // the run-together spelling names the page through the compact form alone
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
+                                                                            {"query", "лисахитрюга"},
+                                                                            {"max_results", AJson()},
+                                                                          })));
+
+    EXPECT_TRUE(result.startsWith("<page title=\"Лиса Хитрюга\"")) << "result = " << result;
+}

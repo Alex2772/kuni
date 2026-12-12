@@ -318,6 +318,50 @@ TEST(PageFindTest, TieKeepsTheListingOrder) {
     EXPECT_LT(result.find("title=\"Лиса\""), result.find("title=\"Лиса Хитрюга\"")) << result;
 }
 
+// =====================================================================
+// A name is found however it is spelled: the compact form
+// =====================================================================
+
+TEST(CompactMatchTest, RunTogetherSpellingFindsThePage) {
+    Fixture f;
+    f.savePage({ .title = "Лиса Хитрюга", .note = "Чат, где она шалит." });
+
+    auto tool = tools::pageFind(f.diary);
+    // the folded paths cannot match ("лисахитрюга" contains neither "лиса хитрюга" nor shares its words);
+    // the compact form is the only way in
+    auto result = f.run(tool, AJson::Object { { "query", "лисахитрюга" } });
+
+    EXPECT_FALSE(result.contains("No page found")) << result;
+    EXPECT_TRUE(result.contains("<page title=\"Лиса Хитрюга\"")) << result;
+}
+
+TEST(CompactMatchTest, AliasCompactFormMatches) {
+    const Pages::Page page { .title = "Лиса", .aliases = AStringVector { "Пётр Смирнов", "FoxRunner" } };
+    EXPECT_TRUE(page_tools::matchesByQuery(page, "пётрсмирнов"));
+    // the control: nothing about the cast matches this
+    EXPECT_FALSE(page_tools::matchesByQuery(page, "барсик"));
+}
+
+TEST(CompactMatchTest, ShortCompactFormMatchesNothing) {
+    Fixture f;
+    f.savePage({ .title = "Проект Куни", .aliases = AStringVector { "куня-проект", "KP" }, .note = "Наш проект." });
+    f.savePage({ .title = "Лиса Хитрюга", .note = "Чат, где она шалит." });
+
+    // "K.P." compacts to two letters: the compact path is closed for it, and no other path matches it either —
+    // otherwise an abbreviation would sit inside half of the dictionary
+    auto tool = tools::pageFind(f.diary);
+    auto result = f.run(tool, AJson::Object { { "query", "K.P." } });
+    EXPECT_TRUE(result.contains("No page found")) << result;
+}
+
+TEST(CompactMatchTest, NameCompactingUnderThreeLettersMatchesNothing) {
+    const Pages::Page page { .title = "Белка", .aliases = AStringVector { "БК" } };
+    // the alias compacts to two letters: a query that would contain the compact form (only the dots separate
+    // it from the alias) does not match through the compact path, and the folded paths cannot bridge the dots
+    EXPECT_FALSE(page_tools::matchesByQuery(page, "кто такая б.к.ашница"));
+    // the compact form of the query itself is under three letters: compact matching is closed for the query
+    EXPECT_FALSE(page_tools::matchesByQuery(page, "Б-К"));
+}
 
 // =====================================================================
 // linkifyPageTitles: every occurrence of an existing page's title becomes a link, in code

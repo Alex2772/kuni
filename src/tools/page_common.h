@@ -70,11 +70,40 @@ inline AVector<AString> nameWords(AStringView foldedName) {
 }
 
 /**
+ * @brief The compact form of a name: case-folded ({@link util::foldCase}), spaces, hyphens, underscores and
+ *        dots removed.
+ * @details
+ * "annamaria" and "Anna-Maria" are the same name spelled differently: what a run-together spelling loses is exactly
+ * the separators, so the compact forms of a query and a name are comparable directly.
+ */
+inline AString compactName(AStringView name) {
+    // the folded string is held: iterating a view of a temporary would read a dead buffer
+    const auto folded = util::foldCase(name);
+    AString result;
+    result.reserve(folded.size());
+    for (AChar c : AUtf8View(folded.bytes())) {
+        switch (c.codepoint()) {
+            case ' ':
+            case '-':
+            case '_':
+            case '.':
+                continue;
+            default:
+                result += c;
+        }
+    }
+    return result;
+}
+
+/**
  * @brief True when the query names the page.
  * @details
  * A page is rarely asked for the way its title is spelled: "лиса-хитрюга" against "Лиса Хитрюга", "кто такая сестра Белки"
  * against an alias "сестра Белки". The query names the page when it contains the title or an alias, when the
- * title or an alias contains the whole query, or when they share a word.
+ * title or an alias contains the whole query, or when they share a word. On top of that the query matches
+ * through the compact form ({@link compactName}): a run-together spelling ("annamaria", "лисахитрюга") names the
+ * page it belongs to. A compact form shorter than three letters matches nothing — "KP" would otherwise sit
+ * inside half of the dictionary.
  */
 inline bool matchesByQuery(const Pages::Page& page, AStringView query) {
     const auto foldedQuery = entry_tools::foldCase(AString(query.trim()));
@@ -82,6 +111,8 @@ inline bool matchesByQuery(const Pages::Page& page, AStringView query) {
         return false;
     }
     const auto queryWords = nameWords(foldedQuery);
+    const auto compactQuery = compactName(query);
+    const bool compactQueryUsable = entry_tools::codepointLength(compactQuery) >= 3;
     const auto isNamed = [&](AStringView name) {
         const auto foldedName = entry_tools::foldCase(name);
         if (foldedName.empty()) {
@@ -92,6 +123,13 @@ inline bool matchesByQuery(const Pages::Page& page, AStringView query) {
         }
         for (const auto& word : nameWords(foldedName)) {
             if (queryWords.contains(word)) {
+                return true;
+            }
+        }
+        if (compactQueryUsable) {
+            const auto compactForm = compactName(name);
+            if (entry_tools::codepointLength(compactForm) >= 3 &&
+                (compactForm.contains(compactQuery) || compactQuery.contains(compactForm))) {
                 return true;
             }
         }
