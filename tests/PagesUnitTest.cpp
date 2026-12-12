@@ -430,6 +430,32 @@ TEST(PagesUnit, NormalizeLinksBranches) {
     EXPECT_EQ(page_tools::normalizeLinks(diary, normalized), normalized);
 }
 
+// The alias equals the page's exact title while the target resolves through another alias or a case/spacing
+// variant: the as-written [[X|X]] collapse cannot see it, but canonicalizing the target would still print
+// [[Title|Title]] — the four [[X|X]] links the 30-hour full build let through (12 Dec 2026). Such a link
+// becomes [[Title]]: the visible word stays what the model showed.
+TEST(PagesUnit, NormalizeLinksCollapsesTitleAliasWhenTheTargetIsASpellingVariant) {
+    auto diaryDir = makePagesDiaryDir("pages_normalize_title_alias_diary");
+    auto openAI = _new<OpenAIMock>();
+    Diary diary({ .diaryDir = diaryDir, .openAI = openAI });
+    diary.pages().save(Pages::Page {
+      .title = "Лиса Хитрюга",
+      .id = 123456789,
+      .aliases = {"FoxRunner", "лиса хитрюга"},
+      .note = "соседка сверху",
+    });
+
+    const auto normalized = page_tools::normalizeLinks(
+        diary, "[[FoxRunner|Лиса Хитрюга]] мурчит; [[лиса хитрюга|Лиса Хитрюга]] спит");
+
+    EXPECT_TRUE(normalized.contains("[[Лиса Хитрюга]] мурчит")) << normalized;
+    EXPECT_TRUE(normalized.contains("[[Лиса Хитрюга]] спит")) << normalized;
+    EXPECT_FALSE(normalized.contains("|")) << normalized;
+
+    // idempotent: normalized links normalize to themselves
+    EXPECT_EQ(page_tools::normalizeLinks(diary, normalized), normalized);
+}
+
 TEST(PagesUnit, SavedEntryLinksAreNormalized) {
     auto diaryDir = makePagesDiaryDir("pages_normalize_save_diary");
     auto openAI = _new<OpenAIMock>();
