@@ -451,6 +451,62 @@ AOptional<DigestAnswer> parseAnswer(AStringView raw) {
     return DigestAnswer { .title = std::move(title), .body = bodyLines.join("\n") };
 }
 
+/**
+ * @brief True when the answer's first non-blank line is a heading: what {@link parseAnswer} takes the title from.
+ */
+bool hasHeadingLine(AStringView raw) {
+    for (const auto& line : raw.split('\n')) {
+        if (util::isBlankLine(line)) {
+            continue;
+        }
+        return util::trimAscii(AStringView(line)).starts_with('#');
+    }
+    return false;
+}
+
+// The heading fallback (see buildOne): a substantive answer is at least this many visible codepoints; a body
+// shorter than the body floor carries the whole answer instead (the title sentence stays in it, a lost digest
+// reads worse than a duplicated sentence).
+constexpr std::size_t FALLBACK_MIN_ANSWER_CP = 80;
+constexpr std::size_t FALLBACK_MIN_BODY_CP = 40;
+
+/**
+ * @brief The conservative digest for an answer that never grew a heading: the title is the answer's first
+ *       sentence trimmed to a heading length, the body is the text after it (or the whole answer when almost
+ *       nothing is left).
+ * @details
+ * The measured failures were prose paragraphs of 144–210 codepoints about one-line near-identical sources — real
+ * content, correctly refusing to invent bullets. An answer below {@link FALLBACK_MIN_ANSWER_CP} is a stub and
+ * never gets here (the caller checks); "just a restatement of a title" fails the same bar.
+ */
+AOptional<DigestAnswer> conservativeAnswer(AStringView raw) {
+    const auto text = util::trimAscii(raw);
+    std::size_t sentenceEnd = AString::NPOS;
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        const auto c = text[i];
+        if (c == '.' || c == '!' || c == '?' || c == '\n') {
+            sentenceEnd = i;
+            break;
+        }
+    }
+    if (sentenceEnd == AString::NPOS) {
+        return std::nullopt;   // one sentence only: there is nothing to put under the title
+    }
+    auto title = collapseWhitespace(util::visibleText(text.substr(0, sentenceEnd)));
+    while (!title.empty() && (title.back() == '.' || title.back() == '!' || title.back() == '?')) {
+        title.pop_back();
+    }
+    title = AString(util::trimAscii(AStringView(truncateCodepoints(title, TITLE_CAP))));
+    if (title.empty()) {
+        return std::nullopt;
+    }
+    const auto rest = util::trimAscii(AStringView(text).substr(sentenceEnd + 1));
+    const auto body =
+      codepointLength(util::visibleText(rest)) >= FALLBACK_MIN_BODY_CP ? AString(rest) : AString(text);
+    return DigestAnswer { .title = std::move(title),
+                          .body = AString(truncateCodepoints(body, BODY_CAP)) };
+}
+
 // ---------------------------------------------------------------- the prompts
 
 bool isMentioned(AStringView haystack, const Pages::Page& page) {
@@ -818,6 +874,13 @@ struct DigestOutcome {
      */
     int linksRepaired = 0;
 
+    /**
+     * @brief The kept text came through the heading fallback with a conservative title (0/1): the model never
+     *       wrote a heading, the heated retry did not parse either, and the answer was substantive enough to
+     *       take with the first sentence as the title. A stub stays a content failure.
+     */
+    int titleFallback = 0;
+
     double seconds = 0.0;
 
     /**
@@ -845,6 +908,7 @@ AFuture<DigestOutcome> buildOne(Ctx& ctx, int level, int n, const AVector<Item>&
     AOptional<DigestAnswer> kept;
     int attempts = 0;
     bool lastThrew = false;   // the last request gave no answer: the endpoint, not the answer, is the problem
+    AString lastRaw;          // the last answer, for the heading fallback below
     for (;;) {
         if (ctx.budget.exhausted()) {
             if (attempts == 0) {
@@ -858,6 +922,7 @@ AFuture<DigestOutcome> buildOne(Ctx& ctx, int level, int n, const AVector<Item>&
         outcome.seconds += raw.seconds;
         ++attempts;
         lastThrew = raw.threw;
+        lastRaw = raw.content;
         auto parsed = parseAnswer(raw.content);
         if (!parsed.hasValue()) {
             if (attempts < MAX_ATTEMPTS) {
@@ -888,6 +953,34 @@ AFuture<DigestOutcome> buildOne(Ctx& ctx, int level, int n, const AVector<Item>&
         break;
     }
 
+    if (!kept.hasValue()) {
+        // The heading fallback: before the digest is given up, an answer with real content about the sources but
+        // no `# title` line gets one more attempt at temperature 0.1 — the same heat the broken-link path uses —
+        // with the format instruction made explicit. An answer that comes back still heading-less but
+        // substantive is taken with a conservative title. A stub never gets this far: the bar below is the one
+        // the measured failures passed (144–210 codepoints of prose) and the stubs failed (18–40).
+        // Alex2772 (12 Dec 2026)
+        constexpr std::string_view FORMAT_REMINDER =
+          "\n\nФормат ответа строго обязателен: самая первая строка — заголовок «# <тема дайджеста>», под ней не "
+          "меньше двух строк-пунктов, каждая начинается с «- ». Ответ без заголовка или с меньшим числом пунктов "
+          "не будет сохранён.";
+        if (!ctx.budget.exhausted() && !lastThrew && !hasHeadingLine(lastRaw) &&
+            codepointLength(util::visibleText(lastRaw)) >= FALLBACK_MIN_ANSWER_CP) {
+            auto retry = co_await chatOnce(ctx, systemPrompt + AString(FORMAT_REMINDER), userPrompt, 0.1f);
+            outcome.seconds += retry.seconds;
+            ++attempts;
+            auto retried = parseAnswer(retry.content);
+            if (retried.hasValue()) {
+                kept = std::move(*retried);
+            } else if (!retry.threw && !hasHeadingLine(retry.content) &&
+                       codepointLength(util::visibleText(retry.content)) >= FALLBACK_MIN_ANSWER_CP) {
+                kept = conservativeAnswer(retry.content);
+                if (kept.hasValue()) {
+                    outcome.titleFallback = 1;
+                }
+            }
+        }
+    }
     if (!kept.hasValue()) {
         outcome.attempts = attempts;
         outcome.failReason = lastThrew ? "transport" : "format";
@@ -977,6 +1070,7 @@ void journalDigest(const maintenance_log::Session& session, int level, const Dig
                                .linksModel = outcome.linksModel,
                                .linksCode = outcome.linksCode,
                                .linksRepaired = outcome.linksRepaired,
+                               .titleFallback = outcome.titleFallback,
                                .seconds = outcome.seconds });
     } else if (!outcome.budgetStopped) {
         maintenance_log::log(session, "pyramid.digest",

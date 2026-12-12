@@ -30,10 +30,11 @@
  *   `aborted`, `limit`, `budget`;
  * - `pyramid.plan` {entries_used, entries_skipped, clusters} — level 1's plan; `pyramid.level_done` {level, built,
  *   failed, kept, digests}; `pyramid.digest` {level, id, outcome, reason?, attempts, links_retried, links_code,
- *   links_model, links_repaired, seconds} — one line per digest, `outcome` is `built` or `failed` (then `reason`
- *   tells `transport` — the endpoint gave no answer — from `format` — an answer came back and was rejected);
- *   `pyramid.done` {built, failed, failed_transport, failed_format, kept, levels, entries_used, entries_skipped,
- *   seconds, stopped_by} — `stopped_by` is one of `complete`, `limit`, `budget`, `aborted`;
+ *   links_model, links_repaired, title_fallback, seconds} — one line per digest, `outcome` is `built` or `failed`
+ *   (then `reason` tells `transport` — the endpoint gave no answer — from `format` — an answer came back and was
+ *   rejected); `pyramid.done` {built, failed, failed_transport, failed_format, given_up, kept, levels,
+ *   entries_used, entries_skipped, seconds, stopped_by} — `stopped_by` is one of `complete`, `limit`, `budget`,
+ *   `aborted`;
  * - `linkify.done` {applied, mode, scanned_entries, changed_entries, links_entries, scanned_digests,
  *   changed_digests, links_digests, scanned_pages, changed_pages, links_pages, seconds} — `mode` is `titles` or
  *   `titles+aliases`; a dry run is journaled too, with `applied: false`;
@@ -104,6 +105,7 @@ struct Fields {
     AOptional<int> linksModel;        ///< pyramid.digest: links the model wrote.
     AOptional<int> linksCode;         ///< pyramid.digest: links the code added over the model's.
     AOptional<int> linksRepaired;     ///< pyramid.digest: broken fragments the mechanical repair fixed.
+    AOptional<int> titleFallback;     ///< pyramid.digest: a heading-less but substantive answer kept with a conservative title (0/1).
 
     /**
      * @brief linkify.done: false for a dry run.

@@ -159,6 +159,7 @@ AJson Fields::toJson() const {
     put("links_model", linksModel);
     put("links_code", linksCode);
     put("links_repaired", linksRepaired);
+    put("title_fallback", titleFallback);
     put("applied", applied);
     put("mode", mode);
     put("scanned_entries", scannedEntries);
