@@ -276,9 +276,11 @@ AVector<AVector<std::size_t>> seedAndNearestClusters(const pyramid_cluster::Vect
  * never modified.
  *
  * No time budget of its own: the sleep passes `budgetSeconds = 0` and the run takes as long as it takes. The only
- * guard is {@link BuildOptions::abortAfter} (the sleep passes 3): when that many digests in a row have failed, the
- * run stops cleanly and the rest waits for the next sleep. `limit` (a smoke run) and `dryRun` (the plan and the
- * per-level due counts, no model calls, nothing written) work as in {@link build}.
+ * guard that stops it is {@link BuildOptions::abortAfter} (the sleep passes 3): when that many requests in a row
+ * got no answer from the endpoint, the run stops cleanly and the rest waits for the next sleep — a rejected
+ * answer never counts. A cluster the give-up cache has written off ({@link pyramid_failed}) is skipped without a
+ * request unless {@link BuildOptions::retryGivenUp} asks for one more attempt. `limit` (a smoke run) and `dryRun`
+ * (the plan and the per-level due counts, no model calls, nothing written) work as in {@link build}.
  *
  * The journal goes through {@link BuildOptions::session} (the sleep passes its session, so the pyramid events land
  * in it): `pyramid.plan`, per level `pyramid.level_done`, per digest `pyramid.digest`, and `pyramid.done` with

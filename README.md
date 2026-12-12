@@ -100,9 +100,11 @@ Two more kinds of notes live in the same vault, both written outside the diary e
   incrementally — every night the sleep builds only what the existing digests do not cover yet (see
   **Sleeping**); the application otherwise only reads it. The command is made for unattended runs: `--llm <base url>` and
   `--model <model>` override the chat endpoint of this run only (the config is never written, the configured
-  bearer key stays), and `--abort-after <n>` stops launching new digests once `n` completed digests in a row have
-  failed — no success among the last `n` outcomes — so an endpoint that went away does not burn the whole budget;
-  the default is 3, `0` disables the abort.
+  bearer key stays), and `--abort-after <n>` stops launching new digests once `n` completed digests in a row came
+  back with no answer at all (rejected answers prove the endpoint alive and never count) — so an endpoint that
+  went away does not burn the whole budget; the default is 3, `0` disables the abort. An incremental run
+  additionally gives up on indigestible clusters after three failed nights (`--retry-given-up` retries them
+  once, see **Sleeping**).
 
 Pages have a lifecycle of their own, so they also grow while Kuni sleeps. Every night the entity pass reads the
 entries it has not seen yet (one diary-endpoint request per entry) and the model lists the named entities worth a
@@ -188,10 +190,13 @@ lone entry becomes a digest of one source instead of waiting for neighbours. Lev
 level-1 digest names as a source), then the climb: uncovered digests of a level roll up while at least six of
 them have accumulated (fewer wait for a later sleep — they are already readable digests), and at the top of the
 pyramid only past fifty. Existing digest files are never rewritten; numbering continues after the highest
-existing number. The only guard is not a time limit but a dead endpoint: after three digests failed in a row the
-consolidator stops with an error in the journal, she wakes at the normal time, and the rest waits for the next
-sleep. The same run can be made by hand: `kuni pyramid-build --incremental [--dry-run]` prints what is due and
-builds it without sleeping.
+existing number. Two guards keep the night finite. A dead endpoint stops it: after three requests in a row came
+back with no answer at all, the consolidator stops with an error in the journal, she wakes at the normal time,
+and the rest waits for the next sleep — an answer that came back but was rejected never counts. An indigestible
+cluster (a handful of one-line near-identical entries no honest digest can be built from) is given up after
+three failed nights in `data/diary/.kuni/pyramid_failed.json`: skipped, journaled, and reported by
+`--dry-run`, until `--retry-given-up` retries it once or the file is deleted. The same run can be made by hand:
+`kuni pyramid-build --incremental [--dry-run]` prints what is due and builds it without sleeping.
 ### Working memory
 
 **Def. by cognitive psychology** Working memory is a limited-capacity system that temporarily holds and manipulates
