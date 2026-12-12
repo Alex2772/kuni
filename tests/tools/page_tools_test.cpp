@@ -67,7 +67,7 @@ TEST(PageFindTest, ToolMetadata) {
 
 TEST(PageFindTest, SubstringOverTitlesAndAliasesCaseInsensitive) {
     Fixture f;
-    f.savePage({ .title = "Лиса", .id = 123456789, .aliases = AStringVector { "Пётр Смирнов", "FoxRunner" },
+    f.savePage({ .title = "Лиса", .aliases = AStringVector { "Пётр Смирнов", "FoxRunner" }, .properties = { Pages::Property { .key = "id", .value = "123456789" } },
                  .note = "Соседка сверху, любит кошек." });
     f.savePage({ .title = "Курсы английского", .note = "Ходить по вторникам после работы." });
 
@@ -88,7 +88,7 @@ TEST(PageFindTest, SubstringOverTitlesAndAliasesCaseInsensitive) {
 
 TEST(PageFindTest, WordsOfTheTitleAndAnAliasInsideAQuestion) {
     Fixture f;
-    f.savePage({ .title = "Лиса Хитрюга", .id = 200, .aliases = AStringVector { "LISA-HITRYUGA", "@lisa_hit" },
+    f.savePage({ .title = "Лиса Хитрюга", .aliases = AStringVector { "LISA-HITRYUGA", "@lisa_hit" }, .properties = { Pages::Property { .key = "id", .value = "200" } },
                  .note = "Жена, кризисы." });
     f.savePage({ .title = "Белка", .aliases = AStringVector { "сестра Белки" }, .note = "Старшая сестра." });
     f.savePage({ .title = "Курсы английского", .note = "Ходить по вторникам." });
@@ -105,7 +105,7 @@ TEST(PageFindTest, WordsOfTheTitleAndAnAliasInsideAQuestion) {
 
 TEST(PageFindTest, NumericQueryMatchesIds) {
     Fixture f;
-    f.savePage({ .title = "Лиса", .id = 123456789, .note = "Соседка сверху, любит кошек." });
+    f.savePage({ .title = "Лиса", .properties = { Pages::Property { .key = "id", .value = "123456789" } }, .note = "Соседка сверху, любит кошек." });
 
     auto tool = tools::pageFind(f.diary);
     auto result = f.run(tool, AJson::Object { { "query", "345678" } });
@@ -117,7 +117,7 @@ TEST(PageFindTest, NumericQueryMatchesIds) {
 
 TEST(PageFindTest, SingleMatchReturnsPageInFull) {
     Fixture f;
-    f.savePage({ .title = "Лиса", .id = 123456789, .aliases = AStringVector { "Пётр Смирнов" },
+    f.savePage({ .title = "Лиса", .aliases = AStringVector { "Пётр Смирнов" }, .properties = { Pages::Property { .key = "id", .value = "123456789" } },
                  .note = "Соседка сверху. См. [[Курсы английского]]." });
     f.savePage({ .title = "Курсы английского", .note = "Ходить по вторникам после работы." });
     f.saveEntry("1739000001", "Лиса опять кормит хорька соседей");
@@ -134,7 +134,7 @@ TEST(PageFindTest, SingleMatchReturnsPageInFull) {
 
 TEST(PageFindTest, MultipleMatchesListedAsCards) {
     Fixture f;
-    f.savePage({ .title = "Лиса", .id = 111, .note = "Соседка сверху." });
+    f.savePage({ .title = "Лиса", .properties = { Pages::Property { .key = "id", .value = "111" } }, .note = "Соседка сверху." });
     f.savePage({ .title = "Лисичка-норушка", .note = "Героиня сказок." });
 
     auto tool = tools::pageFind(f.diary);
@@ -156,7 +156,7 @@ TEST(PageReadTest, ToolMetadata) {
 
 TEST(PageReadTest, OpensPageInFullWithLinksAndAttachedEntries) {
     Fixture f;
-    f.savePage({ .title = "Лиса", .id = 123456789, .aliases = AStringVector { "Пётр Смирнов" },
+    f.savePage({ .title = "Лиса", .aliases = AStringVector { "Пётр Смирнов" }, .properties = { Pages::Property { .key = "id", .value = "123456789" } },
                  .note = "Соседка сверху. См. [[Курсы английского]] и [[Барсик]]." });
     f.savePage({ .title = "Курсы английского", .note = "Ходить по вторникам после работы." });
 
@@ -192,7 +192,7 @@ TEST(PageReadTest, OpensPageInFullWithLinksAndAttachedEntries) {
 
 TEST(PageReadTest, MoreThanThirtyAttachedEntriesGetOverflowLine) {
     Fixture f;
-    f.savePage({ .title = "Лиса", .id = 123456789, .note = "Соседка сверху." });
+    f.savePage({ .title = "Лиса", .properties = { Pages::Property { .key = "id", .value = "123456789" } }, .note = "Соседка сверху." });
     for (int i = 0; i < 35; ++i) {
         f.saveEntry("{}"_format(1739000000 + i), "Запись номер {} про соседку сверху и её хорька"_format(i), { 123456789 });
     }
@@ -217,7 +217,7 @@ TEST(PageReadTest, UnknownTitleSuggestsExistingPages) {
 
 TEST(PageReadTest, OpensByAliasAndFileName) {
     Fixture f;
-    f.savePage({ .title = "Лиса", .id = 123456789, .aliases = AStringVector { "Пётр Смирнов" },
+    f.savePage({ .title = "Лиса", .aliases = AStringVector { "Пётр Смирнов" }, .properties = { Pages::Property { .key = "id", .value = "123456789" } },
                  .note = "Соседка сверху, любит кошек." });
 
     auto tool = tools::pageRead(f.diary);
@@ -239,7 +239,7 @@ namespace {
 AVector<Pages::Page> castOfPages() {
     // the tree's fictional cast
     return {
-      Pages::Page { .title = "Лиса", .id = 123456789, .aliases = AStringVector { "Пётр Смирнов", "FoxRunner" } },
+      Pages::Page { .title = "Лиса", .aliases = AStringVector { "Пётр Смирнов", "FoxRunner" }, .properties = { Pages::Property { .key = "id", .value = "123456789" } } },
       Pages::Page { .title = "Белка Хитрюга", .aliases = AStringVector { "белка" } },
       Pages::Page { .title = "Проект Куни", .aliases = AStringVector { "куня-проект", "KP" } },
     };

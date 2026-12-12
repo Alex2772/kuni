@@ -24,6 +24,7 @@
 #include "tools/digest_read.h"
 #include "tools/entry_grep.h"
 #include "tools/entry_read.h"
+#include "llmui/context_ids.h"
 #include "tools/entry_search.h"
 #include "tools/page_find.h"
 #include "tools/page_read.h"
@@ -121,11 +122,14 @@ AFuture<> AppBase::diaryDumpMessages(IOpenAIChat::Session& temporaryContext) {
     // Alex2772 (11 Dec 2026): the list the nightly page pass left is carried in the tail of the dump prompt —
     // the only place new information may go mid-session. Empty when nothing waits, and the prompt is then what
     // it always was; taking the tail journals pages.list_delivered and clears the pending list.
+    // Alex2772 (12 Dec 2026): the ids of the dumped context are collected here, on the application side — the
+    // only place that knows the message format. The diary's save path receives the plain set of numbers.
     co_await util::diarySaveEntries(mDiary, temporaryContext,
                                     {
                                       .systemPrompt = getSystemPrompt(),
                                       // no tools should be involved.
                                     },
+                                    llmui::collectContextIds(temporaryContext),
                                     page_lifecycle::takeDumpTail(mDiary));
     {
         // do it in separate lines: first, we wait for LLM response, second, we overwrite file (destructive operation).

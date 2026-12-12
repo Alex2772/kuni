@@ -189,8 +189,8 @@ AString llmui::formatOpenChatPages(
         const auto note = entry_tools::excerpt(page.note, remaining);
         remaining -= entry_tools::codepointLength(note);
         out += "<page title=\"{}\""_format(page.title);
-        if (page.id) {
-            out += " id=\"{}\""_format(*page.id);
+        if (page.id()) {
+            out += " id=\"{}\""_format(*page.id());
         }
         if (!page.aliases.empty()) {
             out += " aliases=\"{}\""_format(page.aliases.join(", "));
@@ -203,7 +203,7 @@ AString llmui::formatOpenChatPages(
     if (maxChars > 0) {
         // 1. the page of the chat itself
         for (const auto& page : all) {
-            if (page.id == peerId) {
+            if (page.id() == peerId) {
                 pushPage(page);
                 break;
             }
@@ -232,7 +232,7 @@ AString llmui::formatOpenChatPages(
                 }
                 senders << senderId;
                 for (const auto& page : all) {
-                    if (page.id == senderId && !alreadyInjected(page)) {
+                    if (page.id() == senderId && !alreadyInjected(page)) {
                         pushPage(page);
                         break;
                     }
@@ -242,7 +242,7 @@ AString llmui::formatOpenChatPages(
 
         // 3. when no page has this id, a page matched by name (for pages without an id)
         for (const auto& page : all) {
-            if (page.id || alreadyInjected(page)) {
+            if (page.id() || alreadyInjected(page)) {
                 continue;
             }
             if (page_tools::matchesByName(page, chatTitle)) {
@@ -255,7 +255,7 @@ AString llmui::formatOpenChatPages(
     // spoofed: when this chat's title matches an alias of a page that belongs to a different numeric id, it is a
     // different account, and the model must be told so explicitly.
     for (const auto& page : all) {
-        if (!page.id || *page.id == peerId) {
+        if (!page.id() || *page.id() == peerId) {
             continue;
         }
         if (!page_tools::matchesByName(page, chatTitle)) {
@@ -263,7 +263,7 @@ AString llmui::formatOpenChatPages(
         }
         out += "<spoof_warning>The title of this chat (\"{}\") matches your page \"{}\", but that page belongs to "
                "id {} while this chat's id is {}: it is a different account, not the one the page is about. Names "
-               "are aliases; only ids are identity.</spoof_warning>\n"_format(chat.title_, page.title, *page.id, peerId);
+               "are aliases; only ids are identity.</spoof_warning>\n"_format(chat.title_, page.title, *page.id(), peerId);
     }
     return out;
 }

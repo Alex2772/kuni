@@ -16,9 +16,10 @@
 #include "util/frontmatter.h"
 
 // Alex2772 (10 Dec 2026):
-// Pages are her working notes about people, chats and topics (one mechanism for all: no fixed entity
-// types). They are written only by the mandatory dump response; these helpers are shared by the
-// page_* tools (#page_find, #page_read) and by the open-chat injection.
+// Pages are her working notes (one mechanism for all: no fixed entity types). They are written only by
+// the mandatory dump response; these helpers are shared by the page_* tools (#page_find, #page_read)
+// and by the application's page injection. The diary does not know what a page's numeric key denotes;
+// the key is data Kuni writes and the diary stores, matches and prints.
 
 namespace page_tools {
 
@@ -115,13 +116,14 @@ inline AVector<Pages::Page> pagesNamedBy(const AVector<Pages::Page>& pages, AStr
 }
 
 /**
- * @brief True when the page matches the given chat title or @username by name.
+ * @brief True when the page matches the given name by folded spelling.
  * @details
- * By-name matching is for pages without a numeric identity; names are aliases and may be spoofed, which is why
- * numeric ids always take precedence (see the spoofing guard in llmui::formatOpenChatPages).
+ * By-name matching is for pages without a numeric key; names are aliases and two different things can share one,
+ * which is why a numeric key always takes precedence where the application knows one (the app side decides when
+ * that matters, see llmui::formatOpenChatPages).
  */
-inline bool matchesByName(const Pages::Page& page, AStringView chatTitle) {
-    const auto folded = foldName(chatTitle);
+inline bool matchesByName(const Pages::Page& page, AStringView name) {
+    const auto folded = foldName(name);
     if (folded.empty()) {
         return false;
     }
@@ -179,7 +181,7 @@ inline AOptional<Pages::Page> findPage(const Pages& pages, AStringView title) {
  * predicate: #entry_search annotates its cards with the pages an entry is attached to by the very same rule.
  */
 inline bool entryAttachedToPage(const Diary::EntryEx& entry, const Pages::Page& page) {
-    if (page.id && std::find(entry.users.begin(), entry.users.end(), *page.id) != entry.users.end()) {
+    if (page.id() && std::find(entry.users.begin(), entry.users.end(), *page.id()) != entry.users.end()) {
         return true;
     }
     const auto foldedBody = entry_tools::foldCase(entry.freeformBody);
@@ -225,7 +227,7 @@ inline AVector<AttachedEntry> attachedEntries(const std::list<Diary::EntryEx>& e
         }
         result << AttachedEntry {
             .entry = &entry,
-            .byId = page.id && std::find(entry.users.begin(), entry.users.end(), *page.id) != entry.users.end(),
+            .byId = page.id() && std::find(entry.users.begin(), entry.users.end(), *page.id()) != entry.users.end(),
         };
     }
     std::stable_sort(result.begin(), result.end(), [](const AttachedEntry& a, const AttachedEntry& b) {
@@ -601,7 +603,7 @@ inline AString linkifyPageOwnNote(AStringView note,
     AVector<Pages::Page> others;
     others.reserve(pages.size());
     for (const auto& page : pages) {
-        const bool isSelf = page.title == self.title || (self.id && page.id == *self.id);
+        const bool isSelf = page.title == self.title || (self.id() && page.id() == *self.id());
         if (!isSelf) {
             others << page;
         }
@@ -620,8 +622,8 @@ inline AString linkifyPageOwnNote(AStringView note,
  */
 inline AString renderPageHead(Diary& diary, const Pages::Page& page) {
     AString out = "<page title=\"{}\""_format(page.title);
-    if (page.id) {
-        out += " id=\"{}\""_format(*page.id);
+    if (page.id()) {
+        out += " id=\"{}\""_format(*page.id());
     }
     if (!page.aliases.empty()) {
         out += " aliases=\"{}\""_format(page.aliases.join(", "));
@@ -676,8 +678,8 @@ inline AString renderPageFull(Diary& diary, const Pages::Page& page) {
  */
 inline AString renderPageCard(int index, const Pages::Page& page) {
     AString out = "[{}] title=\"{}\""_format(index, page.title);
-    if (page.id) {
-        out += " id={}"_format(*page.id);
+    if (page.id()) {
+        out += " id={}"_format(*page.id());
     }
     if (!page.aliases.empty()) {
         out += " aliases=\"{}\""_format(page.aliases.join(", "));

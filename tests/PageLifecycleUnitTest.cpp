@@ -211,7 +211,7 @@ TEST(PageLifecycleUnit, ThreeEntriesCreatePageWithOwnAliases) {
     EXPECT_EQ(page.title, "Лиса");   // the pass's name, not the model's "Лиса Хитрюга"
     EXPECT_EQ(page.aliases.size(), 1);   // the model's Aliases: line was replaced by the pass's own list
     EXPECT_EQ(page.aliases.first(), "FoxRunner");
-    EXPECT_FALSE(page.id.hasValue());   // an entity page carries no Telegram id
+    EXPECT_FALSE(page.id().hasValue());   // an entity page carries no key
     EXPECT_TRUE(page.note.contains("Я гуляю"));
 
     auto written = findEvent(guard.file, "page.written");
@@ -685,7 +685,7 @@ TEST(PageLifecycleUnit, DumpCarriesTheListAndJournalsWhatSheDid) {
     context << IOpenAIChat::Message { .role = IOpenAIChat::Message::Role::USER,
                                       .content = "<message chat_id=\"1\">привет</message>" };
     const auto entries =
-      util::await_synchronously(util::diarySaveEntries(f.diary, context, { .systemPrompt = "тест" }, tail));
+      util::await_synchronously(util::diarySaveEntries(f.diary, context, { .systemPrompt = "тест" }, ASet<std::int64_t> {}, tail));
     EXPECT_EQ(entries.size(), 0);   // the piece was a page, not an entry
     bool wroteStranger = false;
     for (const auto& page : f.diary.pages().list()) {
@@ -710,7 +710,7 @@ TEST(PageLifecycleUnit, WithoutAListThePromptIsUnchanged) {
     IOpenAIChat::Session context;
     context << IOpenAIChat::Message { .role = IOpenAIChat::Message::Role::USER,
                                       .content = "<message chat_id=\"1\">привет</message>" };
-    util::await_synchronously(util::diarySaveEntries(f.diary, context, { .systemPrompt = "тест" }));
+    util::await_synchronously(util::diarySaveEntries(f.diary, context, { .systemPrompt = "тест" }, ASet<std::int64_t> {}));
 
     // the last user message is exactly the diary-save prompt
     ASSERT_EQ(f.chatContexts.size(), 1);

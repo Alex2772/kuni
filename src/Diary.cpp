@@ -129,7 +129,7 @@ AOptional<AString> timestampFromId(AStringView id) {
  * @brief Whether the string is a legacy entry id: non-empty and all digits.
  * @details
  * Most legacy ids are unix seconds (up to 11 digits, what {@link timestampFromId} accepts), but a few are longer
- * (13 digits: a millisecond timestamp or a Telegram message id). They are legacy all the same: a new-format name
+ * (13 digits: some millisecond timestamp). They are legacy all the same: a new-format name
  * starts with a `YYYY-MM-DD HH-MM-SS` timestamp or a title, so no all-digit stem can belong to a new-format note.
  */
 bool isAllDigits(AStringView s) {

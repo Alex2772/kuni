@@ -26,7 +26,7 @@ OpenAITools::Tool tools::pageFind(Diary& diary) {
             {
                 .properties =
                     {
-                        {"query", {.type = "string", .description = "The name or a part of it, or a numeric Telegram id, e.g. \"Лиса\" or \"123456789\"."}},
+                        {"query", {.type = "string", .description = "The name or a part of it, or the numeric key of a page, e.g. \"Лиса\" or \"123456789\"."}},
                     },
                 .required = {"query"},
             },
@@ -35,7 +35,7 @@ OpenAITools::Tool tools::pageFind(Diary& diary) {
             const auto query = AString(
                 AStringView(ctx.args["query"].asStringOpt().valueOrException("query string is required")).trim());
             if (query.empty()) {
-                co_return "Pass a part of a page title or alias, or a numeric Telegram id.";
+                co_return "Pass a part of a page title or alias, or the numeric key of a page.";
             }
             const auto all = diary.pages().list();
             if (all.empty()) {
@@ -48,8 +48,8 @@ OpenAITools::Tool tools::pageFind(Diary& diary) {
             AVector<const Pages::Page*> matches;
             for (const auto& page : all) {
                 bool match = page_tools::matchesByQuery(page, query);
-                if (!match && numericQuery && page.id) {
-                    match = AString::number(*page.id).contains(query);
+                if (!match && numericQuery && page.id()) {
+                    match = AString::number(*page.id()).contains(query);
                 }
                 if (match) {
                     matches << &page;

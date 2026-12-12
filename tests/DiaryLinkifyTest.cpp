@@ -44,8 +44,8 @@ struct Fixture {
     Fixture() {
         pages.save(Pages::Page {
           .title = "Лиса",
-          .id = 123456789,
           .aliases = AStringVector { "Пётр Смирнов", "Хвостачка" },
+          .properties = { Pages::Property { .key = "id", .value = "123456789" } },
           .note = "соседка сверху",
         });
         pages.save(Pages::Page {

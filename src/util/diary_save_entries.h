@@ -14,42 +14,6 @@
 namespace util {
 
 /**
- * @brief Numeric Telegram ids that occur in the context being dumped.
- * @details
- * Collects the `sender_id="N"`, `chat_id="N"` and `user_id="N"` attributes of the message texts. The `Users:` lines
- * of dump pieces are validated against this set: identity is the numeric id, so an entry may only be attached to a
- * person or a chat that is actually present in the dumped conversation.
- */
-inline ASet<std::int64_t> collectContextIds(const IOpenAIChat::Session& context) {
-    constexpr std::string_view ATTRIBUTES[] = { R"(sender_id=")", R"(chat_id=")", R"(user_id=")" };
-    ASet<std::int64_t> ids;
-    for (const auto& msg : context) {
-        const auto text = std::string_view(msg.content.bytes());
-        for (const auto& attribute : ATTRIBUTES) {
-            for (auto pos = text.find(attribute); pos != std::string_view::npos;
-                 pos = text.find(attribute, pos + attribute.size())) {
-                auto number = text.substr(pos + attribute.size());
-                const bool negative = number.starts_with('-');
-                if (negative) {
-                    number.remove_prefix(1);
-                }
-                std::size_t digits = 0;
-                while (digits < number.size() && number[digits] >= '0' && number[digits] <= '9') {
-                    ++digits;
-                }
-                if (digits == 0) {
-                    continue;
-                }
-                if (auto id = AString(number.substr(0, digits)).toLong()) {
-                    ids << (negative ? -*id : *id);
-                }
-            }
-        }
-    }
-    return ids;
-}
-
-/**
  * @brief A dump piece after processing of its `Users:` line.
  */
 struct UsersLine {
@@ -72,10 +36,11 @@ struct UsersLine {
 /**
  * @brief Extracts the `Users:` line of a dump piece, validating the ids against the dumped context.
  * @details
- * A `Users:` line near the top of a piece attaches the entry to pages of people or chats: numeric Telegram ids,
- * comma-separated. Every id is validated against `contextIds` — the others are dropped with a log — and the line is
- * removed from the body; the survivors are stored as the entry's `users` frontmatter list. A piece without a
- * `Users:` line is returned unchanged.
+ * A `Users:` line near the top of a piece lists the numeric keys of the pages the entry belongs to — an entry
+ * that lists a page's key is attached to it. Every id is validated against `contextIds`, the plain set of
+ * numbers the application collected from the dumped context; the others are dropped with a log, and the line
+ * is removed from the body. The survivors are stored as the entry's `users` frontmatter list. A piece without
+ * a `Users:` line is returned unchanged. The save path never learns where the numbers come from.
  */
 inline UsersLine extractUsersLine(AStringView piece, const ASet<std::int64_t>& contextIds) {
     auto lines = piece.split('\n');
@@ -161,7 +126,7 @@ inline int countEntryLinks(Diary& diary, AStringView note) {
 inline bool pageExists(Diary& diary, const Pages::Page& page) {
     for (const auto& existing : diary.pages().list()) {
         const bool sameTitle = existing.title == page.title;
-        const bool sameId = page.id && existing.id == *page.id;
+        const bool sameId = page.id() && existing.id() == *page.id();
         if (sameTitle || sameId) {
             return true;
         }
@@ -305,6 +270,9 @@ diarySaveEntries(Diary& diary, AString llmSummartization, ASet<std::int64_t> con
  * @param diary       The diary to save entries to.
  * @param context     The conversation context. The DIARY_PROMPT USER message is appended to it in-place.
  * @param chatParams  Chat parameters (system prompt, etc.). Tools should NOT be included.
+ * @param contextIds  The numeric ids that occur in the dumped context, collected by the application
+ *                    (`llmui::collectContextIds`). The save path validates the `Users:` line against them
+ *                    and knows nothing about where the numbers come from.
  * @param tail        The page list the nightly pass left for her (`page_lifecycle::takeDumpTail`): rendered
  *                    through `prompts/page_lists.md` and appended to the tail of the dump prompt — the only
  *                    place new information may go mid-session. Empty when there is no list, and the prompt is
@@ -315,10 +283,7 @@ diarySaveEntries(Diary& diary, AString llmSummartization, ASet<std::int64_t> con
  */
 inline AFuture<AVector<Diary::EntryEx>>
 diarySaveEntries(Diary& diary, IOpenAIChat::Session context, IOpenAIChat::Params chatParams,
-                 const page_lifecycle::DumpTail& tail = {}) {
-    // collected before the model's own answer is appended to the context: the answer may echo the message
-    // attributes, and an id the model writes itself must not validate itself.
-    const auto contextIds = collectContextIds(context);
+                 ASet<std::int64_t> contextIds, const page_lifecycle::DumpTail& tail = {}) {
     AString prompt = prompts().diarySave;
     if (!tail.prompt.empty()) {
         prompt += "\n\n" + tail.prompt;
@@ -339,11 +304,11 @@ naxyi:
         goto naxyi;
     }
     context << botAnswer.choices.at(0).message;
-    co_return co_await diarySaveEntries(diary, botAnswer.choices.at(0).message.content, contextIds, tail);
+    co_return co_await diarySaveEntries(diary, botAnswer.choices.at(0).message.content, std::move(contextIds), tail);
 }
 
 /**
- * @brief Overload without a context: the `Users:` ids cannot be validated (there is no dumped context to check them
+ * @brief Overload without a context: the `Users:` ids cannot be validated (there is no set of ids to check them
  * against), so they are all dropped and the entries stay attachable by mentioning a page title or alias.
  */
 inline AFuture<AVector<Diary::EntryEx>> diarySaveEntries(Diary& diary, AString llmSummartization) {

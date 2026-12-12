@@ -128,9 +128,11 @@ public:
         AStringVector extraFrontmatter;
 
         /**
-         * @brief Numeric Telegram ids (of people or chats) this entry belongs to, as declared by the `Users:` line of
-         * the dump piece and validated against the ids that actually occur in the dumped context. Empty for old
-         * entries; those are attached to pages by mentioning a page title or alias instead.
+         * @brief Numeric keys of the pages this entry belongs to: Kuni declares them with the `Users:` line of the
+         * dump piece (an entry that lists a page's key is attached to it), and the application validates them
+         * against the ids that occur in the dumped context. The diary stores, matches and prints the numbers;
+         * what they denote is not the diary's business. Empty for old entries; those are attached to pages by
+         * mentioning a page title or alias instead.
          */
         AVector<std::int64_t> users;
 
@@ -327,8 +329,8 @@ public:
     static void ensureObsidianFriendly(const APath& diaryDir);
 
     /**
-     * @brief Pages ("cards" of people, chats and topics): Kuni's working notes stored in the `<diaryDir>/pages`
-     *        subfolder of the vault. Unlike entries, pages are replaced on write and never embedded.
+     * @brief Pages ("cards"): Kuni's working notes stored in the `<diaryDir>/pages` subfolder of the vault.
+     *        Unlike entries, pages are replaced on write and never embedded.
      */
     [[nodiscard]] Pages& pages() noexcept { return mPages; }
 
