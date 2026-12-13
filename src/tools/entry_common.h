@@ -30,6 +30,55 @@ inline std::size_t codepointLength(AStringView text) {
 }
 
 /**
+ * @brief A letter or a digit of any script; the neighbours of a match decide whether the match sits inside a
+ *        longer word. A non-ASCII codepoint counts as a word character unless it lives in a punctuation or
+ *        symbol block: Cyrillic, Greek, Latin extended, CJK and the rest of the letter blocks are word
+ *        characters, the dash-ellipsis-quote and emoji blocks are not.
+ */
+constexpr bool isWordCodepoint(char32_t cp) noexcept {
+    if ((cp >= '0' && cp <= '9') || (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z')) {
+        return true;
+    }
+    if (cp < 0x80) {
+        return false;   // the rest of ASCII: a space, punctuation, the link's brackets
+    }
+    if (cp >= 0x2000 && cp <= 0x206F) {
+        return false;   // general punctuation: dash, ellipsis, guillemets, quotes
+    }
+    if (cp >= 0x20A0 && cp <= 0x20CF) {
+        return false;   // currency symbols
+    }
+    if (cp >= 0x2100 && cp <= 0x2BFF) {
+        return false;   // letterlike symbols, arrows, math and misc symbols
+    }
+    if (cp >= 0x2E00 && cp <= 0x2E7F) {
+        return false;   // supplemental punctuation
+    }
+    if (cp >= 0x3000 && cp <= 0x303F) {
+        return false;   // CJK punctuation
+    }
+    if (cp >= 0xFE00 && cp <= 0xFE0F) {
+        return false;   // variation selectors
+    }
+    if (cp >= 0x1F000) {
+        return false;   // emoji and symbols
+    }
+    return true;
+}
+
+/**
+ * @brief A letter of any script; a digit is not a letter. An alphabetic term may be bolded as a prefix of a
+ *        longer word, a term carrying a digit or another non-letter only as a whole word.
+ */
+constexpr bool isLetterCodepoint(char32_t cp) noexcept {
+    if ((cp >= '0' && cp <= '9') || (cp >= 0x660 && cp <= 0x669) || (cp >= 0x966 && cp <= 0x96F) ||
+        (cp >= 0xFF10 && cp <= 0xFF19)) {
+        return false;   // ASCII, Arabic-Indic, Devanagari and fullwidth digits
+    }
+    return isWordCodepoint(cp);
+}
+
+/**
  * @brief The inbound link count of a note: how many distinct notes link to it, summed over the note's names from
  *       the all-notes link index ({@link Diary::noteLinkCounts}).
  * @details

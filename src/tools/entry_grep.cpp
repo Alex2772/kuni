@@ -135,39 +135,119 @@ AString snippetFragments(AStringView line, const AVector<int>& lineTerms, const 
 }
 
 /**
- * @brief A letter or a digit of any script; the neighbours of a match decide whether the match sits inside a
- *        longer word. A non-ASCII codepoint counts as a word character unless it lives in a punctuation or
- *        symbol block (a link's bracket is covered by the ASCII arm: it never enters here as a word character).
+ * @brief One term of the query with the spellings it may match in a note.
+ * @details
+ * A run of separators in the term (a space, -, _ or .) matches a space, a hyphen, an underscore, a dot or
+ * nothing in the note: the way a question spells a name is not always the way the notes spell it - a hyphen
+ * in the question, a space in the notes. The expansion is bounded: of the runs only the first two are flexible,
+ * the rest stay as written, so a term cannot turn into an unbounded set of spellings. Every spelling has its
+ * own byte length and is matched in the folded text, whose byte offsets are the source's: the passages and the
+ * bolding wrap the spelling the note actually uses.
  */
-constexpr bool isWordCodepoint(char32_t cp) noexcept {
-    if ((cp >= '0' && cp <= '9') || (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z')) {
-        return true;
+struct TermVariants {
+    AString term;                 ///< the folded term as written; the key of the df and the snippet maps
+    AVector<AString> spellings;   ///< the variants, the term as written included
+    bool alphabetic = false;      ///< the term is letters only: a prefix of a longer word may be bolded
+};
+
+/**
+ * @brief The spellings of a term: the cartesian product of the first two separator runs expanded over
+ *        `{space, -, _, ., nothing, as written}` and the remaining runs as written.
+ */
+TermVariants makeTermVariants(const AString& foldedTerm) {
+    auto isSeparator = [](char c) { return c == ' ' || c == '-' || c == '_' || c == '.'; };
+    bool alphabetic = !foldedTerm.empty();
+    for (AChar c : AUtf8View(foldedTerm.bytes())) {
+        if (!entry_tools::isLetterCodepoint(c.codepoint())) {
+            alphabetic = false;
+        }
     }
-    if (cp < 0x80) {
-        return false;   // the rest of ASCII: a space, punctuation, the link's brackets
+    // the term cut into segments: literals and separator runs, starting and ending with a literal
+    AVector<AString> segments;
+    AVector<std::size_t> runSegments;
+    std::size_t i = 0;
+    AString literal;
+    while (i < foldedTerm.size()) {
+        if (isSeparator(foldedTerm[i])) {
+            segments << literal;
+            literal.clear();
+            const auto runStart = i;
+            while (i < foldedTerm.size() && isSeparator(foldedTerm[i])) {
+                ++i;
+            }
+            segments << AString(AStringView(foldedTerm).substr(runStart, i - runStart));
+            runSegments << segments.size() - 1;
+        } else {
+            literal += foldedTerm[i];
+            ++i;
+        }
     }
-    if (cp >= 0x2000 && cp <= 0x206F) {
-        return false;   // general punctuation: dash, ellipsis, guillemets, quotes
+    segments << literal;
+    // the options of each run segment: the first two runs expand, the rest stay as written
+    AVector<AVector<AString>> options;
+    int expanded = 0;
+    for (std::size_t k = 0; k < runSegments.size(); ++k) {
+        const auto& run = segments[std::size_t(runSegments[k])];
+        if (expanded < 2) {
+            ++expanded;
+            options << AVector<AString> { " ", "-", "_", ".", "", run };
+        } else {
+            options << AVector<AString> { run };
+        }
     }
-    if (cp >= 0x20A0 && cp <= 0x20CF) {
-        return false;   // currency symbols
+    AVector<AString> spellings { AString {} };
+    std::size_t runSeen = 0;
+    for (std::size_t k = 0; k < segments.size(); ++k) {
+        AVector<AString> next;
+        if (runSeen < runSegments.size() && runSegments[runSeen] == k) {
+            for (const auto& spelling : spellings) {
+                for (const auto& option : options[runSeen]) {
+                    next << spelling + option;
+                }
+            }
+            ++runSeen;
+        } else {
+            for (const auto& spelling : spellings) {
+                next << spelling + segments[k];
+            }
+        }
+        spellings = std::move(next);
     }
-    if (cp >= 0x2100 && cp <= 0x2BFF) {
-        return false;   // letterlike symbols, arrows, math and misc symbols
+    return TermVariants { .term = foldedTerm, .spellings = std::move(spellings), .alphabetic = alphabetic };
+}
+
+/// The first position of any spelling of the term in the folded text, npos when none.
+std::size_t findVariant(AStringView folded, const TermVariants& term) {
+    for (const auto& spelling : term.spellings) {
+        if (spelling.empty()) {
+            continue;
+        }
+        const auto pos = folded.find(spelling);
+        if (pos != AString::NPOS) {
+            return pos;
+        }
     }
-    if (cp >= 0x2E00 && cp <= 0x2E7F) {
-        return false;   // supplemental punctuation
+    return AString::NPOS;
+}
+
+/// True when any spelling of the term occurs in the folded text.
+bool containsVariant(AStringView folded, const TermVariants& term) {
+    return findVariant(folded, term) != AString::NPOS;
+}
+
+/// The occurrences of the term over its spellings, counted at distinct positions so two spellings of one run
+/// do not inflate the count.
+int countVariantOccurrences(AStringView folded, const TermVariants& term) {
+    ASet<std::size_t> positions;
+    for (const auto& spelling : term.spellings) {
+        if (spelling.empty()) {
+            continue;
+        }
+        for (auto pos = folded.find(spelling); pos != AString::NPOS; pos = folded.find(spelling, pos + spelling.size())) {
+            positions << pos;
+        }
     }
-    if (cp >= 0x3000 && cp <= 0x303F) {
-        return false;   // CJK punctuation
-    }
-    if (cp >= 0xFE00 && cp <= 0xFE0F) {
-        return false;   // variation selectors
-    }
-    if (cp >= 0x1F000) {
-        return false;   // emoji and symbols
-    }
-    return true;   // Cyrillic, Greek, Latin extended, CJK, Hangul and the rest of the letter blocks
+    return int(positions.size());
 }
 
 char32_t prevCodepoint(AStringView bytes, std::size_t bytePos) noexcept {
@@ -195,62 +275,45 @@ char32_t nextCodepoint(AStringView bytes, std::size_t bytePos) noexcept {
 }
 
 /**
- * @brief A letter of any script; a digit is not a letter. An alphabetic term may be bolded as a prefix of a
- *        longer word, a term carrying a digit or another non-letter only as a whole word.
- */
-constexpr bool isLetterCodepoint(char32_t cp) noexcept {
-    if ((cp >= '0' && cp <= '9') || (cp >= 0x660 && cp <= 0x669) || (cp >= 0x966 && cp <= 0x96F) ||
-        (cp >= 0xFF10 && cp <= 0xFF19)) {
-        return false;   // ASCII, Arabic-Indic, Devanagari and fullwidth digits
-    }
-    return isWordCodepoint(cp);
-}
-
-bool isAlphabeticTerm(const AString& term) noexcept {
-    if (term.empty()) {
-        return false;
-    }
-    for (AChar c : AUtf8View(term.bytes())) {
-        if (!isLetterCodepoint(c.codepoint())) {
-            return false;
-        }
-    }
-    return true;
-}
-
-/**
  * @brief The bolding rule: the match must begin at a word boundary - a suffix or an infix is never bolded - and
  *        it may end inside a longer word only when the term is letters only: an alphabetic term bolds as a
  *        prefix (a query word is usually a stem), a term carrying a digit or another non-letter bolds only as a
  *        whole word. The edges of the searched text count as boundaries.
  */
-bool boldableOccurrence(AStringView bytes, std::size_t bytePos, std::size_t byteLen, const AString& term) noexcept {
-    if (isWordCodepoint(prevCodepoint(bytes, bytePos))) {
+bool boldableOccurrence(AStringView bytes, std::size_t bytePos, std::size_t byteLen, const TermVariants& term) noexcept {
+    if (entry_tools::isWordCodepoint(prevCodepoint(bytes, bytePos))) {
         return false;
     }
-    return !isWordCodepoint(nextCodepoint(bytes, bytePos + byteLen)) || isAlphabeticTerm(term);
+    return !entry_tools::isWordCodepoint(nextCodepoint(bytes, bytePos + byteLen)) || term.alphabetic;
 }
 
 /**
  * @brief True when the text holds the term at least once at a boldable position; the folded byte offsets of
  *        {@link util::foldCase} match the source, so the neighbours are checked on the source itself.
  */
-bool hasBoldableOccurrence(AStringView text, const AString& term) {
+bool hasBoldableOccurrence(AStringView text, const TermVariants& term) {
     const auto folded = entry_tools::foldCase(text);
-    for (auto pos = folded.find(term); pos != AString::NPOS; pos = folded.find(term, pos + term.size())) {
-        if (boldableOccurrence(text.bytes(), pos, term.size(), term)) {
-            return true;
+    for (const auto& spelling : term.spellings) {
+        if (spelling.empty()) {
+            continue;
+        }
+        for (auto pos = folded.find(spelling); pos != AString::NPOS;
+             pos = folded.find(spelling, pos + spelling.size())) {
+            if (boldableOccurrence(text.bytes(), pos, spelling.size(), term)) {
+                return true;
+            }
         }
     }
     return false;
 }
 
 /**
- * @brief Wraps every occurrence of every term in a plain (link-free) text: `**term**` in the spelling the text
- *        uses; at one position the longest term wins. A match that begins inside a longer word is passed over:
+ * @brief Wraps every occurrence of every term in a plain (link-free) text: `**term**` in the spelling the note
+ *        uses (any spelling the term may match); at one position the longest match wins. A match that begins
+ *        inside a longer word is passed over:
  *        it makes the note a hit, but the emphasis goes to matches that begin at a word boundary.
  */
-AString boldPlain(AStringView text, const AVector<AString>& terms) {
+AString boldPlain(AStringView text, const AVector<TermVariants>& terms) {
     AString result;
     std::size_t start = 0;
     const auto bytes = text.bytes();
@@ -259,18 +322,27 @@ AString boldPlain(AStringView text, const AVector<AString>& terms) {
         std::size_t bestPos = AString::NPOS;
         std::size_t bestLen = 0;
         for (const auto& term : terms) {
-            if (term.empty()) {
-                continue;
+            std::size_t termPos = AString::NPOS;
+            std::size_t termLen = 0;
+            for (const auto& spelling : term.spellings) {
+                if (spelling.empty()) {
+                    continue;
+                }
+                for (auto pos = folded.find(spelling); pos != AString::NPOS;
+                     pos = folded.find(spelling, pos + spelling.size())) {
+                    if (!boldableOccurrence(bytes, start + pos, spelling.size(), term)) {
+                        continue;   // begins inside a longer word: visible as is, not bolded
+                    }
+                    if (pos < termPos || (pos == termPos && spelling.size() > termLen)) {
+                        termPos = pos;
+                        termLen = spelling.size();
+                    }
+                    break;   // this spelling's earliest boldable occurrence is its candidate
+                }
             }
-            for (auto pos = folded.find(term); pos != AString::NPOS; pos = folded.find(term, pos + term.size())) {
-                if (!boldableOccurrence(bytes, start + pos, term.size(), term)) {
-                    continue;   // begins inside a longer word: visible as is, not bolded
-                }
-                if (pos < bestPos || (pos == bestPos && term.size() > bestLen)) {
-                    bestPos = pos;
-                    bestLen = term.size();
-                }
-                break;   // this term's earliest boldable occurrence is its candidate
+            if (termPos < bestPos || (termPos == bestPos && termLen > bestLen)) {
+                bestPos = termPos;
+                bestLen = termLen;
             }
         }
         if (bestPos == AString::NPOS) {
@@ -289,28 +361,29 @@ AString boldPlain(AStringView text, const AVector<AString>& terms) {
 /**
  * @brief Bolds a `[[…]]` segment: a term that is the target, or part of it, bolds the whole link
  *        (`**[[target]]**`, `**[[target|alias]]**`); a term inside the visible alias of `[[target|alias]]` bolds
- *        the alias only, `[[target|**alias**]]`. The bolding rule of the plain text applies: the link's brackets
- *        are boundaries, so a match that begins at the target's or the alias's edge qualifies.
+ *        the alias only, `[[target|**alias**]]`. The bolding rule of the plain text applies to any spelling the
+ *        term may match: the link's brackets are boundaries, so a match that begins at the target's or the
+ *        alias's edge qualifies.
  */
-AString boldLink(AStringView inner, const AVector<AString>& terms) {
+AString boldLink(AStringView inner, const AVector<TermVariants>& terms) {
     const auto bar = inner.find('|');
     if (bar != std::string_view::npos) {
         const auto target = inner.substr(0, bar);
         for (const auto& term : terms) {
-            if (!term.empty() && hasBoldableOccurrence(target, term)) {
+            if (hasBoldableOccurrence(target, term)) {
                 return "**[[" + AString(inner) + "]]**";
             }
         }
         const auto alias = inner.substr(bar + 1);
         for (const auto& term : terms) {
-            if (!term.empty() && hasBoldableOccurrence(alias, term)) {
+            if (hasBoldableOccurrence(alias, term)) {
                 return "[[" + AString(target) + "|**" + AString(alias) + "**]]";
             }
         }
         return "[[" + AString(inner) + "]]";
     }
     for (const auto& term : terms) {
-        if (!term.empty() && hasBoldableOccurrence(inner, term)) {
+        if (hasBoldableOccurrence(inner, term)) {
             return "**[[" + AString(inner) + "]]**";
         }
     }
@@ -322,7 +395,7 @@ AString boldLink(AStringView inner, const AVector<AString>& terms) {
  *        link rules. The heading is never bolded - it never goes through here. A passage line that is bold as a
  *        whole in the source already starts and ends with `**`: a bold inside would nest, so it is printed as is.
  */
-AString boldPassage(AStringView passage, const AVector<AString>& terms) {
+AString boldPassage(AStringView passage, const AVector<TermVariants>& terms) {
     if (passage.startsWith("**") && passage.endsWith("**") && passage.size() >= 4) {
         return AString(passage);
     }
@@ -516,6 +589,12 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
             for (const auto& term : foldedAnyOf) {
                 pushTerm(term);
             }
+            // each term carries the spellings it may match in a note (a separator run of the term matches any
+            // separator or nothing): presence, the snippets, tf and the bolding all work per spelling
+            AVector<TermVariants> queryTerms;
+            for (const auto& term : foldedTerms) {
+                queryTerms << makeTermVariants(term);
+            }
 
             // the search-engine ranking: the index counts, per folded link target, how many distinct notes link
             // with it; a note's inbound count is the sum over its own names (see entry_tools::inboundLinkCount)
@@ -548,6 +627,7 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
                 AVector<LinePiece> lines;
 
                 AVector<AString> matchedTerms;
+                AVector<TermVariants> matchedVariants;
                 AVector<int> tf;
                 AVector<int> nameHit;
                 int coLines = 0;
@@ -563,13 +643,15 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
 
                 // one pass over the query's terms: presence decides candidacy and fills df
                 AVector<AString> matchedTerms;
-                for (const auto& term : foldedTerms) {
-                    if (term.empty()) {
+                AVector<TermVariants> matchedVariants;
+                for (const auto& term : queryTerms) {
+                    if (term.term.empty()) {
                         continue;
                     }
-                    if (foldedBody.contains(term)) {
-                        ++termDf[term];
-                        matchedTerms << term;
+                    if (containsVariant(foldedBody, term)) {
+                        ++termDf[term.term];
+                        matchedTerms << term.term;
+                        matchedVariants.push_back(term);
                     }
                 }
                 const auto isMatched = [&](AStringView term) {
@@ -589,6 +671,7 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
                 candidate.links = links;
                 candidate.len = int(foldedBody.size());
                 candidate.matchedTerms = std::move(matchedTerms);
+                candidate.matchedVariants = std::move(matchedVariants);
 
                 // tf, nameHit and the snippet's line pieces in one pass over the candidate's lines; coLines is
                 // the number of lines that carry every matched term of the query
@@ -603,9 +686,9 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
                     piece.start = int(lineStart);
                     piece.len = int(lineLen);
                     bool every = true;
-                    for (std::size_t ti = 0; ti < candidate.matchedTerms.size(); ++ti) {
-                        if (foldedBytes.substr(lineStart, lineLen).find(candidate.matchedTerms[ti]) !=
-                            std::string_view::npos) {
+                    for (std::size_t ti = 0; ti < candidate.matchedVariants.size(); ++ti) {
+                        if (findVariant(AStringView(foldedBytes.substr(lineStart, lineLen)),
+                                        candidate.matchedVariants[ti]) != std::string_view::npos) {
                             piece.terms << int(ti);
                         } else {
                             every = false;
@@ -625,14 +708,9 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
                     lineStart = nl + 1;
                 }
 
-                for (const auto& term : candidate.matchedTerms) {
-                    int occurrences = 0;
-                    for (auto pos = foldedBody.find(term); pos != AString::NPOS;
-                         pos = foldedBody.find(term, pos + term.size())) {
-                        ++occurrences;
-                    }
-                    candidate.tf << occurrences;
-                    candidate.nameHit << (foldedNameText.contains(term) ? 1 : 0);
+                for (const auto& term : candidate.matchedVariants) {
+                    candidate.tf << countVariantOccurrences(foldedBody, term);
+                    candidate.nameHit << (containsVariant(foldedNameText, term) ? 1 : 0);
                 }
                 candidates.push_back(std::move(candidate));
             };
@@ -802,7 +880,7 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
                     // searched notes picks the order), at most three fragments per line
                     out += boldPassage(snippetFragments(hit.lines[std::size_t(li)].text,
                                                         hit.lines[std::size_t(li)].terms, hit.matchedTerms, termDf),
-                                       hit.matchedTerms);
+                                       hit.matchedVariants);
                 }
                 out += "\n\n";
             }

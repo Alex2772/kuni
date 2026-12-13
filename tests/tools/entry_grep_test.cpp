@@ -970,16 +970,16 @@ TEST(EntryGrepTest, NavigationalPageFirstByAliasAndCompact) {
     EXPECT_TRUE(byAlias.contains("notes_matched=\"1\"")) << "result = " << byAlias;
     EXPECT_TRUE(byAlias.contains("shown=\"2\"")) << "result = " << byAlias;
 
-    // by the compact comparison: the run-together spelling names the page, its text matches nothing and no entry
-    // carries it either - the page is the only hit
+    // by the compact comparison: the run-together spelling names the page; the entry that spells the name with a
+    // space matches through the flexible separators, the page still comes first
     auto compact = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
                                                                               {"pattern", AJson()},
                                                                               {"any_of", AJson::Array { "ЛИСА-ХИТРЮГА" }},
                                                                               {"max_results", AJson()},
                                                                             })));
     EXPECT_TRUE(compact.contains("## [[Лиса Хитрюга]]")) << "result = " << compact;
-    EXPECT_TRUE(compact.contains("notes_matched=\"0\"")) << "result = " << compact;
-    EXPECT_TRUE(compact.contains("shown=\"1\"")) << "result = " << compact;
+    EXPECT_TRUE(compact.contains("notes_matched=\"2\" shown=\"2\"")) << "result = " << compact;
+    EXPECT_LT(compact.find("## [[Лиса Хитрюга]]"), compact.find("## [[1100]]")) << "result = " << compact;
     EXPECT_FALSE(compact.contains("## [[1000]]")) << "result = " << compact;
 }
 
@@ -1064,6 +1064,235 @@ TEST(EntryGrepTest, NavigationalPassageIsExactFirstLine) {
                                                                           })));
     ASSERT_NE(result.find("## [[Лиса]]"), AString::NPOS) << "result = " << result;
     EXPECT_NE(result.find(firstLine), AString::NPOS) << "result = " << result;
+}
+
+// The six listing defects of the reference runs, as tests. Fictional cast only.
+
+// D1: a run of separators in a term (a space, -, _, .) matches a space, a hyphen, an underscore, a dot or
+// nothing in the note: the way the question spells a name is not the way the notes spell it.
+TEST(EntryGrepTest, SeparatorRunInTermMatchesAnySeparator) {
+    auto openAI = _new<OpenAIMock>();
+    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+
+    saveEntry(diary, "1000", "Встреча с Лиса Хитрюга состоялась.");
+    saveEntry(diary, "1100", "Чат лиса_хитрюга шумел.");
+    saveEntry(diary, "1200", "Письмо лиса.хитрюга ушло.");
+    saveEntry(diary, "1300", "Слово лисахитрюга без черточки.");
+    saveEntry(diary, "1400", "Ничего похожего тут нет.");
+
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+
+    auto tool = tools::entryGrep(diary);
+    OpenAITools tools {};
+
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
+                                                                            {"pattern", AJson()},
+                                                                            {"all_of", AJson::Array { "лиса-хитрюга" }},
+                                                                            {"max_results", AJson()},
+                                                                          })));
+
+    EXPECT_TRUE(result.contains("notes_matched=\"4\"")) << "result = " << result;
+    ASSERT_NE(result.find("## [[1000]]"), AString::NPOS) << "result = " << result;
+    // the passage bolds the spelling the note uses, not the term as written
+    EXPECT_TRUE(result.contains("**Лиса Хитрюга**")) << "result = " << result;
+    EXPECT_TRUE(result.contains("**лиса_хитрюга**")) << "result = " << result;
+    EXPECT_TRUE(result.contains("**лиса.хитрюга**")) << "result = " << result;
+    EXPECT_TRUE(result.contains("**лисахитрюга**")) << "result = " << result;
+    EXPECT_FALSE(result.contains("## [[1400]]")) << "result = " << result;
+}
+
+// The expansion is bounded: of a term's separator runs only the first two are flexible, the rest stay as
+// written - a three-run term does not turn into every possible spelling.
+TEST(EntryGrepTest, SeparatorExpansionCappedAtTwoRuns) {
+    auto openAI = _new<OpenAIMock>();
+    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+
+    saveEntry(diary, "1000", "Смена 2026 07 08-09 прошла.");
+    saveEntry(diary, "1100", "Смена 2026-07-08-09 прошла.");
+    saveEntry(diary, "1200", "Смена 2026-07-08 09 прошла.");
+
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+
+    auto tool = tools::entryGrep(diary);
+    OpenAITools tools {};
+
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
+                                                                            {"pattern", AJson()},
+                                                                            {"all_of", AJson::Array { "2026-07-08-09" }},
+                                                                            {"max_results", AJson()},
+                                                                          })));
+
+    EXPECT_TRUE(result.contains("notes_matched=\"2\"")) << "result = " << result;
+    EXPECT_NE(result.find("## [[1000]]"), AString::NPOS) << "result = " << result;
+    EXPECT_NE(result.find("## [[1100]]"), AString::NPOS) << "result = " << result;
+    EXPECT_FALSE(result.contains("## [[1200]]")) << "result = " << result;
+}
+
+// D2: among the lines that carry the terms a content line wins over the title line - the note's own name (a
+// digest's `# title` line included) hides the line that states the fact.
+TEST(EntryGrepTest, ContentLineWinsOverTitleLine) {
+    auto openAI = _new<OpenAIMock>();
+    auto diaryDir = makeDiaryDir("entry_grep_diary");
+    Diary diary({.diaryDir = diaryDir, .openAI = openAI});
+
+    saveEntry(diary, "1000", "**Мефодий и Прохор**\nМефодий и Прохор чинили забор у Лары.");
+    writeDigest(diaryDir, "digest-L1-0009 Мефодий", "Мефодий\n# Мефодий\nМефодий чинил забор с Прохором.\n");
+
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+
+    auto tool = tools::entryGrep(diary);
+    OpenAITools tools {};
+
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
+                                                                            {"pattern", AJson()},
+                                                                            {"all_of", AJson::Array { "мефодий", "прохор" }},
+                                                                            {"max_results", AJson()},
+                                                                          })));
+
+    // the entry: both lines carry both terms, the title line is not the passage
+    EXPECT_TRUE(result.contains("**Мефодий** и **Прохор** чинили забор у Лары.")) << "result = " << result;
+    EXPECT_FALSE(result.contains("\n\n**Мефодий и Прохор**\n\n")) << "result = " << result;
+    // the digest: its bare title and its `# title` line are titles, the content line wins
+    ASSERT_NE(result.find("## [[digest-L1-0009 Мефодий]]"), AString::NPOS) << "result = " << result;
+    EXPECT_TRUE(result.contains("**Мефодий** чинил забор с **Прохор**ом.")) << "result = " << result;
+}
+
+// D3: the navigational page that is not a candidate shows its first line that is not the bare title.
+TEST(EntryGrepTest, NavigationalPageShowsItsFirstContentLine) {
+    auto openAI = _new<OpenAIMock>();
+    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+
+    diary.pages().save(Pages::Page { .title = "Лара Ильина",
+                                     .aliases = AStringVector { "Лисичка" },
+                                     .note = "Лара Ильина\nНастоящий житель леса с камерой." });
+
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+
+    auto tool = tools::entryGrep(diary);
+    OpenAITools tools {};
+
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
+                                                                            {"pattern", AJson()},
+                                                                            {"any_of", AJson::Array { "лисичка" }},
+                                                                            {"max_results", AJson()},
+                                                                          })));
+
+    ASSERT_NE(result.find("## [[Лара Ильина]]"), AString::NPOS) << "result = " << result;
+    EXPECT_TRUE(result.contains("Настоящий житель леса")) << "result = " << result;
+    EXPECT_FALSE(result.contains("## [[Лара Ильина]]\n\nЛара Ильина\n\n")) << "result = " << result;
+}
+
+// D4: the compact form of a name strips every character that is not a letter or a digit, so a handle typed
+// without the @ names its page; two pages that collide resolve by the vault's order, as any duplicate.
+TEST(EntryGrepTest, AliasWithLeadingAtNavigatesWithoutTheAt) {
+    auto openAI = _new<OpenAIMock>();
+    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+
+    diary.pages().save(Pages::Page { .title = "Лара Ильина",
+                                     .aliases = AStringVector { "@lara77" },
+                                     .note = "Настоящий житель леса с камерой." });
+    saveEntry(diary, "1000", "Написала @lara77 вечером.");
+
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+
+    auto tool = tools::entryGrep(diary);
+    OpenAITools tools {};
+
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
+                                                                            {"pattern", AJson()},
+                                                                            {"any_of", AJson::Array { "lara77" }},
+                                                                            {"max_results", AJson()},
+                                                                          })));
+
+    ASSERT_NE(result.find("## [[Лара Ильина]]"), AString::NPOS) << "result = " << result;
+    EXPECT_LT(result.find("## [[Лара Ильина]]"), result.find("## [[1000]]")) << "result = " << result;
+}
+
+// D4, the collision check: two pages whose compact forms are equal keep the deterministic vault order - the
+// first named page is the navigational one, exactly one page is inserted.
+TEST(EntryGrepTest, CompactCollisionResolvesByVaultOrder) {
+    auto openAI = _new<OpenAIMock>();
+    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+
+    diary.pages().save(Pages::Page { .title = "Мефодий", .note = "Настоящий дядя Мефодий." });
+    diary.pages().save(Pages::Page { .title = "Прохор",
+                                     .aliases = AStringVector { "@мефодий" },
+                                     .note = "Настоящий дядя Прохор." });
+
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+
+    auto tool = tools::entryGrep(diary);
+    OpenAITools tools {};
+
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
+                                                                            {"pattern", AJson()},
+                                                                            {"any_of", AJson::Array { "мефодий" }},
+                                                                            {"max_results", AJson()},
+                                                                          })));
+
+    // «Мефодий» comes first in the vault order (the titles are sorted): its page is the navigational one
+    ASSERT_NE(result.find("## [[Мефодий]]"), AString::NPOS) << "result = " << result;
+    EXPECT_TRUE(result.startsWith("<diary_grep")) << "result = " << result;
+    const auto headingEnd = result.find(">\n");
+    ASSERT_NE(headingEnd, AString::NPOS) << "result = " << result;
+    EXPECT_EQ(result.find("## [[Мефодий]]"), headingEnd + 2) << "result = " << result;
+    EXPECT_TRUE(result.contains("notes_matched=\"1\" shown=\"1\"")) << "result = " << result;
+}
+
+// D5: notes_matched and shown count the same population - the navigational page that is not a content match
+// counts in both.
+TEST(EntryGrepTest, NavigationalPageCountedInMatchedAndShown) {
+    auto openAI = _new<OpenAIMock>();
+    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+
+    diary.pages().save(Pages::Page { .title = "Лара Ильина",
+                                     .aliases = AStringVector { "Лисичка" },
+                                     .note = "Настоящий житель леса с камерой." });
+
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+
+    auto tool = tools::entryGrep(diary);
+    OpenAITools tools {};
+
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
+                                                                            {"pattern", AJson()},
+                                                                            {"any_of", AJson::Array { "лисичка" }},
+                                                                            {"max_results", AJson()},
+                                                                          })));
+
+    // one hit is shown, the navigational page, and it counts as matched too
+    EXPECT_TRUE(result.contains("notes_matched=\"1\" shown=\"1\"")) << "result = " << result;
+}
+
+// D6: the no-hit message spells the terms the way the header of a result does, so the model sees they were
+// separate terms, not one phrase.
+TEST(EntryGrepTest, NoHitMessageListsTheTermsLikeTheHeader) {
+    auto openAI = _new<OpenAIMock>();
+    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+
+    saveEntry(diary, "1000", "Мы пошли в парк.");
+
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+
+    auto tool = tools::entryGrep(diary);
+    OpenAITools tools {};
+
+    auto anyOf = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
+                                                                          {"pattern", AJson()},
+                                                                          {"any_of", AJson::Array { "Лара", "Незнакомец" }},
+                                                                          {"max_results", AJson()},
+                                                                        })));
+    EXPECT_TRUE(anyOf.contains("No notes contain any_of=\"Лара, Незнакомец\" terms_total=\"2\".")) << "result = " << anyOf;
+
+    auto allOf = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
+                                                                          {"pattern", AJson()},
+                                                                          {"all_of", AJson::Array { "Лара", "Незнакомец" }},
+                                                                          {"max_results", AJson()},
+                                                                        })));
+    EXPECT_TRUE(allOf.contains("No notes contain all_of=\"Лара, Незнакомец\".")) << "result = " << allOf;
+
+    auto pattern = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"pattern", "музей"} })));
+    EXPECT_TRUE(pattern.contains("No notes contain pattern=\"музей\".")) << "result = " << pattern;
 }
 
 // The snippet is the line the hit was ranked by: the first line that satisfies the query on its own (carries all
