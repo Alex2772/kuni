@@ -579,8 +579,10 @@ inline AVector<LinkifyCandidate> linkifyCandidates(const AVector<Pages::Page>& p
  * spells it, longest candidates first, so a multi-word title wins over a word of it. Nothing inside an existing
  * `[[…]]` is touched, so the links the model wrote itself (including those to notes that have no page yet) stay as
  * they are, and a second run changes nothing: idempotent. A title becomes `[[Title]]`, an alias
- * `[[Title|alias]]`. Links are made for exact forms only (`Пётр` matches, `Петра` does not); the owner decided
- * against a stem rule (2026-12-11).
+ * `[[Title|alias]]`. A name the model wrapped in its speaker style, `[<Name>]`, becomes the link whole — the
+ * model's own brackets are consumed, not left behind as `[[<Name>]]]` (measured: 4751 such stray brackets in the
+ * copy's digest notes alone). Links are made for exact forms only (`Пётр` matches, `Петра` does not); the owner
+ * decided against a stem rule (2026-12-11).
  *
  * // Alex2772 (11 Dec 2026): by default the linking matches titles only. Aliases are for resolving — the links the
  * model writes itself (`normalizeLinks`) and the lookups of `page_find` — not for wrapping: pages carry role words
@@ -621,9 +623,19 @@ inline AString linkifyPageTitles(AStringView note, const AVector<Pages::Page>& p
                 if (end < bytes.size() && isWordCodepoint(decodeCodepoint(bytes, end))) {
                     continue;
                 }
-                result += AString(bytes.substr(copied, pos - copied));
+                // the model's speaker style `[<Name>]`: the whole bracketed form becomes the link, the model's
+                // own brackets are consumed - a title replaced between them would leave a stray closing bracket
+                // behind (`[[<Name>]]]`).
+                auto linkStart = pos;
+                auto linkEnd = end;
+                if (linkStart > 0 && bytes[linkStart - 1] == '[' && linkEnd < bytes.size() && bytes[linkEnd] == ']') {
+                    --linkStart;
+                    ++linkEnd;
+                }
+                result += AString(bytes.substr(copied, linkStart - copied));
                 result += candidate.link;
-                copied = pos = end;
+                copied = linkEnd;
+                pos = linkEnd;
                 matched = true;
                 break;
             }

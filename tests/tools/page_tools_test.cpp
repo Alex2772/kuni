@@ -447,6 +447,31 @@ TEST(LinkifyPageTitlesTest, ExistingLinksUntouched) {
     EXPECT_EQ(text, "[[Лиса]] и [[Лиса|Пётр Смирнов]] и [[2026-04-16 12-00-00 Старая запись]]") << text;
 }
 
+TEST(LinkifyPageTitlesTest, SpeakerStyleBracketsBecomeTheLink) {
+    // the model's speaker style `[Лиса]`: the whole bracketed form becomes the link and the model's own brackets
+    // are consumed - a title replaced between them would leave a stray bracket behind (`[[Лиса]]]`)
+    auto text = page_tools::linkifyPageTitles("[Лиса] принесла посылку.", castOfPages());
+    EXPECT_EQ(text, "[[Лиса]] принесла посылку.") << text;
+    // idempotent: a second run changes nothing, and an existing `[[Лиса]]` stays as it is
+    EXPECT_EQ(page_tools::linkifyPageTitles(text, castOfPages()), text) << text;
+    EXPECT_EQ(page_tools::linkifyPageTitles("[[Лиса]] уже ссылка.", castOfPages()), "[[Лиса]] уже ссылка.");
+}
+
+TEST(LinkifyPageTitlesTest, SpeakerStyleAliasBecomesThePipeLink) {
+    // the alias exactly as the page carries it (the match is exact-spelling); the visible word stays as written
+    AVector<Pages::Page> pages { Pages::Page { .title = "Лиса", .aliases = AStringVector { "лисичка" } } };
+    auto text = page_tools::linkifyPageTitles("[лисичка] рисует акварелью.", pages, true);
+    EXPECT_EQ(text, "[[Лиса|лисичка]] рисует акварелью.") << text;
+    EXPECT_EQ(page_tools::linkifyPageTitles(text, pages, true), text) << text;   // idempotent
+}
+
+TEST(LinkifyPageTitlesTest, SpeakerStyleWithoutTheClosingBracketIsPlain) {
+    // `[Лиса` without the closing bracket right after the title: the bracket is a plain character and the title
+    // still linkifies the plain way
+    auto text = page_tools::linkifyPageTitles("[Лиса пряталась за шкафом.", castOfPages());
+    EXPECT_EQ(text, "[[[Лиса]] пряталась за шкафом.") << text;
+}
+
 TEST(LinkifyPageTitlesTest, Idempotent) {
     const AString once =
       page_tools::linkifyPageTitles("Лиса и Белка Хитрюга снова вместе.", castOfPages());
