@@ -777,9 +777,10 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
                 out += "\n\n";
             }
 
-            // the footer: one line, the same name that stands in the brackets
+            // the footer: one line, the same name that stands in the brackets; the closing tag on its own line,
+            // the way #entry_read ends its result
             out += "open the name in [[]] with #page_read (a page), #digest_read (the name starts with digest-L) "
-                   "or #entry_read (the name starts with a date)";
+                   "or #entry_read (the name starts with a date)\n";
             out += "</diary_grep>";
             co_return out;
         },
