@@ -252,17 +252,32 @@ AStringView stripJsonFences(AStringView raw) {
 }
 
 /**
- * @brief Cuts out the `[...]` array of a model answer.
+ * @brief How many closing brackets back from the end the candidate spans may walk: the real answer needed six
+ *       (two of them inside a string), eight gives headroom.
+ * @details
+ * Alex2772 (13 Dec 2026): the answer that broke the pass closed an object while its inner array was still open,
+ * closed the array after it and left one stray `]` on top — `["…", "…"}] ]`; the widest span never parses, and
+ * neither does any span bounded by a `]` alone: the walk steps over `}` too and closes the array behind a
+ * complete element, so the answer's complete prefix is taken and its broken tail is dropped, not salvaged.
  */
-AOptional<AString> jsonArraySpan(AStringView raw) {
+constexpr std::size_t MAX_JSON_SPAN_BACKSTEPS = 8;
+
+/**
+ * @brief Cuts out a candidate `[...]` array of a model answer: from the first `[` to the `backSteps`-th closing
+ *       bracket (`]` or `}`) from the end.
+ */
+AOptional<AString> jsonArraySpan(AStringView raw, std::size_t backSteps) {
     const auto bytes = stripJsonFences(raw).bytes();
     const auto begin = bytes.find('[');
     if (begin == std::string_view::npos) {
         return std::nullopt;
     }
-    const auto end = bytes.rfind(']');
-    if (end == std::string_view::npos || end <= begin) {
-        return std::nullopt;
+    auto end = bytes.size();
+    for (std::size_t i = 0; i <= backSteps && end > begin; ++i) {
+        end = bytes.find_last_of("]}", end - 1);
+        if (end == std::string_view::npos || end < begin) {
+            return std::nullopt;   // no more brackets to step back to
+        }
     }
     return AString(bytes.substr(begin, end - begin + 1));
 }
@@ -284,20 +299,10 @@ AOptional<AString> jsonObjectSpan(AStringView raw) {
 }
 
 /**
- * @brief Parses the extraction answer: a JSON list of {"name", "also"} objects. A half-garbage answer is retried
- *       whole, not trusted in parts — one broken item invalidates the whole answer, as the experiment did.
+ * @brief Validates the parsed array into entity items: every element must be an object with a non-empty `name`,
+ *       its `also` an array of strings (or null). One broken item invalidates the whole answer.
  */
-AOptional<AVector<EntityItem>> parseEntities(AStringView raw) {
-    auto span = jsonArraySpan(raw);
-    if (!span) {
-        return std::nullopt;
-    }
-    AJson json;
-    try {
-        json = AJson::fromString(*span);
-    } catch (const AException&) {
-        return std::nullopt;
-    }
+AOptional<AVector<EntityItem>> parseEntityArray(const AJson& json) {
     auto array = json.asArrayOpt();
     if (!array) {
         return std::nullopt;
@@ -344,6 +349,43 @@ AOptional<AVector<EntityItem>> parseEntities(AStringView raw) {
         items << std::move(item);
     }
     return items;
+}
+
+/**
+ * @brief Parses the extraction answer: a JSON list of {"name", "also"} objects.
+ * @details
+ * The widest span fails when a closing bracket is stray or misplaced (a real answer closed an object while its
+ * inner array was still open, closed the array after it and left one stray `]` on top): the candidate spans walk
+ * back over the closing brackets, a bounded number of steps, and the first span that parses whole wins. The tail
+ * after the accepted span is dropped, never salvaged — one broken item inside the accepted span still
+ * invalidates the whole answer, as the experiment did. Nothing is asked again either way: the same prompt at
+ * temperature 0 returns the same bytes back.
+ */
+AOptional<AVector<EntityItem>> parseEntities(AStringView raw) {
+    const auto parse = [](AStringView text) -> AOptional<AJson> {
+        try {
+            return AJson::fromString(AString(text));
+        } catch (const AException&) {
+            return std::nullopt;
+        }
+    };
+    for (std::size_t backSteps = 0; backSteps <= MAX_JSON_SPAN_BACKSTEPS; ++backSteps) {
+        auto span = jsonArraySpan(raw, backSteps);
+        if (!span) {
+            return std::nullopt;   // no more brackets to step back to
+        }
+        // the span as it is; when it does not parse, the span may end inside the array (at the `}` of a complete
+        // element): closing it may finish the answer. A span that ends inside a string stays broken (the string
+        // reader runs to the end).
+        auto json = parse(*span);
+        if (!json) {
+            json = parse(*span + "]");
+        }
+        if (json) {
+            return parseEntityArray(*json);
+        }
+    }
+    return std::nullopt;
 }
 
 struct EntryRow {

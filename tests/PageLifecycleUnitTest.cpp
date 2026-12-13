@@ -572,6 +572,26 @@ TEST(PageLifecycleUnit, UnparsableAnswerIsNotRetried) {
     EXPECT_EQ(f.state().entryFailures.begin()->second, 1);
 }
 
+// A real answer closed an object while its inner array was still open, closed the array after it and left one
+// stray `]` on top: the widest span does not parse, and the candidate spans walk back over the closing brackets
+// until one does. The complete prefix is the answer; the broken tail is dropped, not salvaged.
+TEST(PageLifecycleUnit, StrayClosingBracketIsTolerated) {
+    Fixture f("pages_lifecycle_stray_bracket_diary");
+    f.saveEntry(BASE + 0, "Мефодий и Прохор пришли вместе");
+    f.onChat = [](const IOpenAIChat::Params&, const IOpenAIChat::Session&) -> AString {
+        return R"([{"name": "Мефодий", "also": ["@мефодий", "Мефодий"]}, {"name": "Прохор Ильич", "also": ["[[Прохор]]", "@прохор", "Прохор"}] ])";
+    };
+
+    const auto result = f.pass();
+
+    EXPECT_EQ(result.requests, 1);   // parsed whole: no retry, no poison
+    const auto state = f.state();
+    ASSERT_EQ(state.names.size(), 1);   // Мефодий from the complete prefix; the broken tail is dropped
+    EXPECT_TRUE(state.names.contains("мефодий"));
+    EXPECT_TRUE(state.entryFailures.empty());
+    EXPECT_EQ(state.scanned.size(), 1);
+}
+
 // A transport failure is the one case a retry can differ: no answer arrived at all, so the request goes out once
 // more before the entry is written off for this pass.
 TEST(PageLifecycleUnit, TransportFailureIsRetriedOnce) {
