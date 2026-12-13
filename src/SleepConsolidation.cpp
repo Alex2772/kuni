@@ -6,12 +6,21 @@
 
 #include "SleepConsolidation.h"
 
+#include "Diary.h"
+#include "IOpenAIChat.h"
+#include "PageLifecycle.h"
+#include "PyramidBuild.h"
+
 #include <AUI/Logging/ALogger.h>
 #include <AUI/Thread/AThread.h>
 
 static constexpr auto LOG_TAG = "Sleep";
 
 namespace sleep_consolidation {
+
+AFuture<> asyncSleeper(std::chrono::minutes time) {
+    co_await AThread::asyncSleep(time);
+}
 
 AFuture<AString> sleep(SleepParams params, Consolidator consolidator) {
     const auto startedAt = std::chrono::steady_clock::now();
@@ -65,6 +74,52 @@ AFuture<AString> sleep(SleepParams params, Consolidator consolidator) {
       slept.count(), extendedMinutes.count(), outcome.journalOutcome);
     co_return "Success.\n\nYou have been sleeping for {} minutes. Current time: {} UTC"_format(slept.count(),
                                                                                               std::chrono::system_clock::now());
+}
+
+AFuture<Outcome> consolidateDiary(Diary& diary, _<IOpenAIChat> openAI, const maintenance_log::Session& session) {
+    // Alex2772 (13 Dec 2026): the pyramid's diaryDir used to be the literal "data/diary" in App while the page
+    // stages take diary().directory(). AppBase builds the diary at <workingDir>/diary with workingDir "data"
+    // (App::App), so the two spellings are one and the same path - the directory comes from the diary now, to
+    // keep the single source of the path and to let the tests run the night against a scratch diary.
+    const auto diaryDir = diary.directory();
+    try {
+        co_await page_lifecycle::runPass(
+          page_lifecycle::PassOptions { .diaryDir = diaryDir, .openAI = openAI, .session = session }, diary);
+    } catch (const AException& e) {
+        maintenance_log::log(session, "maintenance.error", { .stage = "pages.pass", .what = e.getMessage() });
+    }
+
+    auto options = pyramid::BuildOptions {
+      .diaryDir = diaryDir,
+      .openAI = openAI,
+      .abortAfter = 3,
+      .session = session,
+    };
+    try {
+        const auto result = co_await pyramid::buildIncremental(std::move(options), diary);
+        // Alex2772 (13 Dec 2026): the pyramid wrote digest notes overnight: their links are part of the
+        // all-notes link index the search ranks by, and the index built before the sleep answers for the
+        // pyramid as it was then. The page refresh below drops the index again through every page write.
+        diary.invalidateLinkIndex();
+        // Alex2772 (13 Dec 2026): the refresh runs after the pyramid, over the digests this night wrote; a
+        // refresh that fails does not fail the sleep.
+        try {
+            co_await page_lifecycle::refreshPages(
+              page_lifecycle::RefreshOptions { .diaryDir = diaryDir,
+                                               .apply = true,
+                                               .all = true,
+                                               .session = session },
+              diary);
+        } catch (const AException& e) {
+            maintenance_log::log(session, "maintenance.error",
+                                 { .stage = "pages.refresh", .what = e.getMessage() });
+        }
+        co_return Outcome {
+          .journalOutcome = result.abortedAfterFailures > 0 ? AString("aborted") : AString("done"),
+        };
+    } catch (const AException& e) {
+        co_return Outcome { .journalOutcome = "failed", .error = e.getMessage() };
+    }
 }
 
 }   // namespace sleep_consolidation

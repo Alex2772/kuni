@@ -71,6 +71,7 @@
 #include "tools/group_admin_set_user_tag.h"
 #include "tools/remove_message.h"
 #include "tools/search_photo_in_gallery.h"
+#include "tools/sleep.h"
 
 #include "PyramidBuild.h"
 #include "SleepConsolidation.h"
@@ -240,23 +241,11 @@ public:
             actions.insert(tools::stickers::save(telegram()));
         }
 
-        actions.insertIfNotContains({
-          .name = "sleep",
-          .description = "Use this if you want to sleep. Use after you have wished a good night.",
-          .handler = [this](OpenAITools::Ctx) -> AFuture<AString> {
-              onOffline();
-              const auto duration = std::chrono::minutes(std::uniform_int_distribution(120, 360)(gRandomEngine));
-              ALogger::info(LOG_TAG) << "Deepsleep: " << "{:%R}"_format(duration);
-              co_return co_await sleep_consolidation::sleep(
-                sleep_consolidation::SleepParams {
-                  .duration = duration,
-                  .sleeper = [](std::chrono::minutes time) -> AFuture<> { co_await AThread::asyncSleep(time); },
-                },
-                [this](const maintenance_log::Session& session) -> AFuture<sleep_consolidation::Outcome> {
-                    co_return co_await this->consolidateWhileAsleep(session);
-                });
-          },
-        });
+        actions.insertIfNotContains(tools::sleep(
+          [this] { onOffline(); },
+          [this](const maintenance_log::Session& session) -> AFuture<sleep_consolidation::Outcome> {
+              co_return co_await this->consolidateWhileAsleep(session);
+          }));
 
     }
 
@@ -280,60 +269,12 @@ public:
     }
 
     /**
-     * @brief The work of one sleep, running next to it without a time budget of its own: the stages compose here,
-     *       the outcome tells the sleep how the night ended.
-     * @details
-     * The page pass goes first: the digests written the same night link the pages created that night. It runs to
-     * the end (no time budget; only five failed requests in a row or a per-entry give-up stop it early) and is
-     * journaled through the sleep's session; a pass that stopped on failures does not prevent the pyramid. Then
-     * `pyramid::buildIncremental` over the diary, which stops on three digests failed in a row (an endpoint that
-     * went away must not burn the whole night); whatever it does not finish waits for the next sleep. Last the
-     * harness-owned pages are refreshed over the pyramid the same night wrote: a page whose digests changed is
-     * rebuilt, keeping its file name and frontmatter. No time limit: a sleep that ends early is extended until
-     * this returns (see SleepConsolidation.h).
+     * @brief The work of one sleep, running next to it without a time budget of its own (see
+     *       sleep_consolidation::consolidateDiary, where the stages compose and journal); the outcome tells the
+     *       sleep how the night ended.
      */
     AFuture<sleep_consolidation::Outcome> consolidateWhileAsleep(const maintenance_log::Session& session) {
-        // Alex2772 (11 Dec 2026): the page pass runs before the pyramid, so the digests of the same night link
-        // the pages created that night.
-        try {
-            co_await page_lifecycle::runPass(
-              page_lifecycle::PassOptions { .diaryDir = diary().directory(), .openAI = openAI(), .session = session },
-              diary());
-        } catch (const AException& e) {
-            maintenance_log::log(session, "maintenance.error", { .stage = "pages.pass", .what = e.getMessage() });
-        }
-
-        auto options = pyramid::BuildOptions {
-          .diaryDir = "data/diary",
-          .openAI = openAI(),
-          .abortAfter = 3,
-          .session = session,
-        };
-        try {
-            const auto result = co_await pyramid::buildIncremental(std::move(options), diary());
-            // Alex2772 (13 Dec 2026): the pyramid wrote digest notes overnight: their links are part of the
-            // all-notes link index the search ranks by, and the index built before the sleep answers for the
-            // pyramid as it was then. The page refresh below drops the index again through every page write.
-            diary().invalidateLinkIndex();
-            // Alex2772 (13 Dec 2026): the refresh runs after the pyramid, over the digests this night wrote; a
-            // refresh that fails does not fail the sleep.
-            try {
-                co_await page_lifecycle::refreshPages(
-                  page_lifecycle::RefreshOptions { .diaryDir = diary().directory(),
-                                                   .apply = true,
-                                                   .all = true,
-                                                   .session = session },
-                  diary());
-            } catch (const AException& e) {
-                maintenance_log::log(session, "maintenance.error",
-                                     { .stage = "pages.refresh", .what = e.getMessage() });
-            }
-            co_return sleep_consolidation::Outcome {
-              .journalOutcome = result.abortedAfterFailures > 0 ? AString("aborted") : AString("done"),
-            };
-        } catch (const AException& e) {
-            co_return sleep_consolidation::Outcome { .journalOutcome = "failed", .error = e.getMessage() };
-        }
+        co_return co_await sleep_consolidation::consolidateDiary(diary(), openAI(), session);
     }
 
 

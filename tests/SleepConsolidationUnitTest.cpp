@@ -7,7 +7,12 @@
 
 #include <SleepConsolidation.h>
 
+#include <Diary.h>
+#include <EmbeddingStore.h>
+
+#include "OpenAIMock.h"
 #include "common.h"
+#include "util/await_synchronously.h"
 
 #include <AUI/Thread/AEventLoop.h>
 #include <AUI/Thread/AThread.h>
@@ -242,4 +247,219 @@ TEST(SleepConsolidationTest, ConsolidatorOutcomeIsJournaled) {
     const auto* sessionEnd = findEvent(events, "session.end");
     ASSERT_NE(sessionEnd, nullptr);
     EXPECT_EQ((*sessionEnd)["outcome"].asString(), "aborted");
+}
+
+// ---------------------------------------------------------------- the night's work (consolidateDiary)
+
+namespace {
+
+/**
+ * @brief 2033: every entry id the tests save is newer than any page file the test machine writes right now, so
+ *       the "new for the page" comparison never depends on the wall clock of the runner (the same pin as in
+ *       PageLifecycleUnitTest).
+ */
+constexpr std::int64_t NIGHT_BASE = 2'000'000'000;
+
+bool isExtractionPrompt(const IOpenAIChat::Params& params) { return params.systemPrompt.contains("Выпиши из записи"); }
+
+_<IOpenAIChat::StreamingResponse> makeStreamingResponse(AString content) {
+    auto result = _new<IOpenAIChat::StreamingResponse>();
+    IOpenAIChat::Message message;
+    message.role = IOpenAIChat::Message::Role::ASSISTANT;
+    message.content = std::move(content);
+    IOpenAIChat::Response response;
+    response.choices = { IOpenAIChat::Response::Choice {
+      .index = 0, .message = std::move(message), .finish_reason = "stop" } };
+    result->response.raw = std::move(response);
+    result->completed = AFuture<>::fromValue();
+    return result;
+}
+
+/**
+ * @brief The ids the pyramid builder put into the user message: one per "### источник <id>" header.
+ */
+AStringVector idsFromPrompt(const IOpenAIChat::Session& messages) {
+    constexpr std::string_view SOURCE_HEADER = "### источник ";   // byte length: Cyrillic is two bytes a char
+    AStringVector ids;
+    const auto bytes = messages.last().content.bytes();
+    for (auto pos = bytes.find(SOURCE_HEADER); pos != std::string_view::npos;
+         pos = bytes.find(SOURCE_HEADER, pos + SOURCE_HEADER.size())) {
+        auto id = bytes.substr(pos + SOURCE_HEADER.size());
+        if (auto end = id.find_first_of(" \n("); end != std::string_view::npos) {
+            id = id.substr(0, end);
+        }
+        ids << AString(id);
+    }
+    return ids;
+}
+
+/**
+ * @brief The clean digest answer the mock gives, naming [[Лиса]] so the night's refresh has a digest set that
+ *       changed: the parser keeps a note only with at least two bullets, a lone source gets an extra one.
+ */
+AString nightDigestAnswerFor(const IOpenAIChat::Session& messages) {
+    AString answer = "# Тестовая тема\n";
+    for (const auto& id : idsFromPrompt(messages)) {
+        answer += "- [[Лиса]] источник {} помнится хорошо\n"_format(id);
+    }
+    if (idsFromPrompt(messages).size() < 2) {
+        answer += "- источник {} помнится подробно\n"_format(idsFromPrompt(messages).empty()
+                                                               ? AString("неизвестно")
+                                                               : idsFromPrompt(messages).first());
+    }
+    return answer;
+}
+
+APath makeNightDiaryDir(AStringView name) {
+    auto dir = APath("test_data") / AString(name);
+    if (dir.isDirectoryExists()) {
+        dir.removeDirContentsRecursive();
+    } else {
+        dir.makeDirs();
+    }
+    return dir;
+}
+
+/**
+ * @brief One night's diary fixture: a scratch diary, a chat mock the test answers per request (an unset one
+ *       fails the request the way a gone endpoint does) and an embedding mock.
+ */
+struct NightDiary {
+    APath diaryDir;
+    _<OpenAIMock> openAI = _new<OpenAIMock>();
+    Diary diary;
+    std::function<AString(const IOpenAIChat::Params&, const IOpenAIChat::Session&)> onChat;
+
+    explicit NightDiary(AStringView name)
+      : diaryDir(makeNightDiaryDir(name)), diary(Diary::Init { .diaryDir = diaryDir, .openAI = openAI }) {
+        ON_CALL(*openAI, chatStreaming)
+            .WillByDefault([&](IOpenAIChat::Params params,
+                               IOpenAIChat::Session messages) -> _<IOpenAIChat::StreamingResponse> {
+                if (!onChat) {
+                    throw AException("no handler: unexpected chat request");
+                }
+                return makeStreamingResponse(onChat(params, messages));
+            });
+        ON_CALL(*openAI, embedding).WillByDefault([](auto&&...) {
+            return AFuture<std::valarray<double>>(std::valarray<double>(0.0, 3));
+        });
+    }
+
+    /**
+     * @brief `count` entries about Лиса and Белка with embedding sidecars. The pyramid clusters by spherical
+     *       k-means with k = ceil(count / 6), so ten entries make two digest requests and eighteen make three -
+     *       enough to run into its abort guard of three failures in a row.
+     */
+    void saveEntries(std::size_t count = 10) {
+        EmbeddingStore store(diaryDir / ".kuni" / "embeddings");
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto id = "{}"_format(NIGHT_BASE + std::int64_t(i) * 100);
+            const bool lisa = i < count / 2;
+            const auto body =
+              lisa ? "Лиса гуляла по парку номер {}"_format(i) : "Белка собирала орехи номер {}"_format(i);
+            diary.save(Diary::EntryEx { .id = id, .freeformBody = body });
+            // the sidecar vector decides the pyramid's clustering: the two directions group Лиса and Белка
+            // apart, the noise keeps the vectors from being parallel
+            std::valarray<double> vector(0.01 * double(i + 1), 4);
+            vector[i % 2] = 1.0;
+            store.store(id, std::move(vector), EmbeddingStore::fingerprint(Diary::embeddingInput(body)));
+        }
+        // Diary::save only writes the file: the cached listing must be invalidated, or the pass would not see
+        // the entries (in production the dump path reloads).
+        diary.reload();
+    }
+
+    AFuture<sleep_consolidation::Outcome> run() {
+        return sleep_consolidation::consolidateDiary(
+          diary, openAI, maintenance_log::Session { .id = "night-test", .trigger = "test" });
+    }
+};
+
+}   // namespace
+
+// The night's work runs the three stages in order and journals them: the pass extracts the pages (the digests
+// written the same night link the pages created that night), the pyramid digests over it, the refresh rebuilds
+// the harness-owned page whose digest set changed.
+TEST(SleepConsolidationTest, ConsolidateDiaryRunsTheThreeStagesInOrder) {
+    NightDiary f("sleep_night_diary");
+    f.saveEntries();
+    f.onChat = [](const IOpenAIChat::Params& params, const IOpenAIChat::Session& messages) -> AString {
+        if (isExtractionPrompt(params)) {
+            return messages.last().content.contains("Лиса") ? R"([{"name": "Лиса"}])" : R"([{"name": "Белка"}])";
+        }
+        return nightDigestAnswerFor(messages);
+    };
+    MaintenanceJournalGuard guard("maintenance_log/sleep_night.jsonl");
+
+    auto outcome = util::await_synchronously(f.run());
+
+    EXPECT_EQ(outcome.journalOutcome, "done");
+    EXPECT_TRUE(outcome.error.empty());
+
+    // stage one: the pass built both pages
+    ASSERT_EQ(f.diary.pages().list().size(), 2);
+    // stage two: the pyramid wrote digest notes overnight
+    const auto digestsDir = f.diaryDir / "digests";
+    ASSERT_TRUE(digestsDir.isDirectoryExists());
+    EXPECT_GT(digestsDir.listDir().size(), std::size_t { 0 });
+
+    // the journal: pass, then pyramid, then the refresh of the page the digests now name
+    const auto events = journalOf(guard);
+    const auto indexOf = [&](AStringView name) -> AOptional<std::size_t> {
+        for (std::size_t i = 0; i < events.size(); ++i) {
+            if (events[i]["event"].asString() == name) {
+                return i;
+            }
+        }
+        return std::nullopt;
+    };
+    const auto passIdx = indexOf("pages.pass");
+    const auto pyramidIdx = indexOf("pyramid.done");
+    ASSERT_TRUE(passIdx.hasValue());
+    ASSERT_TRUE(pyramidIdx.hasValue());
+    EXPECT_LT(*passIdx, *pyramidIdx);
+
+    bool lisaRebuilt = false;
+    for (const auto& line : events) {
+        if (line["event"].asString() == "page.rebuilt" && line["title"].asString() == "Лиса") {
+            lisaRebuilt = true;
+        }
+    }
+    EXPECT_TRUE(lisaRebuilt) << "the refresh never rebuilt the page the night's digest named";
+}
+
+// A failing stage does not prevent the next one: the endpoint is gone, so the pass stops on its five-in-a-row
+// guard and the pyramid on its three-in-a-row abort - journaled all the same, the outcome is `aborted` (the
+// night did not crash) and Kuni wakes up.
+TEST(SleepConsolidationTest, FailingPassDoesNotPreventThePyramid) {
+    NightDiary f("sleep_night_dead_endpoint_diary");
+    // k = ceil(19 / 6) = 4 clusters: the third failed request in a row trips the abort guard while the fourth
+    // cluster still waits, so the night ends aborted rather than complete
+    f.saveEntries(19);
+    // onChat unset: every chat request fails the way a gone endpoint does
+    MaintenanceJournalGuard guard("maintenance_log/sleep_night_failed.jsonl");
+
+    auto outcome = util::await_synchronously(f.run());
+
+    EXPECT_EQ(outcome.journalOutcome, "aborted");
+    EXPECT_TRUE(outcome.error.empty());
+
+    const auto events = journalOf(guard);
+    const auto indexOf = [&](AStringView name) -> AOptional<std::size_t> {
+        for (std::size_t i = 0; i < events.size(); ++i) {
+            if (events[i]["event"].asString() == name) {
+                return i;
+            }
+        }
+        return std::nullopt;
+    };
+    // the pass failed and was journaled, the pyramid ran anyway - after it, not instead of it
+    const auto errorIdx = indexOf("maintenance.error");
+    const auto passIdx = indexOf("pages.pass");
+    const auto pyramidIdx = indexOf("pyramid.done");
+    ASSERT_TRUE(errorIdx.hasValue());
+    ASSERT_TRUE(passIdx.hasValue());
+    ASSERT_TRUE(pyramidIdx.hasValue());
+    EXPECT_EQ(events[*errorIdx]["stage"].asString(), "pages.pass");
+    EXPECT_LT(*passIdx, *pyramidIdx);
 }

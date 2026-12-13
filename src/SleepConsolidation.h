@@ -8,6 +8,9 @@
 #include <chrono>
 #include <functional>
 
+class Diary;
+class IOpenAIChat;
+
 /**
  * @brief The `sleep` tool's night: the drawn sleep runs and, next to it, the maintenance work consolidates what
  *       the day brought (see PyramidBuild.h). The sleep is never shortened; when the consolidator is still working
@@ -27,6 +30,12 @@ struct Outcome {
     AString error;
 };
 
+/**
+ * @brief Puts the caller to sleep without blocking the thread: `AThread::asyncSleep` in production ({@link
+ *       asyncSleeper}), a fake in tests.
+ */
+using Sleeper = std::function<AFuture<>(std::chrono::minutes)>;
+
 struct SleepParams {
     /**
      * @brief The minutes the tool drew; the sleep is never shortened below them.
@@ -34,11 +43,16 @@ struct SleepParams {
     std::chrono::minutes duration;
 
     /**
-     * @brief Puts the caller to sleep without blocking the thread: `AThread::asyncSleep` in production, a fake in
+     * @brief Puts the caller to sleep without blocking the thread: {@link asyncSleeper} in production, a fake in
      *       tests.
      */
-    std::function<AFuture<>(std::chrono::minutes)> sleeper;
+    Sleeper sleeper;
 };
+
+/**
+ * @brief The production sleeper: `AThread::asyncSleep` over the drawn minutes.
+ */
+AFuture<> asyncSleeper(std::chrono::minutes time);
 
 /**
  * @brief The work that runs next to the sleep. It receives the night's journal session, so its events land in the
@@ -51,5 +65,23 @@ using Consolidator = std::function<AFuture<Outcome>(const maintenance_log::Sessi
  *       consolidator is done, and returns the wake-up message with the actual minutes slept.
  */
 AFuture<AString> sleep(SleepParams params, Consolidator consolidator);
+
+/**
+ * @brief The work of one sleep, running next to it without a time budget of its own: the stages compose here, the
+ *       outcome tells the sleep how the night ended.
+ * @details
+ * The page pass goes first: the digests written the same night link the pages created that night. It runs to the
+ * end (no time budget; only five failed requests in a row or a per-entry give-up stop it early) and is journaled
+ * through the sleep's session; a pass that stopped on failures does not prevent the pyramid. Then
+ * `pyramid::buildIncremental` over the diary, which stops on three digests failed in a row (an endpoint that went
+ * away must not burn the whole night); whatever it does not finish waits for the next sleep. Last the
+ * harness-owned pages are refreshed over the pyramid the same night wrote: a page whose digests changed is
+ * rebuilt, keeping its file name and frontmatter. No time limit: a sleep that ends early is extended until this
+ * returns (see SleepConsolidation.h).
+ *
+ * Lives here rather than in App: the proxy-only instance (no Telegram) consolidates by itself through the same
+ * stages, and App contributes nothing Telegram-specific to them.
+ */
+AFuture<Outcome> consolidateDiary(Diary& diary, _<IOpenAIChat> openAI, const maintenance_log::Session& session);
 
 }   // namespace sleep_consolidation
