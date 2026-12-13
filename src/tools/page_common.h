@@ -70,11 +70,12 @@ inline AVector<AString> nameWords(AStringView foldedName) {
 }
 
 /**
- * @brief The compact form of a name: case-folded ({@link util::foldCase}), spaces, hyphens, underscores and
- *        dots removed.
+ * @brief The compact form of a name: case-folded ({@link util::foldCase}), every character that is not a letter
+ *        or a digit removed.
  * @details
- * "annamaria" and "Anna-Maria" are the same name spelled differently: what a run-together spelling loses is exactly
- * the separators, so the compact forms of a query and a name are comparable directly.
+ * "annamaria" and "Anna-Maria" are the same name spelled differently: what a run-together spelling loses is
+ * exactly the separators, so the compact forms of a query and a name are comparable directly. The same strip
+ * takes a leading @ off a handle: the query names the page whether it spells the alias with the at sign or not.
  */
 inline AString compactName(AStringView name) {
     // the folded string is held: iterating a view of a temporary would read a dead buffer
@@ -82,14 +83,8 @@ inline AString compactName(AStringView name) {
     AString result;
     result.reserve(folded.size());
     for (AChar c : AUtf8View(folded.bytes())) {
-        switch (c.codepoint()) {
-            case ' ':
-            case '-':
-            case '_':
-            case '.':
-                continue;
-            default:
-                result += c;
+        if (entry_tools::isWordCodepoint(c.codepoint())) {
+            result += c;
         }
     }
     return result;
