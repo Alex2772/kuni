@@ -135,6 +135,26 @@ AString snippetFragments(AStringView line, const AVector<int>& lineTerms, const 
 }
 
 /**
+ * @brief The line stripped of the markup an opening title line carries: a leading heading marker, `**` pairs and
+ *        escaped characters, trimmed - what remains is comparable with the note's title, folded.
+ */
+AString stripTitleMarkup(AStringView line) {
+    // owned AString, not a view: trim() yields a view into the temporary
+    const AString text = AString(line).trim(" \t");
+    std::size_t begin = 0;
+    while (begin < text.size() && (text[begin] == '#' || text[begin] == '*' || text[begin] == '\\' ||
+                                   text[begin] == ' ')) {
+        ++begin;
+    }
+    std::size_t end = text.size();
+    while (end > begin && (text[end - 1] == '#' || text[end - 1] == '*' || text[end - 1] == '\\' ||
+                           text[end - 1] == ' ')) {
+        --end;
+    }
+    return AString(AStringView(text).substr(begin, end - begin)).replacedAll("\\", "");
+}
+
+/**
  * @brief One term of the query with the spellings it may match in a note.
  * @details
  * A run of separators in the term (a space, -, _ or .) matches a space, a hyphen, an underscore, a dot or
@@ -804,11 +824,26 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
                             return c.kind == NoteKind::PAGE && c.name == navTitle;
                         });
                         if (!navIsCandidate) {
-                            // the page's text matched none of the terms: returned anyway, its first line shown
+                            // the page's text matched none of the terms: returned anyway, its first content line
+                            // shown - several pages open with their own name, and a bare title hides the line
+                            // that states what the page is about
+                            const auto foldedPageTitle = entry_tools::foldCase(page.title);
+                            const AString* contentLine = nullptr;
+                            const auto noteLines = AString(page.note).split('\n');
+                            for (const auto& line : noteLines) {
+                                if (entry_tools::foldCase(stripTitleMarkup(line)) == foldedPageTitle) {
+                                    continue;
+                                }
+                                contentLine = &line;
+                                break;
+                            }
                             // Alex2772 (13 Dec 2026): trim() yields a view into the split's vector, which is a
                             // temporary and dies on this very line - the line is copied into an owning AString at
                             // once, not kept as a view
-                            const auto firstLine = AString(AString(page.note).split('\n').first().trim());
+                            // owned AString, not a view: trim() yields a view into the temporary
+                            const AString firstLine =
+                                AString(contentLine == nullptr ? AString(noteLines.first()) : *contentLine)
+                                    .trim(" \t");
                             navLine = firstLine.empty() ? AString(page.title) : firstLine;
                         }
                         break;
