@@ -9,6 +9,8 @@
 #include "AUI/Thread/AEventLoop.h"
 #include "util/await_synchronously.h"
 
+#include <AUI/IO/AFileOutputStream.h>
+
 #include <gmock/gmock.h>
 
 using namespace testing;
@@ -23,6 +25,20 @@ APath makeDiaryDir(AStringView name) {
         dir.makeDirs();
     }
     return dir;
+}
+
+void writeDigest(const APath& diaryDir, AStringView fileStem, AStringView text) {
+    auto digestsDir = diaryDir / "digests";
+    digestsDir.makeDirs();
+    AFileOutputStream(digestsDir / "{}.md"_format(AString(fileStem))) << AString(text);
+}
+
+int countOccurrences(AStringView haystack, AStringView needle) {
+    int count = 0;
+    for (auto pos = haystack.find(needle); pos != AString::NPOS; pos = haystack.find(needle, pos + needle.length())) {
+        ++count;
+    }
+    return count;
 }
 
 void saveEntry(Diary& diary, AString id, AString body, std::valarray<double> embedding = {}) {
@@ -138,4 +154,74 @@ TEST(EntryReadTest, UnknownIdSuggestsClosestEntries) {
     // hints: both entries are among the closest few.
     EXPECT_TRUE(result.contains("1739000001")) << "result = " << result;
     EXPECT_TRUE(result.contains("1739000002")) << "result = " << result;
+}
+
+TEST(EntryReadTest, ListsCitingDigestsHighestLevelFirst) {
+    auto openAI = _new<OpenAIMock>();
+    auto diaryDir = makeDiaryDir("entry_read_diary");
+    Diary diary({.diaryDir = diaryDir, .openAI = openAI});
+
+    saveEntry(diary, "1739000000", "Белка кормит хорька.", std::valarray<double> { 1.0, 0.0, 0.0 });
+    // both digests cite the entry as a source; the level rides in the id
+    writeDigest(diaryDir, "digest-L1-0001 Неделя",
+                "# Неделя\nБелка кормила хорька всю неделю.\n## Sources\n- [[1739000000]]\n");
+    writeDigest(diaryDir, "digest-L2-0001 Декабрь",
+                "# Декабрь\nБелка и хорёк в подробностях.\n## Sources\n- [[1739000000]]\n");
+
+    // reading (and the citing-digests line) must not consult the embedding model.
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+
+    auto tool = tools::entryRead(diary);
+    OpenAITools tools {};
+
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"id", "1739000000"} })));
+
+    EXPECT_TRUE(result.contains("</diary_entry>")) << "result = " << result;
+    // the line ends the output, highest level first; the digests are named as notes
+    EXPECT_TRUE(result.contains("часть дайджеста: [[digest-L2-0001 Декабрь]] [[digest-L1-0001 Неделя]]"))
+        << "result = " << result;
+    EXPECT_LT(result.find("</diary_entry>"), result.find("часть дайджеста")) << "result = " << result;
+}
+
+TEST(EntryReadTest, OmitsTheLineWhenNothingCitesTheEntry) {
+    auto openAI = _new<OpenAIMock>();
+    auto diaryDir = makeDiaryDir("entry_read_diary");
+    Diary diary({.diaryDir = diaryDir, .openAI = openAI});
+
+    saveEntry(diary, "1739000000", "Белка кормит хорька.", std::valarray<double> { 1.0, 0.0, 0.0 });
+    saveEntry(diary, "1739000001", "Хорёк спит.", std::valarray<double> { 0.0, 1.0, 0.0 });
+    // a digest over the other entry only
+    writeDigest(diaryDir, "digest-L1-0001 Неделя",
+                "# Неделя\nХорёк спал всю неделю.\n## Sources\n- [[1739000001]]\n");
+
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+
+    auto tool = tools::entryRead(diary);
+    OpenAITools tools {};
+
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"id", "1739000000"} })));
+
+    EXPECT_TRUE(result.contains("Белка кормит хорька.")) << "result = " << result;
+    EXPECT_FALSE(result.contains("часть дайджеста")) << "result = " << result;
+}
+
+TEST(EntryReadTest, CitingDigestIsListedOnceForSeveralSpellings) {
+    auto openAI = _new<OpenAIMock>();
+    auto diaryDir = makeDiaryDir("entry_read_diary");
+    Diary diary({.diaryDir = diaryDir, .openAI = openAI});
+
+    saveEntry(diary, "1739000000", "Белка кормит хорька.", std::valarray<double> { 1.0, 0.0, 0.0 });
+    // the same source cited twice: as a bare id and as the note name
+    writeDigest(diaryDir, "digest-L1-0001 Неделя",
+                "# Неделя\nБелка кормила хорька.\n## Sources\n- [[1739000000]]\n- [[1739000000|x]]\n");
+
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+
+    auto tool = tools::entryRead(diary);
+    OpenAITools tools {};
+
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"id", "1739000000"} })));
+
+    EXPECT_EQ(countOccurrences(result, "часть дайджеста"), 1) << "result = " << result;
+    EXPECT_TRUE(result.contains("[[digest-L1-0001 Неделя]]")) << "result = " << result;
 }

@@ -1,6 +1,8 @@
 //
 // entry_read: opens a single diary entry for the model verbatim, and counts the reading (usageCount
-// and lastUsed) - the only tool of the entry_* family that touches the usage metadata.
+// and lastUsed) - the only tool of the entry_* family that touches the usage metadata. The output ends
+// with the digests whose sources include the entry (часть дайджеста, highest level first), so the model
+// can go up from a fact to its digest.
 //
 
 #include "entry_read.h"
@@ -23,6 +25,42 @@ AString stripMdSuffix(AStringView id) {
         result = AString(AStringView(result).substr(0, result.length() - 3));
     }
     return result;
+}
+
+// Alex2772 (13 Dec 2026): the citing digests are computed from the digests listing on every read, and
+// nothing is written into the entry: the digests are a rebuildable cache over the entries (Diary's own
+// rule - anything derived from the entries must be a cache), so an entry rewritten to carry its digests
+// would drift.
+/**
+ * @brief The tail of #entry_read: one line naming the digests whose sources include the entry, highest level
+ *       first, `часть дайджеста: [[<note name>]]` - or an empty string when nothing cites the entry.
+ * @details
+ * One classification path (Digests::classifySources) decides which links of a digest are sources; a digest
+ * citing the entry through several spellings is listed once. The stable sort keeps the listing order (level
+ * then id) among digests of one level.
+ */
+AString citingDigestsLine(Diary& diary, const Diary::EntryEx& entry) {
+    const auto allDigests = diary.digests().list();
+    AVector<const Digests::Digest*> citing;
+    for (const auto& digest : allDigests) {
+        for (const auto& source : Digests::classifySources(diary, allDigests, digest)) {
+            if (source.kind == Digests::Source::Kind::ENTRY && source.id == entry.id) {
+                citing << &digest;
+                break;
+            }
+        }
+    }
+    if (citing.empty()) {
+        return {};
+    }
+    std::stable_sort(citing.begin(), citing.end(), [](const Digests::Digest* a, const Digests::Digest* b) {
+        return a->level > b->level;
+    });
+    AString out = "\nчасть дайджеста:";
+    for (const auto* digest : citing) {
+        out += " [[{}]]"_format(digest->fileName);
+    }
+    return out;
 }
 
 /**
@@ -64,7 +102,9 @@ OpenAITools::Tool tools::entryRead(Diary& diary) {
         .description = "Opens one of YOUR diary entries (long-term memory) in full, verbatim. Use it after "
                        "#entry_search (pass the id from a card) when an excerpt looks relevant. Reading counts "
                        "towards the entry's usage stats, so read an entry only when you actually need it. "
-                       "If the id is unknown, the closest entries are suggested.",
+                       "If the id is unknown, the closest entries are suggested. The output ends with the "
+                       "digests citing the entry (часть дайджеста, highest level first): go up from a fact to "
+                       "the digest that summarises it with #digest_read.",
         .parameters =
             {
                 .properties =
@@ -115,7 +155,9 @@ OpenAITools::Tool tools::entryRead(Diary& diary) {
             entry.incrementUsageCount();
             diary.save(entry);
 
-            co_return "<diary_entry id=\"{}\">\n{}\n</diary_entry>"_format(entry.id, entry.freeformBody);
+            AString out = "<diary_entry id=\"{}\">\n{}\n</diary_entry>"_format(entry.id, entry.freeformBody);
+            out += citingDigestsLine(diary, entry);
+            co_return out;
         },
     };
 }
