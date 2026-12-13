@@ -6,6 +6,8 @@
 //
 
 #include "tools/digest_overview.h"
+#include "tools/entry_grep.h"
+#include "tools/entry_read.h"
 #include "tools/entry_search.h"
 #include "tools/page_common.h"
 
@@ -253,6 +255,139 @@ TEST(SearchRankPerf, IndexBuildAndOrderedSearchOnSyntheticDiary) {
     std::cout << "[perf] search_rank: link index over " << PERF_ENTRY_COUNT << " entries: " << indexMs << " ms; "
               << "inboundLinkCounts (cached index): " << countsMs << " ms; entry_search with ordering: "
               << firstSearchMs << " ms; steady-state entry_search: " << secondSearchMs << " ms" << std::endl;
+}
+
+namespace {
+
+// the digest pyramid at the real vault's size: thousands of digests, each citing about fifteen sources. At this
+// shape a per-link linear resolution over the digests listing is quadratic in the number of digests - measured on
+// a real-size copy at 6,482 digests, one entry_grep question took minutes.
+constexpr int PERF_ALL_DIGEST_COUNT = 4'000;
+// per digest: 14 entry sources + 1 digest source of the Sources section, 3 entity links of the text
+constexpr int PERF_SOURCE_LINKS_PER_DIGEST = 15;
+
+void writeWideDigest(const APath& diaryDir, int index, const AStringVector& entryNotes) {
+    auto digestsDir = diaryDir / "digests";
+    digestsDir.makeDirs();
+    AString text = "# Slice {}\n"
+                   "Anna and Lara spent the day in [[Prague]]; they saw the [[Zoo]] and walked along the [[River]].\n"
+                   "## Sources\n"_format(index);
+    for (int k = 0; k < PERF_SOURCE_LINKS_PER_DIGEST - 1; ++k) {
+        text += "- [[{}]]\n"_format(entryNotes[(index * (PERF_SOURCE_LINKS_PER_DIGEST - 1) + k) % int(entryNotes.size())]);
+    }
+    const auto next = (index + 1) % PERF_ALL_DIGEST_COUNT;
+    text += "- [[digest-L1-{:04} Slice {}]]\n"_format(next, next);
+    AFileOutputStream(digestsDir / "digest-L1-{:04} Slice {}.md"_format(index, index)) << text;
+}
+
+}   // namespace
+
+// The digest sources are resolved once per digests listing (a map from a digest's id to the ids and names of the
+// notes it cites, kept and dropped with the listing) and answered from there by the two paths that would
+// otherwise classify every digest per call: the build of Diary::noteLinkCounts and the «часть дайджеста» line of
+// entry_read. The pins hold both paths in the order of a single pass over the listings; before the map they went
+// quadratic in the number of digests (measured at this fixture: minutes per entry_read).
+TEST(SearchRankPerf, DigestSourcesResolvedOncePerListing) {
+    // the same synthetic diary as SearchRankPerf, at the real pyramid's shape: 30k entries, 4k digests over
+    // them with fifteen source links each, two pages
+    auto openAI = _new<OpenAIMock>();
+    auto dir = makeIndexedDiaryDir("digest_sources_perf_diary");
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).WillRepeatedly(Invoke([](IOpenAIChat::Params, AString) {
+        return AFuture<std::valarray<double>>::fromValue(std::valarray<double> { 1.0, 0.0 });
+    }));
+
+    Diary diary({.diaryDir = dir, .openAI = openAI});
+    for (int i = 0; i < int(PERF_ENTRY_COUNT); ++i) {
+        const bool chat = i % 3 == 0;
+        diary.save(Diary::EntryEx {
+          .id = "{}"_format(1'700'000'000 + i),
+          .freeformBody = "Entry number {}: Anna and Lara walked in Prague. "_format(i) +
+                          (chat ? "[[Лиса Хитрюга]] was there." : "[[Лиса]] said hi.") });
+    }
+    diary.reload();
+
+    AStringVector entryNotes;
+    entryNotes.reserve(PERF_ENTRY_COUNT);
+    for (const auto& entry : diary.list()) {
+        entryNotes << entry.fileStemOrId();
+    }
+    ASSERT_EQ(entryNotes.size(), PERF_ENTRY_COUNT);
+    for (int i = 0; i < PERF_ALL_DIGEST_COUNT; ++i) {
+        writeWideDigest(dir, i, entryNotes);
+    }
+    diary.pages().save(Pages::Page { .title = "Лиса", .note = "Соседка сверху." });
+    diary.pages().save(Pages::Page { .title = "Лиса Хитрюга", .note = "Чат, где она шалит." });
+
+    // both listings warm: what is measured below is the resolution work, not the folder read; the copy of the
+    // digests listing is also the baseline of (c) — the pass the citing line cannot avoid
+    const auto listingBegin = std::chrono::steady_clock::now();
+    const auto warmDigests = diary.digests().list();
+    const auto listingMs =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - listingBegin).count();
+    ASSERT_EQ(warmDigests.size(), PERF_ALL_DIGEST_COUNT);
+
+    // the baseline of (a): the map build cannot be cheaper than classifying the same fifteen links per digest by
+    // hand — the same lookups and the same Source construction, without the map around them
+    const auto floorBegin = std::chrono::steady_clock::now();
+    AVector<Digests::Source> floorSources;
+    for (const auto& digest : warmDigests) {
+        for (const auto& link : digest.links) {
+            if (const auto* entry = diary.entryByNoteName(link)) {
+                floorSources << Digests::Source { .link = link,
+                                                  .kind = Digests::Source::Kind::ENTRY,
+                                                  .id = entry->id,
+                                                  .noteName = entry->fileStemOrId(),
+                                                  .title = Diary::titleFromBody(entry->freeformBody) };
+            }
+        }
+    }
+    const auto floorMs =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - floorBegin).count();
+    ASSERT_GT(floorSources.size(), std::size_t { 0 });
+
+    // (a) the build of the all-notes index on the warm listing: the digest sources are resolved once here
+    const auto indexBegin = std::chrono::steady_clock::now();
+    const auto& allNotes = diary.noteLinkCounts();
+    const auto indexMs =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - indexBegin).count();
+
+    // every digest of the fixture is linked by its fifteen distinct sources (14 entries + 1 digest)
+    EXPECT_EQ(allNotes.at(util::foldCase("digest-L1-0000")), PERF_SOURCE_LINKS_PER_DIGEST);
+
+    // (b) one entry_grep over the warm index: a two-term all_of the entries and the digests all match
+    OpenAITools tools {};
+    auto grepTool = tools::entryGrep(diary);
+    const auto grepBegin = std::chrono::steady_clock::now();
+    auto grep = util::await_synchronously(grepTool.handler(ctxFor(tools, AJson::Object {
+                                                                      {"pattern", AJson()},
+                                                                      {"all_of", AJson::Array { "Anna", "Prague" }},
+                                                                      {"any_of", AJson()},
+                                                                      {"max_results", AJson()},
+                                                                    })));
+    const auto grepMs =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - grepBegin).count();
+    EXPECT_TRUE(grep.contains("notes_matched=")) << "result = " << grep;
+    EXPECT_TRUE(grep.contains("digest id=")) << "result = " << grep;
+
+    // (c) one entry_read of an entry the digests cite: the «часть дайджеста» line is answered from the map
+    auto readTool = tools::entryRead(diary);
+    const auto readBegin = std::chrono::steady_clock::now();
+    auto read = util::await_synchronously(readTool.handler(ctxFor(tools, AJson::Object { {"id", "1700000000"} })));
+    const auto readMs =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - readBegin).count();
+    EXPECT_TRUE(read.contains("часть дайджеста: [[digest-L1-")) << "result = " << read;
+
+    // the pins: within an order of magnitude of the single-pass baselines (10x + slack, all are single passes
+    // over the same listings)
+    EXPECT_LE(indexMs, floorMs * 10 + 100)
+        << "baseline (hand classification) = " << floorMs << " ms, all-notes build = " << indexMs << " ms";
+    EXPECT_LE(readMs, listingMs * 10 + 200)
+        << "baseline (listing copy) = " << listingMs << " ms, entry_read = " << readMs << " ms";
+
+    std::cout << "[perf] digest_sources: hand classification " << floorMs << " ms, index build " << indexMs
+              << " ms, entry_grep " << grepMs << " ms, entry_read " << readMs << " ms (listing copy "
+              << listingMs << " ms) over " << PERF_ENTRY_COUNT << " entries, " << PERF_ALL_DIGEST_COUNT
+              << " digests x " << PERF_SOURCE_LINKS_PER_DIGEST << " source links, 2 pages" << std::endl;
 }
 
 // The all-notes link index (Diary::noteLinkCounts) extends the entries-only counts the page ranking always

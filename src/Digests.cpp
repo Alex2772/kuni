@@ -147,6 +147,68 @@ const Diary::EntryEx* entryForLink(const Diary& diary, AStringView link) {
     return nullptr;
 }
 
+/**
+ * @brief The digest a link cites, answered from a prebuilt lookup index ({@link buildDigestLookup}).
+ */
+const Digests::Digest* digestForLink(const AMap<AString, const Digests::Digest*>& byKey, AStringView link) {
+    const auto it = byKey.find(lookupKey(link));
+    return it == byKey.end() ? nullptr : it->second;
+}
+
+/**
+ * @brief A lookup index over a digest listing: a link resolves to the first digest of the listing that claims it
+ *        through its id or its file name — the same precedence {@link Digests::findIn} answers with, in O(1).
+ */
+AMap<AString, const Digests::Digest*> buildDigestLookup(const AVector<Digests::Digest>& digests) {
+    AMap<AString, const Digests::Digest*> byKey;
+    for (const auto& digest : digests) {
+        byKey.emplace(lookupKey(digest.id), &digest);
+        byKey.emplace(lookupKey(digest.fileName), &digest);
+    }
+    return byKey;
+}
+
+/**
+ * @brief Classifies the sources of one digest against the diary and a prebuilt digest lookup index.
+ * @details
+ * The one classification path {@link Digests::classifySources} answers through: a link to an entry or a digest is
+ * a source, a dangling link that has the shape of a note name is a missing source, anything else is an entity
+ * link of the text and no source at all.
+ */
+AVector<Digests::Source> classifyDigestSources(const Diary& diary,
+                                               const AMap<AString, const Digests::Digest*>& byKey,
+                                               const Digests::Digest& digest) {
+    AVector<Digests::Source> result;
+    result.reserve(digest.links.size());
+    for (const auto& link : digest.links) {
+        if (const auto* entry = entryForLink(diary, link)) {
+            result << Digests::Source { .link = link,
+                                        .kind = Digests::Source::Kind::ENTRY,
+                                        .id = entry->id,
+                                        .noteName = entry->fileStemOrId(),
+                                        .title = Diary::titleFromBody(entry->freeformBody) };
+            continue;
+        }
+        if (const auto* sourceDigest = digestForLink(byKey, link)) {
+            result << Digests::Source { .link = link,
+                                        .kind = Digests::Source::Kind::DIGEST,
+                                        .id = sourceDigest->id,
+                                        .noteName = sourceDigest->fileName,
+                                        .level = sourceDigest->level,
+                                        .title = sourceDigest->title };
+            continue;
+        }
+        if (Digests::shapedLikeEntry(link) || Digests::shapedLikeDigest(link)) {
+            // a dangling link in the shape of a note name: it pointed at a note that no longer exists; anything
+            // else names an entity of the text and is no source at all
+            result << Digests::Source { .link = link,
+                                        .kind = Digests::Source::Kind::MISSING,
+                                        .noteName = link };
+        }
+    }
+    return result;
+}
+
 }   // namespace
 
 AString Digests::embeddingInput(AStringView title, AStringView text) {
@@ -171,33 +233,32 @@ bool Digests::isSourcesHeading(AStringView line) {
 
 AVector<Digests::Source> Digests::classifySources(const Diary& diary, const AVector<Digest>& digests,
                                                   const Digest& digest) {
-    AVector<Source> result;
-    result.reserve(digest.links.size());
-    for (const auto& link : digest.links) {
-        if (const auto* entry = entryForLink(diary, link)) {
-            result << Source { .link = link,
-                               .kind = Source::Kind::ENTRY,
-                               .id = entry->id,
-                               .noteName = entry->fileStemOrId(),
-                               .title = Diary::titleFromBody(entry->freeformBody) };
-            continue;
-        }
-        if (auto sourceDigest = findIn(digests, link)) {
-            result << Source { .link = link,
-                               .kind = Source::Kind::DIGEST,
-                               .id = sourceDigest->id,
-                               .noteName = sourceDigest->fileName,
-                               .level = sourceDigest->level,
-                               .title = sourceDigest->title };
-            continue;
-        }
-        if (shapedLikeEntry(link) || shapedLikeDigest(link)) {
-            // a dangling link in the shape of a note name: it pointed at a note that no longer exists; anything
-            // else names an entity of the text and is no source at all
-            result << Source { .link = link, .kind = Source::Kind::MISSING, .noteName = link };
-        }
+    return diary.digests().classifiedSources(diary, digests, digest);
+}
+
+AVector<Digests::Source> Digests::classifiedSources(const Diary& diary, const AVector<Digest>& digests,
+                                                    const Digest& digest) const {
+    std::unique_lock lock(mCache->mutex);
+    refreshListingLocked();
+    if (!mCache->sourcesBuilt) {
+        buildSourcesLocked(diary);
     }
-    return result;
+    if (auto it = mCache->sources.find(digest.id); it != mCache->sources.end() && it->second.links == digest.links) {
+        return it->second.sources;
+    }
+    // a digest outside the listing (a hand-built one, a test fixture): classified against the caller's listing
+    return classifyDigestSources(diary, buildDigestLookup(digests), digest);
+}
+
+void Digests::buildSourcesLocked(const Diary& diary) const {
+    const auto byKey = buildDigestLookup(mCache->listing);
+    for (const auto& digest : mCache->listing) {
+        mCache->sources[digest.id] = ClassifiedSources {
+          .links = digest.links,
+          .sources = classifyDigestSources(diary, byKey, digest),
+        };
+    }
+    mCache->sourcesBuilt = true;
 }
 
 AVector<Digests::Digest> Digests::list() const {
@@ -213,6 +274,9 @@ void Digests::refreshListingLocked() const {
         return;
     }
     mCache->listing = readListing();
+    // the classified sources answer for the listing they were resolved over: dropped with it
+    mCache->sources.clear();
+    mCache->sourcesBuilt = false;
     mCache->listingMtimeKey = mtimeKey;
     mCache->listingLoadedAt = std::chrono::steady_clock::now();
     mCache->listingLoaded = true;

@@ -258,8 +258,11 @@ public:
      *       decided against the diary and the digest listing (see the class docs).
      * @details
      * One classification path for every reader: #digest_read renders from it, #entry_search's covered-check and the
-     * `sources=` count of the digest cards come from it. The entity links of the text name pages, not notes: they
-     * are not sources and are not returned.
+     * `sources=` count of the digest cards come from it, #entry_grep's ranking and #entry_read's citing line answer
+     * from it. The entity links of the text name pages, not notes: they are not sources and are not returned.
+     *
+     * A digest of the digests listing is answered from the per-listing source map ({@link classifiedSources}),
+     * resolved once per listing; a digest outside the listing is classified against `digests` on the spot.
      */
     [[nodiscard]]
     static AVector<Source> classifySources(const Diary& diary, const AVector<Digest>& digests, const Digest& digest);
@@ -327,6 +330,19 @@ public:
 #endif
 
 private:
+    /**
+     * @brief The classified sources of one digest of the cache's listing, together with the links they were
+     *       classified over.
+     * @details
+     * The links are the identity check of a cache hit: a caller may pass a digest with the same id but different
+     * links (a hand-built one, a listing read before a refresh) — such a digest is classified on the spot instead
+     * of being answered from the map.
+     */
+    struct ClassifiedSources {
+        AStringVector links;
+        AVector<Source> sources;
+    };
+
     APath mDiaryDir;
 
     /**
@@ -362,6 +378,23 @@ private:
          * @brief The parsed listing of the digests folder.
          */
         AVector<Digest> listing;
+
+        /**
+         * @brief The classified sources of {@link listing}'s digests, by digest id: a map from a digest's id to
+         *       the ids and names of the notes it cites.
+         * @details
+         * Alex2772 (13 Dec 2026): resolved once per listing, kept with the listing and dropped with it. Measured
+         * on a real-size copy (6,482 digests x ~15 source links): classified per call, the two paths that walk
+         * every digest — the build of Diary::noteLinkCounts and the «часть дайджеста» line of #entry_read — went
+         * quadratic in the number of digests (minutes per tool call); the map answers each digest with the
+         * sources it was resolved over when the listing was built.
+         */
+        AMap<AString, ClassifiedSources> sources;
+
+        /**
+         * @brief Whether {@link sources} was built over the current {@link listing}.
+         */
+        bool sourcesBuilt = false;
 
         /**
          * @brief Whether {@link listing} was loaded from disk at least once; an empty vector is a valid listing (no
@@ -402,6 +435,23 @@ private:
      * @brief Serves the cached listing, re-reading the folder when it may have changed. {@link Cache::mutex} held.
      */
     void refreshListingLocked() const;
+
+    /**
+     * @brief The classified sources of `digest`: answered from the per-listing source map ({@link
+     *       Cache::sources}) when the digest is the listing's own — same id, same links — classified against
+     *       `digests` on the spot when it is not (a hand-built digest, a test fixture).
+     * @details
+     * {@link Cache::mutex} held across the answer: the map is built once per listing on the first call that needs
+     * it ({@link buildSourcesLocked}) and dropped with the listing. The map is resolved against the diary of the
+     * first caller; copies of Diary share the cache (see {@link Cache}), and they serve one and the same folder.
+     */
+    [[nodiscard]] AVector<Source> classifiedSources(const Diary& diary, const AVector<Digest>& digests,
+                                                    const Digest& digest) const;
+
+    /**
+     * @brief Resolves the sources of every digest of the cached listing once. {@link Cache::mutex} held.
+     */
+    void buildSourcesLocked(const Diary& diary) const;
 
     /**
      * @brief Reads and parses every note of the digests folder, sorted by level then id.

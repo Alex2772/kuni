@@ -357,6 +357,11 @@ public:
     [[nodiscard]] Digests& digests() noexcept { return mDigests; }
 
     /**
+     * @brief The same accessor for a const diary: Digests::classifySources reads the listings of a const one.
+     */
+    [[nodiscard]] const Digests& digests() const noexcept { return mDigests; }
+
+    /**
      * @brief The result of {@link embedAndRelatedness}: the relatedness and the embedding it was computed over.
      * @details
      * The embedding rides along so the digest cache can keep it in memory; it is empty when no embedding could be
