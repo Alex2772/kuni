@@ -19,9 +19,10 @@
 // score is idf-saturated term occurrences (BM25's saturation and length normalisation), lines that carry all the
 // query's words at weight 1, a word in the note's own name at weight 2, and links at 0.1·ln(1 + links); ties go
 // newest first. A hit is a link and the passage that answers the query: the heading `## [[name]]` (the same name
-// the open tool takes), then the note's line that holds the most of the query's terms - cut to a window around
-// the rarest term, the words of the query in bold, links bolded whole. links= and the kind labels stay out of the
-// model's sight; the ranking alone uses them.
+// the open tool takes), then the note's line that holds the most of the query's terms - a window around every
+// term still not visible, at most three fragments per line, the words of the query in bold at word boundaries,
+// links bolded whole, a line bold as a whole left as is. links= and the kind labels stay out of the model's
+// sight; the ranking alone uses them.
 //
 
 #include "entry_grep.h"
@@ -41,6 +42,7 @@ constexpr int MAX_RESULTS = 50;
 constexpr std::size_t SNIPPET_WINDOW = 240;
 constexpr std::size_t SNIPPET_AROUND = 120;
 constexpr std::size_t SNIPPET_SENTENCE_SLACK = 40;
+constexpr int SNIPPET_FRAGMENTS_MAX = 3;
 constexpr std::size_t MIN_PATTERN_CODEPOINTS = 2;
 
 enum class NoteKind {
@@ -57,7 +59,7 @@ bool isSentencePunctuation(AStringView cp) { return cp == "." || cp == "!" || cp
 
 /**
  * @brief Cuts a long line to a window of about {@link SNIPPET_WINDOW} codepoints around the first occurrence of
- *        the rarest term of the query, preferably at sentence bounds, `…` where something was cut away.
+ *        the given term, preferably at sentence bounds, `…` where something was cut away.
  */
 AString snippetWindow(AStringView line, const AString& rarest) {
     if (rarest.empty()) {
@@ -104,8 +106,119 @@ AString snippetWindow(AStringView line, const AString& rarest) {
 }
 
 /**
+ * @brief The passage of one line: a window around every matched term of the line that no window shows yet, the
+ *        rarest first, at most {@link SNIPPET_FRAGMENTS_MAX} fragments joined with ` … ` - a single window
+ *        anchored on the rarest term alone would hide a term standing far away on the same line.
+ */
+AString snippetFragments(AStringView line, const AVector<int>& lineTerms, const AVector<AString>& matchedTerms,
+                         const AMap<AString, int>& termDf) {
+    if (lineTerms.empty()) {
+        return snippetWindow(line, AString {});
+    }
+    auto order = lineTerms;   // stable: ties keep the query's order
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+        return termDf.at(matchedTerms[std::size_t(a)]) < termDf.at(matchedTerms[std::size_t(b)]);
+    });
+    AString fragments = snippetWindow(line, matchedTerms[std::size_t(order.first())]);
+    int count = 1;
+    for (auto it = order.begin() + 1; it != order.end() && count < SNIPPET_FRAGMENTS_MAX; ++it) {
+        const auto& term = matchedTerms[std::size_t(*it)];
+        if (entry_tools::foldCase(fragments).contains(entry_tools::foldCase(term))) {
+            continue;   // the term is visible in one of the fragments already
+        }
+        fragments += " … ";
+        fragments += snippetWindow(line, term);
+        ++count;
+    }
+    return fragments;
+}
+
+/**
+ * @brief A letter or a digit of any script; the neighbours of a match decide whether the match sits inside a
+ *        longer word. A non-ASCII codepoint counts as a word character unless it lives in a punctuation or
+ *        symbol block (a link's bracket is covered by the ASCII arm: it never enters here as a word character).
+ */
+constexpr bool isWordCodepoint(char32_t cp) noexcept {
+    if ((cp >= '0' && cp <= '9') || (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z')) {
+        return true;
+    }
+    if (cp < 0x80) {
+        return false;   // the rest of ASCII: a space, punctuation, the link's brackets
+    }
+    if (cp >= 0x2000 && cp <= 0x206F) {
+        return false;   // general punctuation: dash, ellipsis, guillemets, quotes
+    }
+    if (cp >= 0x20A0 && cp <= 0x20CF) {
+        return false;   // currency symbols
+    }
+    if (cp >= 0x2100 && cp <= 0x2BFF) {
+        return false;   // letterlike symbols, arrows, math and misc symbols
+    }
+    if (cp >= 0x2E00 && cp <= 0x2E7F) {
+        return false;   // supplemental punctuation
+    }
+    if (cp >= 0x3000 && cp <= 0x303F) {
+        return false;   // CJK punctuation
+    }
+    if (cp >= 0xFE00 && cp <= 0xFE0F) {
+        return false;   // variation selectors
+    }
+    if (cp >= 0x1F000) {
+        return false;   // emoji and symbols
+    }
+    return true;   // Cyrillic, Greek, Latin extended, CJK, Hangul and the rest of the letter blocks
+}
+
+char32_t prevCodepoint(AStringView bytes, std::size_t bytePos) noexcept {
+    if (bytePos == 0) {
+        return 0;
+    }
+    std::size_t lead = bytePos - 1;
+    while (lead > 0 && (static_cast<std::uint8_t>(bytes[lead]) & 0xC0) == 0x80) {
+        --lead;
+    }
+    for (AChar c : AUtf8View(bytes.substr(lead, bytePos - lead))) {
+        return c.codepoint();
+    }
+    return 0;
+}
+
+char32_t nextCodepoint(AStringView bytes, std::size_t bytePos) noexcept {
+    if (bytePos >= bytes.size()) {
+        return 0;
+    }
+    for (AChar c : AUtf8View(bytes.substr(bytePos))) {
+        return c.codepoint();
+    }
+    return 0;
+}
+
+/**
+ * @brief True when the byte range sits at a word boundary: neither neighbour is a letter or a digit. The edges
+ *        of the searched text count as boundaries.
+ */
+bool atWordBoundary(AStringView bytes, std::size_t bytePos, std::size_t byteLen) noexcept {
+    return !isWordCodepoint(prevCodepoint(bytes, bytePos)) && !isWordCodepoint(nextCodepoint(bytes, bytePos + byteLen));
+}
+
+/**
+ * @brief True when the text holds the term at least once at a word boundary; the folded byte offsets of
+ *        {@link util::foldCase} match the source, so the boundary is checked on the source itself.
+ */
+bool occursAtWordBoundary(AStringView text, const AString& term) {
+    const auto folded = entry_tools::foldCase(text);
+    for (auto pos = folded.find(term); pos != AString::NPOS; pos = folded.find(term, pos + term.size())) {
+        if (atWordBoundary(text.bytes(), pos, term.size())) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
  * @brief Wraps every occurrence of every term in a plain (link-free) text: `**term**` in the spelling the text
- *        uses; at one position the longest term wins.
+ *        uses; at one position the longest term wins. A term matched inside a longer word is passed over: it
+ *        makes the note a hit, but only a match at a word boundary gets the emphasis.
  */
 AString boldPlain(AStringView text, const AVector<AString>& terms) {
     AString result;
@@ -119,13 +232,15 @@ AString boldPlain(AStringView text, const AVector<AString>& terms) {
             if (term.empty()) {
                 continue;
             }
-            const auto pos = folded.find(term);
-            if (pos == AString::NPOS || pos > bestPos) {
-                continue;
-            }
-            if (pos < bestPos || term.size() > bestLen) {
-                bestPos = pos;
-                bestLen = term.size();
+            for (auto pos = folded.find(term); pos != AString::NPOS; pos = folded.find(term, pos + term.size())) {
+                if (!atWordBoundary(bytes, start + pos, term.size())) {
+                    continue;   // inside a longer word: visible as is, not bolded
+                }
+                if (pos < bestPos || (pos == bestPos && term.size() > bestLen)) {
+                    bestPos = pos;
+                    bestLen = term.size();
+                }
+                break;   // this term's earliest boundary-valid occurrence is its candidate
             }
         }
         if (bestPos == AString::NPOS) {
@@ -144,30 +259,28 @@ AString boldPlain(AStringView text, const AVector<AString>& terms) {
 /**
  * @brief Bolds a `[[…]]` segment: a term that is the target, or part of it, bolds the whole link
  *        (`**[[target]]**`, `**[[target|alias]]**`); a term inside the visible alias of `[[target|alias]]` bolds
- *        the alias only, `[[target|**alias**]]`.
+ *        the alias only, `[[target|**alias**]]`. A term matched inside a longer word of a target or an alias is
+ *        passed over, like in the plain text: the link's brackets are boundaries, the word characters are not.
  */
 AString boldLink(AStringView inner, const AVector<AString>& terms) {
     const auto bar = inner.find('|');
     if (bar != std::string_view::npos) {
         const auto target = inner.substr(0, bar);
-        const auto foldedTarget = entry_tools::foldCase(target);
         for (const auto& term : terms) {
-            if (!term.empty() && foldedTarget.contains(term)) {
+            if (!term.empty() && occursAtWordBoundary(target, term)) {
                 return "**[[" + AString(inner) + "]]**";
             }
         }
         const auto alias = inner.substr(bar + 1);
-        const auto foldedAlias = entry_tools::foldCase(alias);
         for (const auto& term : terms) {
-            if (!term.empty() && foldedAlias.contains(term)) {
+            if (!term.empty() && occursAtWordBoundary(alias, term)) {
                 return "[[" + AString(target) + "|**" + AString(alias) + "**]]";
             }
         }
         return "[[" + AString(inner) + "]]";
     }
-    const auto foldedTarget = entry_tools::foldCase(inner);
     for (const auto& term : terms) {
-        if (!term.empty() && foldedTarget.contains(term)) {
+        if (!term.empty() && occursAtWordBoundary(inner, term)) {
             return "**[[" + AString(inner) + "]]**";
         }
     }
@@ -176,9 +289,13 @@ AString boldLink(AStringView inner, const AVector<AString>& terms) {
 
 /**
  * @brief Bolds the query's terms in the passage: plain text occurrence by occurrence, `[[…]]` segments by the
- *        link rules. The heading is never bolded - it never goes through here.
+ *        link rules. The heading is never bolded - it never goes through here. A passage line that is bold as a
+ *        whole in the source already starts and ends with `**`: a bold inside would nest, so it is printed as is.
  */
 AString boldPassage(AStringView passage, const AVector<AString>& terms) {
+    if (passage.startsWith("**") && passage.endsWith("**") && passage.size() >= 4) {
+        return AString(passage);
+    }
     AString result;
     const auto bytes = passage.bytes();
     std::size_t start = 0;
@@ -651,20 +768,10 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
                         out += "\n";
                     }
                     firstLine = false;
-                    // each printed line is windowed on the rarest matched term the line itself carries (df over
-                    // the searched notes)
-                    const AString* rarest = nullptr;
-                    int rarestDf = std::numeric_limits<int>::max();
-                    for (int ti : hit.lines[std::size_t(li)].terms) {
-                        const auto it = termDf.find(hit.matchedTerms[std::size_t(ti)]);
-                        const int df = it == termDf.end() ? std::numeric_limits<int>::max() : it->second;
-                        if (df < rarestDf) {
-                            rarestDf = df;
-                            rarest = &hit.matchedTerms[std::size_t(ti)];
-                        }
-                    }
-                    out += boldPassage(snippetWindow(hit.lines[std::size_t(li)].text,
-                                                     rarest == nullptr ? AString {} : *rarest),
+                    // each printed line shows a fragment per matched term still not visible (df over the
+                    // searched notes picks the order), at most three fragments per line
+                    out += boldPassage(snippetFragments(hit.lines[std::size_t(li)].text,
+                                                        hit.lines[std::size_t(li)].terms, hit.matchedTerms, termDf),
                                        hit.matchedTerms);
                 }
                 out += "\n\n";
