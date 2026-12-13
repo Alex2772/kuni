@@ -165,7 +165,8 @@ AVector<AString> unitsOf(AStringView text) {
         start = i + 1;
     }
     if (start < bytes.size()) {
-        auto sentence = AString(bytes.data() + start, bytes.size() - start).trim();
+        // Alex2772 (13 Dec 2026): owned AString, like the loop above - trim() yields a view into the temporary
+        AString sentence = AString(bytes.data() + start, bytes.size() - start).trim();
         if (!sentence.empty()) {
             units << sentence;
         }
