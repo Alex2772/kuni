@@ -135,6 +135,28 @@ AString snippetFragments(AStringView line, const AVector<int>& lineTerms, const 
 }
 
 /**
+ * @brief The title part of a note name: the name without its leading date and time ("2026-07-08 05-30-38
+ *        Анастасия …" loses the stamp, "1000" loses everything). Empty when the name is a stamp or an id only.
+ */
+AString titlePartOfName(AStringView name) {
+    auto isStampByte = [](char c) {
+        return (c >= '0' && c <= '9') || c == '-' || c == ':' || c == ' ' || c == '.' || c == 'T' || c == '\t';
+    };
+    std::size_t i = 0;
+    while (i < name.size()) {
+        const auto byte = static_cast<unsigned char>(name[i]);
+        if (isStampByte(static_cast<char>(byte))) {
+            ++i;
+        } else if (byte == 0xE2 && i + 2 < name.size()) {
+            i += 3;   // the en or em dash of a time range, three UTF-8 bytes
+        } else {
+            break;
+        }
+    }
+    return AString(AStringView(name).substr(i)).trim(" \t");
+}
+
+/**
  * @brief The line stripped of the markup an opening title line carries: a leading heading marker, `**` pairs and
  *        escaped characters, trimmed - what remains is comparable with the note's title, folded.
  */
@@ -456,6 +478,12 @@ struct LinePiece {
     AString text;
     AVector<int> terms;
     int distinct = 0;
+
+    /**
+     * @brief The line is the note's own title: its first line, or - a digest, a page - the `# title` line the
+     *        body repeats. The passage prefers a content line over it.
+     */
+    bool titleLine = false;
 };
 
 /**
@@ -466,21 +494,35 @@ struct LinePiece {
  */
 AVector<int> selectPassageLines(const AVector<LinePiece>& lines, const AVector<AString>& matchedTerms,
                                 const AMap<AString, int>& termDf) {
-    AVector<int> chosen;
+    // a content line wins over the title line: the note's own name repeated as the first line (a digest's or a
+    // page's `# title` line included) hides the line that states the fact. When only the title line carries the
+    // terms, it is shown as is.
+    AVector<std::size_t> pool;
     for (std::size_t i = 0; i < lines.size(); ++i) {
-        if (lines[i].terms.size() == matchedTerms.size()) {
-            chosen << int(i);
+        if (!lines[i].titleLine) {
+            pool << i;
+        }
+    }
+    if (pool.empty()) {
+        for (std::size_t i = 0; i < lines.size(); ++i) {
+            pool << i;
+        }
+    }
+    AVector<int> chosen;
+    for (std::size_t i = 0; i < pool.size(); ++i) {
+        if (lines[pool[i]].terms.size() == matchedTerms.size()) {
+            chosen << int(pool[i]);
             return chosen;
         }
     }
     std::size_t best = 0;
-    for (std::size_t i = 1; i < lines.size(); ++i) {
-        if (lines[i].distinct > lines[best].distinct) {
+    for (std::size_t i = 1; i < pool.size(); ++i) {
+        if (lines[pool[i]].distinct > lines[pool[best]].distinct) {
             best = i;
         }
     }
-    chosen << int(best);
-    ASet<int> covered(lines[best].terms.begin(), lines[best].terms.end());
+    chosen << int(pool[best]);
+    ASet<int> covered(lines[pool[best]].terms.begin(), lines[pool[best]].terms.end());
     AVector<int> remaining;
     for (std::size_t t = 0; t < matchedTerms.size(); ++t) {
         if (!covered.contains(int(t))) {
@@ -494,10 +536,10 @@ AVector<int> selectPassageLines(const AVector<LinePiece>& lines, const AVector<A
         if (covered.contains(ti) || chosen.size() == 3) {
             continue;
         }
-        for (std::size_t i = 0; i < lines.size(); ++i) {
-            if (lines[i].terms.contains(ti)) {
-                chosen << int(i);
-                for (int t : lines[i].terms) {
+        for (std::size_t i = 0; i < pool.size(); ++i) {
+            if (lines[pool[i]].terms.contains(ti)) {
+                chosen << int(pool[i]);
+                for (int t : lines[pool[i]].terms) {
                     covered << t;
                 }
                 break;
@@ -685,6 +727,16 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
                     return;
                 }
 
+                // the note's own title: an entry with a dated name ("2026-07-08 05-30-38 Анастасия …") opens
+                // with the bold title line; a digest or a page is searched as title + body, so its first line is
+                // the title and the body may repeat it as a `# title` line. Those are the title lines the
+                // passage prefers a content line over.
+                const auto titlePart = titlePartOfName(name);
+                const bool entryTitled = kind == NoteKind::ENTRY && !titlePart.empty();
+                const auto foldedTitle = entry_tools::foldCase(
+                    entryTitled ? titlePart
+                                : stripTitleMarkup(AStringView(foldedBody).substr(0, foldedBody.find('\n'))));
+
                 Candidate candidate;
                 candidate.kind = kind;
                 candidate.name = std::move(name);
@@ -720,6 +772,9 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
                     }
                     if (piece.terms.size() > 0) {
                         piece.text = AString(textBytes.substr(lineStart, lineLen)).trim(" \t");
+                        piece.titleLine = (entryTitled && piece.start == 0) ||
+                                          (kind != NoteKind::ENTRY &&
+                                           entry_tools::foldCase(stripTitleMarkup(piece.text)) == foldedTitle);
                         candidate.lines.push_back(std::move(piece));
                     }
                     if (nl == std::string_view::npos) {

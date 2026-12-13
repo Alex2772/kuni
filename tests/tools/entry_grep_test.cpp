@@ -1135,7 +1135,8 @@ TEST(EntryGrepTest, ContentLineWinsOverTitleLine) {
     auto diaryDir = makeDiaryDir("entry_grep_diary");
     Diary diary({.diaryDir = diaryDir, .openAI = openAI});
 
-    saveEntry(diary, "1000", "**Мефодий и Прохор**\nМефодий и Прохор чинили забор у Лары.");
+    saveEntry(diary, "2026-04-24 00-56-47 Мефодий и Прохор",
+              "**Мефодий и Прохор**\nМефодий и Прохор чинили забор у Лары.");
     writeDigest(diaryDir, "digest-L1-0009 Мефодий", "Мефодий\n# Мефодий\nМефодий чинил забор с Прохором.\n");
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
@@ -1152,6 +1153,7 @@ TEST(EntryGrepTest, ContentLineWinsOverTitleLine) {
     // the entry: both lines carry both terms, the title line is not the passage
     EXPECT_TRUE(result.contains("**Мефодий** и **Прохор** чинили забор у Лары.")) << "result = " << result;
     EXPECT_FALSE(result.contains("\n\n**Мефодий и Прохор**\n\n")) << "result = " << result;
+    EXPECT_FALSE(result.contains("## [[1000]]")) << "result = " << result;
     // the digest: its bare title and its `# title` line are titles, the content line wins
     ASSERT_NE(result.find("## [[digest-L1-0009 Мефодий]]"), AString::NPOS) << "result = " << result;
     EXPECT_TRUE(result.contains("**Мефодий** чинил забор с **Прохор**ом.")) << "result = " << result;
