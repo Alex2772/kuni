@@ -134,3 +134,60 @@ TEST(DiaryPieceUnit, MarkupOnlyPieceIsNotStored) {
     ASSERT_EQ(entries.size(), 1);
     EXPECT_EQ(entries.front().freeformBody, "Нормальная запись про прогулку по вечернему парку и разговоры о будущем");
 }
+
+// =====================================================================
+// diarySaveEntries – the tail must survive the 2-argument wrapper
+// =====================================================================
+
+namespace {
+
+/**
+ * @brief An embedding answer that is not ready yet: the test resolves it by hand.
+ * @details
+ * The resolver is grabbed in the constructor body (AFuture::create runs its body on the calling
+ * thread), the same way ManualSleeperGate does it in SleepConsolidationUnitTest. While the answer
+ * is pending, the save coroutine stays suspended inside the embedding call — so the 2-argument
+ * wrapper returns (and its temporaries die) before the coroutine resumes.
+ */
+struct DeferredEmbeddingGate {
+    AFuture<std::valarray<double>> future = nullptr;
+    AOptional<AFuture<std::valarray<double>>::Resolver> mResolver;
+
+    DeferredEmbeddingGate() {
+        future = AFuture<std::valarray<double>>::create(
+            [this](AFuture<std::valarray<double>>::Resolver resolver) { mResolver = std::move(resolver); });
+    }
+
+    void complete(std::valarray<double> value) { mResolver->supplyValue(std::move(value)); }
+};
+
+}   // namespace
+
+TEST(DiaryPieceUnit, WrapperReturnsBeforeTheSaveCoroutineResumes) {
+    APath("/tmp/kuni_test_diary_piece_tail").removeFileRecursive();
+
+    auto openAI = _new<OpenAIMock>();
+    Diary diary { Diary::Init {
+        .diaryDir = "/tmp/kuni_test_diary_piece_tail",
+        .openAI = openAI,
+    } };
+
+    DeferredEmbeddingGate gate;
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_))
+        .Times(1)   // the diary is empty: the plagiarism check has no entries to embed
+        .WillRepeatedly([&gate](auto&&...) { return gate.future; });
+
+    // the wrapper is a plain function, not a coroutine: it must return while the save coroutine is
+    // suspended inside the deferred embedding call — everything it passed by reference is gone by
+    // the time the coroutine resumes
+    auto future = util::diarySaveEntries(
+        diary,
+        "Нормальная запись про вечер, когда кот свернулся клубком на подоконнике и уснул под тёплым пледом");
+
+    gate.complete(std::valarray<double>(0.0, 3));
+    auto entries = util::await_synchronously(future);
+
+    ASSERT_EQ(entries.size(), 1);
+    EXPECT_EQ(entries.front().freeformBody,
+              "Нормальная запись про вечер, когда кот свернулся клубком на подоконнике и уснул под тёплым пледом");
+}
