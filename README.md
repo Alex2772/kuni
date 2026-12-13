@@ -204,11 +204,11 @@ Embeddings are computed from the visible text (`util::visibleText` — `[[target
 linkified old note needs no re-embedding.
 
 Notes written before that rule are migrated in place by
-`kuni diary-linkify [--digests] [--pages] [--with-aliases] [--apply]`: the same two functions run over the vault —
-entries by default, `--digests` adds the text part of the digest notes, `--pages` the page bodies below their header
-lines (the flags combine). Dry run by default: it reports and writes nothing until `--apply`; the report names the
-mode it ran in, and `--with-aliases` measures the alias mode for one run without touching the config. The headers
-(frontmatter, a digest's title heading and `## Sources` section, a page's `# <title>` line) stay byte for byte, the
+`kuni diary-linkify [--pages] [--with-aliases] [--apply]`: the same two functions run over the vault — entries by
+default, `--pages` the page bodies below their header lines. Digests are not a scope: digests are never rewritten,
+every new digest gets its links when the pyramid builder creates it. Dry run by default: it reports and writes
+nothing until `--apply`; the report names the mode it ran in, and `--with-aliases` measures the alias mode for one
+run without touching the config. The headers (frontmatter, a page's `# <title>` line) stay byte for byte, the
 newline style survives, and a second `--apply` changes nothing. The run also prints the declension measurement: per
 page, the words that start with the title or an alias minus its last one or two letters (a stem of at least three
 codepoints) and are not the name itself — what the exact matching misses.

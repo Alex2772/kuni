@@ -462,8 +462,9 @@ static int pyramidBuildCmd(AStringVector args) {
 /**
  * @brief "diary-linkify" mode: the save-time linking applied to the notes that already exist, in place.
  * @details
- * Entries are the default scope; `--digests` adds the text part of the digest notes and `--pages` the page bodies
- * below their header lines (the flags combine). Dry run by default: the run reports and writes nothing until
+ * Entries are the default scope; `--pages` adds the page bodies below their header lines (the flags combine).
+ * Digests are not a scope: digests are never rewritten — every new digest gets its links when the pyramid builder
+ * creates it. Dry run by default: the run reports and writes nothing until
  * `--apply` is given. The linking wraps exact page titles (aliases behind `misc.linkify_page_aliases`;
  * `--with-aliases` measures the alias mode for one run — the report line names the mode the run ran in). The report
  * also carries the declension measurement — per page, the words that start with the page's title or an alias minus
@@ -474,9 +475,7 @@ static int pyramidBuildCmd(AStringVector args) {
 static int diaryLinkifyCmd(AStringVector args) {
     diary_linkify::Options options { .diaryDir = "data/diary" };
     for (size_t i = 0; i < args.size(); ++i) {
-        if (args[i] == "--digests") {
-            options.digests = true;
-        } else if (args[i] == "--pages") {
+        if (args[i] == "--pages") {
             options.pages = true;
         } else if (args[i] == "--with-aliases") {
             options.linkAliases = true;
@@ -484,7 +483,7 @@ static int diaryLinkifyCmd(AStringVector args) {
             options.apply = true;
         } else {
             std::cerr << "unknown option: " << args[i].toStdString() << "\n"
-                      << "usage: kuni diary-linkify [--digests] [--pages] [--with-aliases] [--apply]" << std::endl;
+                      << "usage: kuni diary-linkify [--pages] [--with-aliases] [--apply]" << std::endl;
             return 2;
         }
     }
@@ -497,10 +496,6 @@ static int diaryLinkifyCmd(AStringVector args) {
         std::cout << (options.apply ? "applied" : "dry run: nothing written; pass --apply to write") << "\n";
         const auto verb = options.apply ? "changed" : "would change";
         std::cout << "entries: {} scanned, {} {}"_format(report.scanned, report.changed, verb) << "\n";
-        if (options.digests) {
-            std::cout << "digests: {} scanned, {} {}"_format(report.scannedDigests, report.changedDigests, verb)
-                      << "\n";
-        }
         if (options.pages) {
             std::cout << "pages: {} scanned, {} {}"_format(report.scannedPages, report.changedPages, verb) << "\n";
         }

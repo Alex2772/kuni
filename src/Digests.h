@@ -169,9 +169,8 @@ public:
     static AString embeddingInput(AStringView title, AStringView text);
 
     /**
-     * @brief True when the line is a heading naming the Sources section (`## Sources`) — the convention the builder
-     *       writes the sources of a digest under. Also used by `kuni diary-linkify`, which must leave that section
-     *       untouched.
+     * @brief True when the line is a heading naming the Sources section (`## Sources`) — the convention the
+     *       builder writes the sources of a digest under.
      */
     [[nodiscard]]
     static bool isSourcesHeading(AStringView line);

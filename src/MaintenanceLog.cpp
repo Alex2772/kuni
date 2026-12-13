@@ -169,9 +169,6 @@ AJson Fields::toJson() const {
     put("scanned_entries", scannedEntries);
     put("changed_entries", changedEntries);
     put("links_entries", linksEntries);
-    put("scanned_digests", scannedDigests);
-    put("changed_digests", changedDigests);
-    put("links_digests", linksDigests);
     put("scanned_pages", scannedPages);
     put("changed_pages", changedPages);
     put("links_pages", linksPages);

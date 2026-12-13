@@ -5,7 +5,6 @@
 
 #include "DiaryLinkify.h"
 
-#include "Digests.h"
 #include "Pages.h"
 #include "config.h"
 #include "tools/page_common.h"
@@ -70,24 +69,6 @@ std::size_t titleHeadingEnd(AStringView text, std::size_t from, std::size_t to) 
         pos = eol + 1;
     }
     return from;
-}
-
-/**
- * @brief Start of the `## Sources` heading within the text, `text.size()` when there is none.
- */
-std::size_t sourcesHeadingStart(AStringView text, std::size_t from) {
-    for (auto pos = from; pos < text.size();) {
-        const auto eol = text.find('\n', pos);
-        const auto line = util::stripCarriageReturn(text.substr(pos, std::min(eol, text.size()) - pos));
-        if (Digests::isSourcesHeading(line)) {
-            return pos;
-        }
-        if (eol == std::string_view::npos) {
-            break;
-        }
-        pos = eol + 1;
-    }
-    return text.size();
 }
 
 /**
@@ -366,29 +347,6 @@ Report run(const Options& options) {
         }
     }
 
-    if (options.digests) {
-        for (const auto& path : mdFiles(options.diaryDir / "digests")) {
-            auto text = readNote(path);
-            const auto headerEnd = bodyOffsetOf(text);
-            // the text part lives between the title heading and the `## Sources` section; both stay as they are
-            const auto sourcesStart = sourcesHeadingStart(text, headerEnd);
-            const auto titleEnd = titleHeadingEnd(text, headerEnd, sourcesStart);
-            ++report.scannedDigests;
-            const auto processed = processNote(pageList, counters, options.apply, linkAliases,
-                                               AStringView(text).substr(titleEnd, sourcesStart - titleEnd),
-                                               AStringView(text).substr(0, titleEnd),
-                                               AStringView(text).substr(sourcesStart));
-            if (processed.rewritten) {
-                ++report.changedDigests;
-                report.links += processed.linksAdded;
-                report.linksDigests += processed.linksAdded;
-                if (options.apply) {
-                    AFileOutputStream(path) << *processed.rewritten;
-                }
-            }
-        }
-    }
-
     if (options.pages) {
         for (const auto& path : mdFiles(options.diaryDir / "pages")) {
             auto text = readNote(path);
@@ -442,9 +400,6 @@ Report run(const Options& options) {
                            .scannedEntries = static_cast<int>(report.scanned),
                            .changedEntries = static_cast<int>(report.changed),
                            .linksEntries = static_cast<int>(report.linksEntries),
-                           .scannedDigests = static_cast<int>(report.scannedDigests),
-                           .changedDigests = static_cast<int>(report.changedDigests),
-                           .linksDigests = static_cast<int>(report.linksDigests),
                            .scannedPages = static_cast<int>(report.scannedPages),
                            .changedPages = static_cast<int>(report.changedPages),
                            .linksPages = static_cast<int>(report.linksPages),

@@ -54,11 +54,9 @@ struct Fixture {
         });
     }
 
-    diary_linkify::Report run(bool digests = false, bool pagesScope = false, bool apply = false,
-                              bool linkAliases = false) {
+    diary_linkify::Report run(bool pagesScope = false, bool apply = false, bool linkAliases = false) {
         return diary_linkify::run(diary_linkify::Options {
           .diaryDir = dir,
-          .digests = digests,
           .pages = pagesScope,
           .apply = apply,
           .linkAliases = linkAliases,
@@ -66,7 +64,6 @@ struct Fixture {
     }
 
     APath entry(AStringView stem) { return dir / (AString(stem) + ".md"); }
-    APath digest(AStringView stem) { return dir / "digests" / (AString(stem) + ".md"); }
     APath page(AStringView stem) { return dir / "pages" / (AString(stem) + ".md"); }
 };
 
@@ -115,7 +112,7 @@ TEST(DiaryLinkifyTest, ApplyChangesTheBodyOnlyAndKeepsTheHeaderBytes) {
               "---\nid: 1739000003\nscore: 0\nlastUsed: \"never\"\nusageCount: 3\n---\n"
               "Незнакомец постучал в дверь, запись про это длинная и подробная");
 
-    const auto report = f.run(false, false, true);
+    const auto report = f.run(false, true);
 
     EXPECT_EQ(report.scanned, 3);
     EXPECT_EQ(report.changed, 2);
@@ -138,9 +135,9 @@ TEST(DiaryLinkifyTest, ApplyIsIdempotent) {
               "---\nid: 1739000001\nscore: 0\nlastUsed: \"never\"\nusageCount: 3\n---\n"
               "Лиса кормит кота Пётра Смирнова у соседки, запись довольно длинная для теста");
 
-    f.run(false, false, true);
+    f.run(false, true);
     const auto once = readNote(f.entry("2026-04-16 12-59-21 вечер"));
-    const auto second = f.run(false, false, true);
+    const auto second = f.run(false, true);
     const auto twice = readNote(f.entry("2026-04-16 12-59-21 вечер"));
 
     // «Пётра Смирнова» is a declension form: the exact matching does not link it (and so neither does the second run)
@@ -149,37 +146,6 @@ TEST(DiaryLinkifyTest, ApplyIsIdempotent) {
     EXPECT_EQ(twice, once);
     EXPECT_EQ(second.changed, 0);
     EXPECT_EQ(second.links, 0);
-}
-
-TEST(DiaryLinkifyTest, DigestScopeLeavesTitleAndSourcesUntouched) {
-    Fixture f;
-    (f.dir / "digests").makeDirs();
-    writeNote(f.digest("digest-L1-0001 неделя"),
-              "# Неделя Лиса\n"
-              "текст про Лиса и про дела, довольно длинный текст для теста.\n"
-              "\n"
-              "## Sources\n"
-              "- 2026-04-16 12-59-21 вечер\n"
-              "- [[Белка]]\n");
-
-    const auto dryRun = f.run(true);
-    EXPECT_EQ(dryRun.scannedDigests, 1);
-    EXPECT_EQ(dryRun.changedDigests, 1);
-    EXPECT_EQ(dryRun.links, 1);
-    // a dry run writes nothing
-    EXPECT_FALSE(readNote(f.digest("digest-L1-0001 неделя")).contains("[[Лиса]]"));
-
-    const auto report = f.run(true, false, true);
-    EXPECT_EQ(report.changedDigests, 1);
-
-    // only the text part is rewritten: the title heading keeps its bare name, the Sources section is untouched
-    EXPECT_EQ(readNote(f.digest("digest-L1-0001 неделя")),
-              "# Неделя Лиса\n"
-              "текст про [[Лиса]] и про дела, довольно длинный текст для теста.\n"
-              "\n"
-              "## Sources\n"
-              "- 2026-04-16 12-59-21 вечер\n"
-              "- [[Белка]]\n");
 }
 
 TEST(DiaryLinkifyTest, PageScopeLinksOthersButNotItselfAndKeepsTheHeader) {
@@ -191,7 +157,7 @@ TEST(DiaryLinkifyTest, PageScopeLinksOthersButNotItselfAndKeepsTheHeader) {
               "соседка сверху, её зовут Пётр Смирнов. Белка помогает ей с ремонт\n");
 
     const auto before = readNote(f.page("Лиса"));
-    const auto report = f.run(false, true, true);
+    const auto report = f.run(true, true);
     const auto after = readNote(f.page("Лиса"));
 
     EXPECT_EQ(report.scannedPages, 2);   // both page notes are scanned, «Белка» among them
@@ -257,7 +223,7 @@ TEST(DiaryLinkifyTest, AliasesNotWrappedByDefault) {
               "---\nid: 1739000001\nscore: 0\nlastUsed: \"never\"\nusageCount: 3\n---\n"
               "Лиса кормит кота, Хвостачка дремлет, запись довольно длинная для теста");
 
-    const auto report = f.run(false, false, true);
+    const auto report = f.run(false, true);
     EXPECT_FALSE(report.linkAliases);
     EXPECT_EQ(report.links, 1);   // the title only
     EXPECT_EQ(readNote(f.entry("2026-04-16 12-59-21 вечер")),
@@ -272,7 +238,7 @@ TEST(DiaryLinkifyTest, AliasesWrappedWithTheFlag) {
               "Лиса кормит кота, Хвостачка дремлет, запись довольно длинная для теста");
 
     // --with-aliases measures the alias mode for one run
-    const auto report = f.run(false, false, true, true);
+    const auto report = f.run(false, true, true);
     EXPECT_TRUE(report.linkAliases);
     EXPECT_EQ(report.links, 2);
     EXPECT_EQ(readNote(f.entry("2026-04-16 12-59-21 вечер")),
@@ -289,7 +255,7 @@ TEST(DiaryLinkifyTest, AliasesWrappedWithTheKnob) {
     writeNote(f.entry("2026-04-16 12-59-21 вечер"),
               "---\nid: 1739000001\nscore: 0\nlastUsed: \"never\"\nusageCount: 3\n---\n"
               "Лиса кормит кота, Хвостачка дремлет, запись довольно длинная для теста");
-    const auto report = f.run(false, false, true);
+    const auto report = f.run(false, true);
     const_cast<Config&>(config()).linkifyPageAliases = savedKnob;
 
     EXPECT_TRUE(report.linkAliases);
@@ -335,7 +301,6 @@ TEST(DiaryLinkifyTest, DryRunJournalsAppliedFalse) {
     EXPECT_EQ(event["scanned_entries"].asLongInt(), 1);
     EXPECT_EQ(event["changed_entries"].asLongInt(), 1);
     EXPECT_EQ(event["links_entries"].asLongInt(), 1);
-    EXPECT_EQ(event["scanned_digests"].asLongInt(), 0);
     EXPECT_EQ(event["scanned_pages"].asLongInt(), 0);
     EXPECT_TRUE(event["seconds"].isNumber());
     EXPECT_EQ(event["trigger"].asString(), "cli");

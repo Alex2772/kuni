@@ -17,12 +17,12 @@
  * The save path links every occurrence of an existing page's title when a piece is written (aliases behind
  * `misc.linkify_page_aliases`); the notes written before that rule stayed unlinked. This command runs the same two
  * functions over the vault, in place. The notes' own headers stay byte for byte — the frontmatter (a legacy one-line
- * JSON header included), a digest's title heading and its `## Sources` section, a page's `# <title>` line — only the
- * prose is rewritten, and the newline style survives (the transform never touches a `\r`).
+ * JSON header included), a page's `# <title>` line — only the prose is rewritten, and the newline style survives
+ * (the transform never touches a `\r`). Digests are not a scope: the owner ruled digests are never rewritten —
+ * every new digest gets its links when the pyramid builder creates it.
  *
- * Entries are the default scope; `--digests` adds the text part of the digest notes and `--pages` the page bodies
- * below their header lines. Dry run by default: the run reports and writes nothing until `--apply` is given.
- * Idempotent: a second `--apply` changes nothing.
+ * Entries are the default scope; `--pages` adds the page bodies below their header lines. Dry run by default: the
+ * run reports and writes nothing until `--apply` is given. Idempotent: a second `--apply` changes nothing.
  *
  * // Alex2772 (11 Dec 2026): the one deliberate exception to "diary entries are append-or-delete; never edit an
  * entry in place". The linkify is mechanical — it wraps the names the notes already carry into `[[]]` and changes
@@ -35,11 +35,6 @@ struct Options {
      * @brief Directory of the diary vault (the working directory's `data/diary`).
      */
     APath diaryDir;
-
-    /**
-     * @brief Also process the text part of the digest notes (`digests/`, between the title heading and `## Sources`).
-     */
-    bool digests = false;
 
     /**
      * @brief Also process the page bodies below their header lines (`pages/`).
@@ -106,12 +101,6 @@ struct Report {
     std::size_t changed = 0;
 
     /**
-     * @brief Digest notes (`--digests`): scanned and changed.
-     */
-    std::size_t scannedDigests = 0;
-    std::size_t changedDigests = 0;
-
-    /**
      * @brief Page notes (`--pages`): scanned and changed.
      */
     std::size_t scannedPages = 0;
@@ -126,7 +115,6 @@ struct Report {
      * @brief The same links broken out per scope (`links` is their sum), for the maintenance journal.
      */
     std::size_t linksEntries = 0;
-    std::size_t linksDigests = 0;
     std::size_t linksPages = 0;
 
     /**

@@ -35,9 +35,9 @@
  *   rejected); `pyramid.done` {built, failed, failed_transport, failed_format, given_up, kept, levels,
  *   entries_used, entries_skipped, seconds, stopped_by} — `stopped_by` is one of `complete`, `limit`, `budget`,
  *   `aborted`;
- * - `linkify.done` {applied, mode, scanned_entries, changed_entries, links_entries, scanned_digests,
- *   changed_digests, links_digests, scanned_pages, changed_pages, links_pages, seconds} — `mode` is `titles` or
- *   `titles+aliases`; a dry run is journaled too, with `applied: false`;
+ * - `linkify.done` {applied, mode, scanned_entries, changed_entries, links_entries, scanned_pages, changed_pages,
+ *   links_pages, seconds} — `mode` is `titles` or `titles+aliases`; a dry run is journaled too, with
+ *   `applied: false`;
  * - `page.written` {title, created, entries_linked?, dropped_aliases?} — each page the save path writes in a
  *   dump, `dropped_aliases` naming what the collision rule stripped;
  *   `page.rebuilt` {title, body_before, body_after} — a harness-owned page the refresh rebuilt (the nightly
@@ -143,9 +143,6 @@ struct Fields {
     AOptional<int> scannedEntries;   ///< linkify.done per scope.
     AOptional<int> changedEntries;   ///< linkify.done per scope.
     AOptional<int> linksEntries;     ///< linkify.done per scope.
-    AOptional<int> scannedDigests;   ///< linkify.done per scope.
-    AOptional<int> changedDigests;   ///< linkify.done per scope.
-    AOptional<int> linksDigests;     ///< linkify.done per scope.
     AOptional<int> scannedPages;     ///< linkify.done per scope.
     AOptional<int> changedPages;     ///< linkify.done per scope.
     AOptional<int> linksPages;       ///< linkify.done per scope.
