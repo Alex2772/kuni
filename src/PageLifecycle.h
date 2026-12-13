@@ -20,12 +20,18 @@
  * @details
  * During sleep the harness runs an entity pass over the entries it has not seen yet: a self-hosted LLM lists the
  * entities an entry mentions, and code compares them with the existing pages. A name that {@link PAGE_ENTRIES_MIN}
- * or more entries mention and that has no page gets one — created by the harness from a draft the LLM writes in the
- * character's own voice; the harness writes a page only at creation and never overwrites a page file, which alone
- * keeps hand-edited pages safe (no flag needed). Names with one or two entries are not pages: they are candidates,
- * listed for the character in the tail of the next dump so she decides herself. A page with
- * {@link PAGE_GROWN_NEW_ENTRIES} or more linked entries newer than its file is listed as grown and she rewrites it
- * herself — the harness never rewrites an existing page.
+ * or more entries mention and that has no page gets one — built by code from the digest pyramid
+ * ({@link page_view::build}, no model writes a page): verbatim units of the top layers that name the subject, then
+ * the `## Подробнее` section. Names with one or two entries are not pages: they are candidates, listed for the
+ * character in the tail of the next dump so she decides herself. A page with {@link PAGE_GROWN_NEW_ENTRIES} or
+ * more linked entries newer than its file is listed as grown and she rewrites it herself.
+ *
+ * A page the harness wrote is owned by the harness: its body fingerprint rides in the state
+ * (`State::Page::ownedBodyFp`), and the page is rebuilt by {@link refreshPages} when the set of digests naming its
+ * subject changes — the file name and the frontmatter stay, only the body is rewritten, so links that point at the
+ * page keep resolving. A page whose body no longer matches the fingerprint was edited by a hand and is never
+ * rebuilt automatically; a page without a record counts as hand-made. `kuni pages-rebuild` runs the same refresh by
+ * hand: a dry run by default, `--title` names pages, and only `--force` touches hand-made and hand-edited ones.
  *
  * Name resolution is conservative: case- and whitespace-folded, a spelling matches a page title or alias, or it
  * does not. Names are never merged by similarity, containment or an LLM call — only spellings identical after that
@@ -36,8 +42,9 @@
  * every pass.
  *
  * Everything is journaled through {@link maintenance_log}: `pages.pass`, `pages.list_enqueued`,
- * `pages.list_delivered` (the dump that carried the tail), `pages.list_acted` (what she wrote of the listed pages)
- * and `page.written` per page the pass created.
+ * `pages.list_delivered` (the dump that carried the tail), `pages.list_acted` (what she wrote of the listed pages),
+ * `page.written` per page the pass created and `page.rebuilt` / `page.rebuild` per page the refresh rebuilt or
+ * skipped.
  */
 namespace page_lifecycle {
 
@@ -47,25 +54,16 @@ namespace page_lifecycle {
  *       seven days between listings of a candidate, 50 pages a pass, five failed requests stop the pass). Ask for a
  *       knob instead of changing one here.
  */
-constexpr int PAGE_ENTRIES_MIN = 3;              ///< entries that mention a name before it becomes a page.
-constexpr int PAGE_GROWN_NEW_ENTRIES = 10;       ///< new linked entries since the page was written before it is grown.
-constexpr std::size_t LIST_MAX_PER_KIND = 5;     ///< at most this many grown pages and this many candidates in one list.
-constexpr std::int64_t LISTED_TODAY_SECONDS = 86'400;         ///< a page or name is listed at most once a day.
-constexpr std::int64_t CANDIDATE_LIST_COOLDOWN = 7 * 86'400;  ///< a candidate is not listed again within seven days.
+constexpr int PAGE_ENTRIES_MIN = 3;            ///< entries that mention a name before it becomes a page.
+constexpr int PAGE_GROWN_NEW_ENTRIES = 10;     ///< new linked entries since the page was written before it is grown.
+constexpr std::size_t LIST_MAX_PER_KIND = 5;   ///< at most this many grown pages and this many candidates in one list.
+constexpr std::int64_t LISTED_TODAY_SECONDS = 86'400;          ///< a page or name is listed at most once a day.
+constexpr std::int64_t CANDIDATE_LIST_COOLDOWN = 7 * 86'400;   ///< a candidate is not listed again within seven days.
 constexpr std::size_t MAX_PAGES_PER_PASS = 50;   ///< page creations in one pass; the rest wait for the next sleep.
 constexpr int MAX_CONSECUTIVE_FAILURES = 5;      ///< failed requests in a row that stop the pass (`maintenance.error`).
-constexpr int MAX_ATTEMPTS = 2;                  ///< one request plus one retry of an unparsable answer.
 constexpr int ENTRY_GIVE_UP_AFTER = 3;           ///< failed passes before an entry is given up for good.
-constexpr int DRAFT_GIVE_UP_AFTER = 3;           ///< failed passes before a name's page draft is given up for good.
-constexpr std::size_t MIN_ALIAS_CODEPOINTS = 3;  ///< a shorter spelling is noise, never an alias.
-constexpr std::size_t NOTE_MIN_CODEPOINTS = 80;  ///< a shorter draft note is junk.
-constexpr std::size_t NOTE_MAX_CODEPOINTS = 3'000;  ///< a longer draft note is a digest, not a page.
-constexpr std::size_t DRAFT_OPENING_CODEPOINTS = 600;   ///< the opening of one entry in the draft prompt.
-constexpr std::size_t DRAFT_BUDGET_CODEPOINTS = 8'000;  ///< the total budget of the entries in the draft prompt.
-constexpr std::size_t EXTRACT_BODY_CODEPOINTS = 4'000;  ///< the body cap of one entry in the extraction prompt.
-constexpr int ABOUT_CHECK_MAX_TOKENS = 120;           ///< the model check's answer is one small JSON object.
-constexpr int ABOUT_OTHER_NAME_MAX = 3;               ///< occurrences of another page's name that reject a draft.
-constexpr std::size_t ABOUT_NAME_MIN_CODEPOINTS = 3;  ///< one- and two-letter names never count in the about check.
+constexpr std::size_t MIN_ALIAS_CODEPOINTS = 3;          ///< a shorter spelling is noise, never an alias.
+constexpr std::size_t EXTRACT_BODY_CODEPOINTS = 4'000;   ///< the body cap of one entry in the extraction prompt.
 
 /**
  * @brief One entity item the extraction returned: the name as the entry spells it and the other spellings of the
@@ -146,9 +144,8 @@ struct State {
     struct Name {
         AStringVector spellings;   ///< every spelling met, in first-seen order; the most frequent becomes the title.
         AVector<int> spellingCounts;   ///< occurrences, parallel to `spellings`.
-        ASet<AString> entries;     ///< note names mentioning the name.
+        ASet<AString> entries;         ///< note names mentioning the name.
         std::int64_t lastListed = 0;   ///< unix seconds it was last listed as a candidate; 0 = never.
-        int draftFailures = 0;     ///< failed page-draft passes (a draft is given up after DRAFT_GIVE_UP_AFTER).
     };
 
     struct Page {
@@ -156,13 +153,29 @@ struct State {
         std::int64_t mtime = 0;        ///< the page file's modification time, unix seconds.
         int newEntries = 0;            ///< linked entries newer than `mtime`, since the last reset.
         std::int64_t lastListed = 0;   ///< unix seconds it was last listed as grown; 0 = never.
+
+        /**
+         * @brief Fingerprint of the body the harness wrote (empty = no record: the page counts as hand-made).
+         * @details
+         * The ownership record: {@link refreshPages} recomputes the fingerprint of the body as it is on disk, and a
+         * mismatch means a hand edited the page — such a page is never rebuilt automatically.
+         */
+        AString ownedBodyFp;
+
+        /**
+         * @brief Fingerprint of the set of digests that named the subject when the body was written (empty = unknown).
+         * @details
+         * The rebuild trigger: the set changed means the body may cite dead digests or miss new ones, so a
+         * harness-owned page is rebuilt.
+         */
+        AString ownedDigestsFp;
     };
 
-    ASet<AString> scanned;                    ///< note names the entity pass has processed.
-    AMap<AString, int> entryFailures;         ///< note name -> failed passes in a row (extraction).
-    AMap<AString, Name> names;                ///< unmatched names with the entries that mention them.
-    AMap<AString, Page> pages;                ///< every existing page: its mtime and the count of new linked entries.
-    PendingList pending;                      ///< the list waiting for the next dump (the newer one replaces it).
+    ASet<AString> scanned;              ///< note names the entity pass has processed.
+    AMap<AString, int> entryFailures;   ///< note name -> failed passes in a row (extraction).
+    AMap<AString, Name> names;          ///< unmatched names with the entries that mention them.
+    AMap<AString, Page> pages;          ///< every existing page: its mtime and the count of new linked entries.
+    PendingList pending;                ///< the list waiting for the next dump (the newer one replaces it).
 };
 
 /**
@@ -243,11 +256,11 @@ struct PassOptions {
  * @brief What one pass did.
  */
 struct PassResult {
-    int entriesScanned = 0;        ///< entries the pass processed (extracted or given up).
-    int requests = 0;              ///< chat requests the pass made (extraction and drafts).
-    int pagesCreated = 0;          ///< pages the harness created.
+    int entriesScanned = 0;   ///< entries the pass processed (extracted or given up).
+    int requests = 0;         ///< chat requests the pass made (extraction and drafts).
+    int pagesCreated = 0;     ///< pages the harness created.
     AStringVector createdTitles;
-    AStringVector grownTitles;     ///< pages enqueued as grown (the list, not the whole pool).
+    AStringVector grownTitles;        ///< pages enqueued as grown (the list, not the whole pool).
     AStringVector candidatesTitles;   ///< names enqueued as candidates (the list, not the whole pool).
 
     /**
@@ -296,40 +309,61 @@ AString renderListTail(const PendingList& list);
 AOptional<std::int64_t> entryDateUnix(const Diary::EntryEx& entry);
 
 /**
- * @brief The mechanical about-subject check of a draft: whole-word counts of the subject's own names (its title
- *       and aliases) against every other page's titles and aliases, all folded the way the app folds names.
+ * @brief One refresh of the harness-owned pages: rebuild a page when the set of digests naming its subject changed.
  * @details
- * Another page's name outnumbering the subject's own, or occurring more than {@link ABOUT_OTHER_NAME_MAX} times,
- * means the draft is about somebody else - a wrong page is worse than no page, and a page that swallowed a
- * stranger once cost a person his own page. One- and two-letter names ({@link ABOUT_NAME_MIN_CODEPOINTS}) never
- * count: too short to mean anybody.
- *
- * @return the rejection reason, nullopt when the draft passed.
+ * Serves the nightly refresh (after the pyramid step, `all = true`, `apply = true`) and `kuni pages-rebuild` (a dry
+ * run by default). A page is rebuilt only when the harness owns it — its body fingerprint in the state matches the
+ * body on disk; a mismatched fingerprint is a hand edit, a missing one is a hand-made page, and `force` (with
+ * `titles`) is the only way past either. The rebuilt page keeps its file name and its frontmatter — only the body
+ * changes, so every link pointing at the page keeps resolving. No model calls: the body comes from
+ * {@link page_view::build}, and the digests are only ever read, never written.
  */
-AOptional<AString> aboutRejectReason(AStringView note,
-                                     const AStringVector& subjectNames,
-                                     const AVector<Pages::Page>& otherPages);
+struct RefreshOptions {
+    APath diaryDir;
 
-/**
- * @brief The model check's verdict over the draft: is this page mainly about the subject of the title?
- * @details
- * The answer is the one JSON object `prompts/page_about_check` asks for, {"about": true|false}. The question is
- * whether, not whom: a first-person draft often never names its subject, and the judge describing the person by
- * their role is still a page about the subject. true accepts; false rejects; an answer that names a different
- * existing page rejects; an answer naming the subject or a role accepts; an answer that does not parse rejects.
- */
-struct AboutVerdict {
-    bool accepted = false;          ///< the draft may become the page.
-    bool unparsable = false;        ///< the answer could not be parsed at all (the `model-unparsable` reason).
-    AOptional<AString> name;        ///< when the judge answered with a name instead of the boolean.
+    /**
+     * @brief False: nothing is written (neither pages nor the state), every decision is only journaled.
+     */
+    bool apply = false;
+
+    /**
+     * @brief Consider every harness-owned page (a hand-made page is considered and skipped with its reason).
+     */
+    bool all = false;
+
+    /**
+     * @brief Consider these pages, by title or alias (folded). With `force`, hand-made and hand-edited ones among
+     *       them are rebuilt too.
+     */
+    AStringVector titles;
+
+    /**
+     * @brief Rebuild hand-made and hand-edited pages among the `titles` selection.
+     */
+    bool force = false;
+
+    /**
+     * @brief The maintenance journal session of the run (the sleep passes its session); without one the events go
+     *       out with an empty session and `trigger = "pages-rebuild"`.
+     */
+    AOptional<maintenance_log::Session> session;
+
+    /**
+     * @brief The current unix time; tests pin it, a real run takes the clock.
+     */
+    AOptional<std::int64_t> now;
 };
 
 /**
- * @brief Runs the model check's answer through the verdict rules above.
+ * @brief What one refresh did.
  */
-AboutVerdict aboutCheckVerdict(AStringView answer,
-                               const AString& title,
-                               const AStringVector& subjectNames,
-                               const AVector<Pages::Page>& otherPages);
+struct RefreshResult {
+    int considered = 0;            ///< pages the refresh made a decision about.
+    int rebuilt = 0;               ///< pages whose body was rewritten (`apply` only).
+    int wouldRebuild = 0;          ///< pages a dry run would rebuild.
+    AStringVector rebuiltTitles;   ///< the titles of the rebuilt pages.
+};
+
+AFuture<RefreshResult> refreshPages(RefreshOptions options, Diary& diary);
 
 }   // namespace page_lifecycle

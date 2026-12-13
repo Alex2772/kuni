@@ -287,8 +287,10 @@ public:
      * the end (no time budget; only five failed requests in a row or a per-entry give-up stop it early) and is
      * journaled through the sleep's session; a pass that stopped on failures does not prevent the pyramid. Then
      * `pyramid::buildIncremental` over the diary, which stops on three digests failed in a row (an endpoint that
-     * went away must not burn the whole night); whatever it does not finish waits for the next sleep. No time
-     * limit: a sleep that ends early is extended until this returns (see SleepConsolidation.h).
+     * went away must not burn the whole night); whatever it does not finish waits for the next sleep. Last the
+     * harness-owned pages are refreshed over the pyramid the same night wrote: a page whose digests changed is
+     * rebuilt, keeping its file name and frontmatter. No time limit: a sleep that ends early is extended until
+     * this returns (see SleepConsolidation.h).
      */
     AFuture<sleep_consolidation::Outcome> consolidateWhileAsleep(const maintenance_log::Session& session) {
         // Alex2772 (11 Dec 2026): the page pass runs before the pyramid, so the digests of the same night link
@@ -309,6 +311,19 @@ public:
         };
         try {
             const auto result = co_await pyramid::buildIncremental(std::move(options), diary());
+            // Alex2772 (13 Dec 2026): the refresh runs after the pyramid, over the digests this night wrote; a
+            // refresh that fails does not fail the sleep.
+            try {
+                co_await page_lifecycle::refreshPages(
+                  page_lifecycle::RefreshOptions { .diaryDir = diary().directory(),
+                                                   .apply = true,
+                                                   .all = true,
+                                                   .session = session },
+                  diary());
+            } catch (const AException& e) {
+                maintenance_log::log(session, "maintenance.error",
+                                     { .stage = "pages.refresh", .what = e.getMessage() });
+            }
             co_return sleep_consolidation::Outcome {
               .journalOutcome = result.abortedAfterFailures > 0 ? AString("aborted") : AString("done"),
             };

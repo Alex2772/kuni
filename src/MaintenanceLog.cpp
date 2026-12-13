@@ -30,10 +30,14 @@ AString utcTimestamp() {
     const auto day = std::chrono::floor<std::chrono::days>(now);
     const std::chrono::year_month_day ymd { day };
     const std::chrono::hh_mm_ss hms { std::chrono::duration_cast<std::chrono::milliseconds>(now - day) };
-    return "{}-{:02d}-{:02d}T{:02d}:{:02d}:{:02d}.{:03d}Z"_format(int(ymd.year()), unsigned(ymd.month()),
-                                                                  unsigned(ymd.day()), hms.hours().count(),
-                                                                  hms.minutes().count(), hms.seconds().count(),
-                                                                  static_cast<int>(hms.subseconds().count()));
+    return "{}-{:02d}-{:02d}T{:02d}:{:02d}:{:02d}.{:03d}Z"_format(
+        int(ymd.year()),
+        unsigned(ymd.month()),
+        unsigned(ymd.day()),
+        hms.hours().count(),
+        hms.minutes().count(),
+        hms.seconds().count(),
+        static_cast<int>(hms.subseconds().count()));
 }
 
 /**
@@ -46,8 +50,8 @@ AString sessionId() {
         std::unique_lock lock(gMutex);
         return *std::localtime(&t);
     }();
-    return "{:04d}{:02d}{:02d}-{:02d}{:02d}{:02d}"_format(local.tm_year + 1900, local.tm_mon + 1, local.tm_mday,
-                                                          local.tm_hour, local.tm_min, local.tm_sec);
+    return "{:04d}{:02d}{:02d}-{:02d}{:02d}{:02d}"_format(
+        local.tm_year + 1900, local.tm_mon + 1, local.tm_mday, local.tm_hour, local.tm_min, local.tm_sec);
 }
 
 /**
@@ -73,9 +77,7 @@ AString mirrorValue(const AJson& value) {
 /**
  * @brief The line as bytes: terminated by \n, ready to append.
  */
-AString serializeLine(const AJson& line) {
-    return AJson::toString(line) + "\n";
-}
+AString serializeLine(const AJson& line) { return AJson::toString(line) + "\n"; }
 
 void appendToFile(const AString& bytes) {
     try {
@@ -84,8 +86,7 @@ void appendToFile(const AString& bytes) {
     } catch (const AException& e) {
         if (!gWarnedOnce) {
             gWarnedOnce = true;
-            ALogger::warn(LOG_TAG) << "the journal is not writable (" << gFile << "): " << e.getMessage()
-                                   << " — the runs carry on without it";
+            ALogger::warn(LOG_TAG) << "the journal is not writable (" << gFile << "): " << e.getMessage() << " — the runs carry on without it";
         }
     }
 }
@@ -152,7 +153,8 @@ AJson Fields::toJson() const {
     put("title", title);
     put("created", created);
     put("entries_linked", entriesLinked);
-    put("about", about);
+    put("body_before", bodyBefore);
+    put("body_after", bodyAfter);
     putList("dropped_aliases", droppedAliases);
     put("pages_created", pagesCreated);
     put("pages_updated", pagesUpdated);
@@ -209,12 +211,8 @@ Session begin(AStringView trigger) {
     return session;
 }
 
-void log(const Session& session, AStringView event, Fields fields) {
-    journal(session, event, fields);
-}
+void log(const Session& session, AStringView event, Fields fields) { journal(session, event, fields); }
 
-void end(const Session& session, Fields fields) {
-    journal(session, "session.end", std::move(fields));
-}
+void end(const Session& session, Fields fields) { journal(session, "session.end", std::move(fields)); }
 
 }   // namespace maintenance_log

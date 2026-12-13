@@ -726,6 +726,84 @@ static int pagesBootstrapCmd(AStringVector args) {
     }
 }
 
+/**
+ * @brief "pages-rebuild" mode: one refresh of the harness-owned pages by hand (see PageLifecycle.h,
+ *       refreshPages). A dry run by default: every page it would rebuild is reported and journaled, nothing is
+ *       written. `--apply` writes; `--all` covers every harness-owned page (a hand-made page is considered and
+ *       skipped with its reason); `--title <t>` names pages (repeatable), and only together with `--force` do
+ *       hand-made and hand-edited ones among them get rebuilt. No model calls: the body comes from the digest
+ *       pyramid, and the digests are only read, never written.
+ */
+static int pagesRebuildCmd(AStringVector args) {
+    bool apply = false;
+    bool all = false;
+    bool force = false;
+    AStringVector titles;
+    for (size_t i = 0; i < args.size(); ++i) {
+        if (args[i] == "--apply") {
+            apply = true;
+        } else if (args[i] == "--all") {
+            all = true;
+        } else if (args[i] == "--force") {
+            force = true;
+        } else if (args[i] == "--title" && i + 1 < args.size()) {
+            titles << args[++i];
+        } else {
+            std::cerr << "unknown option: " << args[i].toStdString() << "\n"
+                      << "usage: kuni pages-rebuild [--apply] [--all] [--title <t>]... [--force]" << std::endl;
+            return 2;
+        }
+    }
+    if (!all && titles.empty()) {
+        std::cerr << "nothing to do: pass --all or --title <t>" << std::endl;
+        return 2;
+    }
+    IEventLoop::Handle h(&gEventLoop);
+    const auto session = maintenance_log::begin("cli");
+    const auto startedAt = std::chrono::steady_clock::now();
+    try {
+        auto openAI = _new<OpenAIChatImpl>();
+        Diary diary(Diary::Init { .diaryDir = "data/diary", .openAI = _<IOpenAIChat>(openAI) });
+        page_lifecycle::RefreshOptions options { .diaryDir = "data/diary",
+                                                 .apply = apply,
+                                                 .all = all,
+                                                 .titles = titles,
+                                                 .force = force,
+                                                 .session = session };
+        auto future = page_lifecycle::refreshPages(std::move(options), diary);
+        while (!future.hasResult()) {
+            gEventLoop.iteration();
+        }
+        const auto result = *future;
+        if (!result.rebuiltTitles.empty()) {
+            std::cout << "rebuilt: " << result.rebuiltTitles.join(", ") << "\n";
+        } else if (apply) {
+            std::cout << "nothing rebuilt\n";
+        }
+        if (result.wouldRebuild > 0) {
+            std::cout << "dry run: {} page(s) would be rebuilt; pass --apply to write\n"_format(
+              result.wouldRebuild);
+        }
+        std::cout << "pages-rebuild: {} page(s) considered, {} rebuilt, {} would be rebuilt\n"_format(
+          result.considered, result.rebuilt, result.wouldRebuild);
+        maintenance_log::end(session,
+                             { .outcome = "done",
+                               .seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                                                         startedAt)
+                                            .count() });
+        return 0;
+    } catch (const AException& e) {
+        maintenance_log::end(session,
+                             { .outcome = "failed",
+                               .error = e.getMessage(),
+                               .seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                                                         startedAt)
+                                            .count() });
+        std::cerr << "pages-rebuild failed: " << e.getMessage().toStdString() << std::endl;
+        return 1;
+    }
+}
+
 AUI_ENTRY {
     config();   // load config
     // the maintenance journal is on in every mode (the app, the proxy, the CLI commands that journal); until a run
@@ -755,6 +833,9 @@ AUI_ENTRY {
     }
     if (auto it = std::find(args.begin(), args.end(), "pages-pass"); it != args.end()) {
         return pagesPassCmd({ it + 1, args.end() });
+    }
+    if (auto it = std::find(args.begin(), args.end(), "pages-rebuild"); it != args.end()) {
+        return pagesRebuildCmd({ it + 1, args.end() });
     }
     if (args.contains("--debug")) {
         ALogger::info(LOG_TAG) << "--debug mode enabled; service is not running";

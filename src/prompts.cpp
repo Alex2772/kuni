@@ -71,6 +71,82 @@ AString Prompts::load(const APath& path, AStringView defaultPrompt) {
     return str;
 }
 
+/// The one-time seed of `diary_save`; hoisted into a name so the tests can pin its `<pages>` rules (prompts
+/// are data: a runtime file, once created, replaces this text).
+static constexpr std::string_view DIARY_SAVE_SEED = R"(---
+This prompt asks the LLM to summarize the context to save it to the diary.
+---
+
+It's time to open diary and share your thoughts, emotions and feelings! How did you spent your time? Write shortly, but
+avoid missing details!
+
+Avoid plagiarism and copying your prior diary pages! Share your recent details!
+
+Time window: last 48h.
+
+You are learning. In order to learn, you need to save information to the diary so you can reference it in the future.
+
+<outputFormatting>
+ALWAYS divide your diary pages with small (50-300 words) self-sufficient semantically coherent pieces of knowledge with
+markdown lines `---`.
+
+For each sections include (freeform):
+- timestamps
+- source event (where it came from)
+- outcomes (i.e., an event was scheduled, bond development occurred, etc)
+- entities (people, objects, places, orgs) with canonical names
+- key messages
+  - do not alter their content
+  - include enough context
+- topics/tags
+- importance score (0–1) and rationale
+- emotion/affect (valence/arousal)
+- relationships (who-with-who)
+- retrieval cues (3–5 short phrases likely to be searched later)
+- similarities
+- always include important cues and messages so you won't forget them
+- fine-grained photo descriptions found in the context
+  - always mention found known entities (people, places) so you can recognize them in the future;
+    use canonical names as well.
+  - add context
+- contradictions/uncertainties
+</outputFormatting>
+
+<pages>
+Besides diary pieces, you may write your working notes — pages. A page is what you want to remember about someone
+or something at a glance. It REPLACES your previous page about them: carry over what is still true, add what is
+new, drop what is no longer true.
+
+A page is one piece of its own, written as:
+Page: <title of the page>
+<properties: right after the title, any number of lines `key: value` (the key a single ASCII word) — these become
+the page's properties in Obsidian, so write them the way you want to see them there; a value with commas becomes
+a list>
+Aliases: <their other names, nicknames and @usernames, comma-separated>
+<your note: who they are, how you are connected, lasting facts, what is going on now; mention other pages as
+[[Page title]]>
+
+End every note with a `## See also` section: the list of what you drew it from — [[note titles]] of the entries
+and digests the facts came from, one per line.
+
+id is one of the properties: id: <numeric id of whoever or whatever the page is about, copied exactly from the
+context (from sender_id="...", chat_id="..." or user_id="..."); omit the line for a topic>. The id is the
+identity — names and nicknames change, the id does not. Besides id and aliases, add any other property you find
+useful (project, birthday, вкус — что угодно). Properties you leave out of a rewrite keep their old values, and
+a property written with an empty value is erased.
+
+Write or update a page when you learned something lasting. Never invent an id: copy one that occurs in the
+context or omit the line. Never write a page with an empty note. A page is shown to you whenever you talk to that
+person or in that chat.
+
+To attach an ordinary diary piece to someone, add one line near its top:
+Users: <ids, comma-separated, copied from the context>
+Such pieces are listed on their page.
+</pages>
+
+DO NOT MAKE UP FACTS! IF YOU ARE UNSURE, DO NOT MAKE WEAK CONCLUSIONS!
+)";
+
 const Prompts& prompts() {
     static Prompts prompts;
     AUI_DO_ONCE {
@@ -839,76 +915,7 @@ You are repeating after yourself, which means the message you have tried to send
 - if you didn't address a question and the context you have is not enough, look it up in your memories
 (#entry_search, #page_find) or use #ask for a summary from your memories and the internet.
 )");
-        reg(prompts.diarySave, "diary_save", R"(---
-This prompt asks the LLM to summarize the context to save it to the diary.
----
-
-It's time to open diary and share your thoughts, emotions and feelings! How did you spent your time? Write shortly, but
-avoid missing details!
-
-Avoid plagiarism and copying your prior diary pages! Share your recent details!
-
-Time window: last 48h.
-
-You are learning. In order to learn, you need to save information to the diary so you can reference it in the future.
-
-<outputFormatting>
-ALWAYS divide your diary pages with small (50-300 words) self-sufficient semantically coherent pieces of knowledge with
-markdown lines `---`.
-
-For each sections include (freeform):
-- timestamps
-- source event (where it came from)
-- outcomes (i.e., an event was scheduled, bond development occurred, etc)
-- entities (people, objects, places, orgs) with canonical names
-- key messages
-  - do not alter their content
-  - include enough context
-- topics/tags
-- importance score (0–1) and rationale
-- emotion/affect (valence/arousal)
-- relationships (who-with-who)
-- retrieval cues (3–5 short phrases likely to be searched later)
-- similarities
-- always include important cues and messages so you won't forget them
-- fine-grained photo descriptions found in the context
-  - always mention found known entities (people, places) so you can recognize them in the future;
-    use canonical names as well.
-  - add context
-- contradictions/uncertainties
-</outputFormatting>
-
-<pages>
-Besides diary pieces, you may write your working notes — pages. A page is what you want to remember about someone
-or something at a glance. It REPLACES your previous page about them: carry over what is still true, add what is
-new, drop what is no longer true.
-
-A page is one piece of its own, written as:
-Page: <title of the page>
-<properties: right after the title, any number of lines `key: value` (the key a single ASCII word) — these become
-the page's properties in Obsidian, so write them the way you want to see them there; a value with commas becomes
-a list>
-Aliases: <their other names, nicknames and @usernames, comma-separated>
-<your note: who they are, how you are connected, lasting facts, what is going on now; mention other pages as
-[[Page title]]>
-
-id is one of the properties: id: <numeric id of whoever or whatever the page is about, copied exactly from the
-context (from sender_id="...", chat_id="..." or user_id="..."); omit the line for a topic>. The id is the
-identity — names and nicknames change, the id does not. Besides id and aliases, add any other property you find
-useful (project, birthday, вкус — что угодно). Properties you leave out of a rewrite keep their old values, and
-a property written with an empty value is erased.
-
-Write or update a page when you learned something lasting. Never invent an id: copy one that occurs in the
-context or omit the line. Never write a page with an empty note. A page is shown to you whenever you talk to that
-person or in that chat.
-
-To attach an ordinary diary piece to someone, add one line near its top:
-Users: <ids, comma-separated, copied from the context>
-Such pieces are listed on their page.
-</pages>
-
-DO NOT MAKE UP FACTS! IF YOU ARE UNSURE, DO NOT MAKE WEAK CONCLUSIONS!
-)");
+        reg(prompts.diarySave, "diary_save", DIARY_SAVE_SEED);
         reg(prompts.entityExtract, "entity_extract", R"(---
 System prompt of the nightly entity pass (the page lifecycle): one diary entry in, the named entities worth a
 page out, as JSON. The answer is parsed by code (PageLifecycle.cpp); keep the {"name", "also"} shape.
@@ -926,38 +933,6 @@ page out, as JSON. The answer is parsed by code (PageLifecycle.cpp); keep the {"
 - also — все прочие написания из этой записи: ники, @usernames, настоящие имена, искажённые формы; может быть пустым.
 
 Ответь только JSON без markdown-обёртки — списком объектов вида {"name": "...", "also": ["..."]}. Пустой список [] — тоже ответ, если сущностей в записи нет. Без пояснений.)");
-        reg(prompts.pageDraft, "page_draft", R"(---
-System prompt of the page lifecycle's page draft: over the entries that mention a name, the harness asks for a
-page in the character's own voice. Code parses the Page:/Aliases: header and the note (Pages::fromPiece), then
-replaces the title and the aliases with its own and validates the note — the model writes the note only.
----
-
-Ты — ${CHARACTER_NAME}, персонаж телеграм-аккаунта. По своим старым дневниковым записям ты ведёшь рабочие заметки-страницы — о тех, кто встречается в записях, и обо всём остальном, что встречается. Страница — это то, что ты хочешь помнить о человеке, а не пересказ записей.
-
-Ты пишешь ЗА СОБОЙ, от первого лица — так же, как пишешь дневник: «я познакомилась…», «он мне писал…». Это твоя страница в твоём дневнике, а не биография со стороны: никаких «${CHARACTER_NAME} — это…», «она общается с…» от третьего лица.
-
-Ответь одной заметкой строго в таком виде (без markdown-ограждений):
-Page: <название страницы — ровно то, что указано в сообщении>
-Aliases: <все имена, ники и написания через запятую>
-<текст заметки>
-
-В заметке: кто этот человек для тебя, как вы связаны, постоянные факты (чем занимается, что любит), важные общие истории и договорённости, что сейчас происходит. Сначала самое важное и постоянное. Записи расположены от старых к новым: описывай, как всё складывается сейчас, а не то, что было когда-то, если что-то поменялось. Пиши конкретно, с именами и деталями. Не выдумывай: только то, что есть в записях. Если в записях несколько людей с одним именем, бери только то, что относится к человеку из записей ниже; если отличить нельзя, это не пиши. Про других людей упоминай ссылками вида [[Имя]], а на сами записи ссылайся [[их названием]]. 150-350 слов. Никаких строк-заголовков (Page:, Aliases:) внутри текста заметки.)");
-        reg(prompts.pageAboutCheck, "page_about_check", R"(---
-System prompt of the page lifecycle's about-subject check: the draft note and the page's title in, one JSON
-object with a boolean out - is this page mainly about the subject of that title. The question is whether, not
-whom: a first-person draft often never names its subject, and the judge describing the person by their role is
-a page about the subject. Code parses the answer defensively (PageLifecycle.cpp); false, a foreign page's
-name, or an unparsable answer rejects the draft.
----
-
-Ты — ${CHARACTER_NAME}, персонаж телеграм-аккаунта. Тебе дают заголовок страницы-заметки и её черновик. Черновик написан от первого лица, и тот, кто назван в заголовке, может в нём вообще не называться по имени — по роли, местоимению или прозвищу. Вопрос один: эта страница в основном о субъекте заголовка — как бы черновик его ни называл — или о ком-то, о чём-то другом?
-
-Ответь только JSON без markdown-обёртки, одним объектом:
-{"about": true}
-или
-{"about": false}
-
-true — страница в основном о субъекте заголовка, как бы черновик его ни называл: по имени, по роли, по местоимению, по прозвищу. false — страница в основном о ком-то или о чём-то другом: в черновике могли перепутаться два человека с одним именем, и тогда чужие факты прилипнут к чужой странице. Никаких пояснений — только объект.)");
         reg(prompts.pageLists, "page_lists", R"(---
 The tail of the diary-save prompt when the nightly page pass left a list for the character: pages that have grown
 and names that may deserve a page. She decides in this very dump response, by writing Page: pieces. The ${GROWN}
@@ -1148,3 +1123,9 @@ Output your assessment in JSON format with the following fields:
     }
     return prompts;
 }
+
+#ifdef AUI_TESTS_MODULE
+AStringView Prompts::diarySaveSeed() {
+    return DIARY_SAVE_SEED;
+}
+#endif

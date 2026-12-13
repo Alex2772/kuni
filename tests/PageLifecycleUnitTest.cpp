@@ -1,10 +1,13 @@
 //
 // Tests for the page lifecycle (PageLifecycle): the nightly entity pass — three entries naming a person give a
-// page drafted in the character's voice, one or two give a candidate; the conservative folding never merges two
-// names; the harness never overwrites a page file; a poison entry is retried and given up without holding the
+// page built by code from the digest pyramid, one or two give a candidate; the conservative folding never merges
+// two names; the harness never overwrites a page file; a poison entry is retried and given up without holding the
 // pass hostage; five failed requests stop it; grown pages and candidates are listed once in their windows; the
-// dump carries the list in its tail and journals what she made of it; the state round-trips and survives a pass
-// that throws; the bootstrap adopts the diary without a model call. Offline: OpenAIMock, fictional cast only.
+// dump carries the list in its tail and journals what she made of it; the refresh rebuilds a harness-owned page
+// when the digests naming its subject change, keeping the file name and the frontmatter, and never touches a
+// hand-made or hand-edited page without --force; the state round-trips and survives a pass that throws; the
+// bootstrap adopts the diary without a model call. Offline: OpenAIMock (extraction only — pages are written by
+// code, no model writes a page), fictional cast only.
 //
 
 #include <PageLifecycle.h>
@@ -45,9 +48,8 @@ AArc<IOpenAIChat::StreamingResponse> makeStreamingResponse(AString content) {
     message.role = IOpenAIChat::Message::Role::ASSISTANT;
     message.content = std::move(content);
     IOpenAIChat::Response response;
-    response.choices = { IOpenAIChat::Response::Choice { .index = 0,
-                                                         .message = std::move(message),
-                                                         .finish_reason = "stop" } };
+    response.choices = { IOpenAIChat::Response::Choice {
+      .index = 0, .message = std::move(message), .finish_reason = "stop" } };
     result->response.raw = std::move(response);
     result->completed = AFuture<>::fromValue();
     return result;
@@ -64,59 +66,34 @@ APath makeLifecycleDiaryDir(AStringView name) {
 }
 
 bool isExtractionPrompt(const IOpenAIChat::Params& params) { return params.systemPrompt.contains("Выпиши из записи"); }
-bool isDraftPrompt(const IOpenAIChat::Params& params) { return params.systemPrompt.contains("ведёшь рабочие заметки"); }
 
 /**
- * @brief The subject's own title, as the about-check is expected to answer it: the check's user prompt opens
- *       with "Заголовок страницы: <title>".
- */
-AString aboutTheSubjectAnswer(AStringView aboutPrompt) {
-    const auto line = AStringView(aboutPrompt).split('\n').first();
-    const auto colon = line.find(": ");
-    EXPECT_NE(colon, AStringView::NPOS);
-    return R"({"about": ")" + AString(line.substr(colon + 2)) + R"("})";
-}
-
-/**
- * @brief One lifecycle fixture: a scratch diary, a chat mock dispatching on the prompt kind, an embedding mock
- *       and the pinned clock. `onChat` answers per request; an unset one fails the request the way a gone
- *       endpoint does.
+ * @brief One lifecycle fixture: a scratch diary, a chat mock that only ever sees extraction requests (pages are
+ *       built by code), an embedding mock and the pinned clock. `onChat` answers per request; an unset one fails
+ *       the request the way a gone endpoint does.
  */
 struct Fixture {
     APath diaryDir;
     _<OpenAIMock> openAI = _new<OpenAIMock>();
     Diary diary;
     std::function<AString(const IOpenAIChat::Params&, const IOpenAIChat::Session&)> onChat;
-
-    /**
-     * @brief The answer of the about-subject check; empty means the common case - the check is answered with
-     *       the subject's own title (the draft is about its subject).
-     */
-    AString aboutCheckAnswer;
     int requests = 0;
     AVector<IOpenAIChat::Session> chatContexts;
 
     explicit Fixture(AStringView name)
-        : diaryDir(makeLifecycleDiaryDir(name)), diary(Diary::Init { .diaryDir = diaryDir, .openAI = openAI }) {
-        ON_CALL(*openAI, chatStreaming).WillByDefault([&](IOpenAIChat::Params params, IOpenAIChat::Session messages)
-                                                          -> _<IOpenAIChat::StreamingResponse> {
-            ++requests;
-            chatContexts.push_back(messages);
-            // the about check is recognized by a body phrase: the new seed asks "is this page about the subject",
-            // an older runtime file (the seeds are data) asked the whom-question - both are answered here
-            if (params.systemPrompt.contains("о субъекте заголовка") ||
-                params.systemPrompt.contains("о ком эта страница")) {
-                return makeStreamingResponse(aboutCheckAnswer.empty()
-                                               ? aboutTheSubjectAnswer(messages.last().content)
-                                               : aboutCheckAnswer);
-            }
-            if (!onChat) {
-                throw AException("no handler: unexpected chat request");
-            }
-            return makeStreamingResponse(onChat(params, messages));
+      : diaryDir(makeLifecycleDiaryDir(name)), diary(Diary::Init { .diaryDir = diaryDir, .openAI = openAI }) {
+        ON_CALL(*openAI, chatStreaming)
+            .WillByDefault([&](IOpenAIChat::Params params, IOpenAIChat::Session messages) -> _<IOpenAIChat::StreamingResponse> {
+                ++requests;
+                chatContexts.push_back(messages);
+                if (!onChat) {
+                    throw AException("no handler: unexpected chat request");
+                }
+                return makeStreamingResponse(onChat(params, messages));
+            });
+        ON_CALL(*openAI, embedding).WillByDefault([](auto&&...) {
+            return AFuture<std::valarray<double>>(std::valarray<double>(0.0, 3));
         });
-        ON_CALL(*openAI, embedding).WillByDefault(
-          [](auto&&...) { return AFuture<std::valarray<double>>(std::valarray<double>(0.0, 3)); });
     }
 
     void saveEntry(std::int64_t id, AString body) {
@@ -124,6 +101,16 @@ struct Fixture {
         // Diary::save only writes the file: the cached listing must be invalidated, or the next pass
         // would not see the entries saved between the passes (in production the dump path reloads)
         diary.reload();
+    }
+
+    /**
+     * @brief A hand-written digest note, the way the pyramid builder leaves one: a heading, the text (bullets or
+     *       prose, `[[links]]` in place), the sources.
+     */
+    void saveDigest(AStringView fileName, AStringView text) {
+        const auto dir = diaryDir / "digests";
+        dir.makeDirs();
+        AFileOutputStream(dir / "{}.md"_format(AString(fileName))) << AString(text);
     }
 
     page_lifecycle::PassResult pass(page_lifecycle::PassOptions options) {
@@ -136,8 +123,15 @@ struct Fixture {
         return util::await_synchronously(page_lifecycle::runPass(std::move(options), diary));
     }
 
-    page_lifecycle::PassResult pass() {
-        return pass(page_lifecycle::PassOptions {});
+    page_lifecycle::PassResult pass() { return pass(page_lifecycle::PassOptions {}); }
+
+    page_lifecycle::RefreshResult refresh(page_lifecycle::RefreshOptions options) {
+        options.diaryDir = diaryDir;
+        if (!options.now.hasValue()) {
+            options.now = NOW;
+        }
+        options.session = maintenance_log::Session { .id = "refresh-test", .trigger = "test" };
+        return util::await_synchronously(page_lifecycle::refreshPages(std::move(options), diary));
     }
 
     page_lifecycle::State state() const { return page_lifecycle::readState(diaryDir); }
@@ -145,21 +139,9 @@ struct Fixture {
     [[nodiscard]]
     AString pageFileText(AStringView title) const {
         return AString::fromUtf8(AByteBuffer::fromStream(
-          AFileInputStream(diaryDir / "pages" / "{}.md"_format(Diary::sanitizeFileName(AString(title))))));
+            AFileInputStream(diaryDir / "pages" / "{}.md"_format(Diary::sanitizeFileName(AString(title))))));
     }
 };
-
-/**
- * @brief A page draft the harness accepts: the note is within the bounds and carries no header lines.
- */
-AString draftAnswer(AStringView title, AStringView aliasesLine, AStringView note) {
-    return AString() + "Page: " + AString(title) + "\n" +
-           (aliasesLine.empty() ? AString {} : "Aliases: " + AString(aliasesLine) + "\n") + AString(note);
-}
-
-const char* GOOD_LISA_NOTE =
-  "Я гуляю с ней по вечерам, она рисует акварелью и любит кошек. Мы договорились сходить в ботанический сад в "
-  "следующем месяце, я жду этого. Она моя соседка сверху, и у неё рыжий хвост.";   // fictional
 
 AOptional<AJson> findEvent(const APath& journalFile, AStringView name) {
     for (const auto& line : readMaintenanceJournal(journalFile)) {
@@ -206,21 +188,15 @@ namingByBody(std::initializer_list<std::pair<AString, AString>> bodyMarkerToName
 
 // ---------------------------------------------------------------- page creation
 
-TEST(PageLifecycleUnit, ThreeEntriesCreatePageWithOwnAliases) {
+TEST(PageLifecycleUnit, ThreeEntriesCreatePageFromTheBuilder) {
     MaintenanceJournalGuard guard("pages_lifecycle_create.jsonl");
     Fixture f("pages_lifecycle_create_diary");
     f.saveEntry(BASE + 0, "Лиса гуляла по парку номер ноль");
     f.saveEntry(BASE + 100, "Лиса again: у неё рыжий хвост и лукавые глаза");
     f.saveEntry(BASE + 200, "Вечером снова гуляла Лиса, мы пили чай");
-    // the first entry carries the other spelling: the group's alias material comes from the entries, not from
-    // the model's own Aliases: line
-    f.onChat = [&](const IOpenAIChat::Params& params, const IOpenAIChat::Session& messages) -> AString {
-        if (isDraftPrompt(params)) {
-            return draftAnswer("Лиса Хитрюга", "FoxRunner, Лисичка", GOOD_LISA_NOTE);
-        }
-        EXPECT_TRUE(isExtractionPrompt(params)) << messages.last().content;
-        return messages.last().content.contains("номер ноль") ? R"([{"name": "Лиса", "also": ["FoxRunner"]}])"
-                                                              : R"([{"name": "лиса"}])";
+    f.onChat = [](const IOpenAIChat::Params& params, const IOpenAIChat::Session& messages) -> AString {
+        EXPECT_TRUE(isExtractionPrompt(params));
+        return messages.last().content.contains("номер ноль") ? R"([{"name": "Лиса", "also": ["FoxRunner"]}])" : R"([{"name": "лиса"}])";
     };
 
     const auto result = f.pass();
@@ -228,16 +204,21 @@ TEST(PageLifecycleUnit, ThreeEntriesCreatePageWithOwnAliases) {
     ASSERT_EQ(result.pagesCreated, 1);
     ASSERT_EQ(result.createdTitles.size(), 1);
     EXPECT_EQ(result.createdTitles.first(), "Лиса");
-    EXPECT_EQ(result.requests, 5);   // three extractions + one draft + one about-subject check
+    EXPECT_EQ(result.requests, 3);   // three extractions: no model writes the page
 
     auto pages = f.diary.pages().list();
     ASSERT_EQ(pages.size(), 1);
     const auto& page = pages.front();
-    EXPECT_EQ(page.title, "Лиса");   // the pass's name, not the model's "Лиса Хитрюга"
-    EXPECT_EQ(page.aliases.size(), 1);   // the model's Aliases: line was replaced by the pass's own list
+    EXPECT_EQ(page.title, "Лиса");   // the pass's name
+    ASSERT_EQ(page.aliases.size(), 1);
     EXPECT_EQ(page.aliases.first(), "FoxRunner");
     EXPECT_FALSE(page.id().hasValue());   // an entity page carries no key
-    EXPECT_TRUE(page.note.contains("Я гуляю"));
+    // the body: no digest names Лиса yet — an empty body with only the see-also section is a valid page, and it
+    // cites the entries naming her (the entries are named by their timestamp prefixes)
+    EXPECT_TRUE(page.note.startsWith("## Подробнее"));
+    EXPECT_NE(page.note.find("[[2033-05-18 03-33-20 Лиса гуляла по парку номер ноль]]"), AString::NPOS);
+    EXPECT_NE(page.note.find("[[2033-05-18 03-35-00 Лиса again у неё рыжий хвост и лукавые глаза]]"), AString::NPOS);
+    EXPECT_TRUE(page.note.contains("записей: 3"));
 
     auto written = findEvent(guard.file, "page.written");
     ASSERT_TRUE(written.hasValue());
@@ -249,36 +230,70 @@ TEST(PageLifecycleUnit, ThreeEntriesCreatePageWithOwnAliases) {
     EXPECT_EQ((*passEvent)["created_titles"][0].asString(), "Лиса");
     EXPECT_EQ((*passEvent)["entries_scanned"].asInt(), 3);
 
-    // the name became a page: no unmatched group, no pending list
+    // the name became a page, and the page is harness-owned: the ownership fingerprints ride in the state
     const auto state = f.state();
     EXPECT_TRUE(state.names.empty());
     EXPECT_TRUE(state.pending.empty());
     EXPECT_EQ(state.scanned.size(), 3);
+    ASSERT_EQ(state.pages.size(), 1);
+    EXPECT_FALSE(state.pages.at("лиса").ownedBodyFp.empty());
 }
 
-TEST(PageLifecycleUnit, DraftAliasesAreValidatedAway) {
+TEST(PageLifecycleUnit, PageIsBuiltFromDigestUnitsVerbatim) {
+    Fixture f("pages_lifecycle_digest_diary");
+    f.saveEntry(BASE + 0, "Лиса гуляла по парку номер ноль");
+    f.saveEntry(BASE + 100, "Лиса рисует акварелью");
+    f.saveEntry(BASE + 200, "Вечером снова гуляла Лиса, мы пили чай");
+    f.saveDigest(
+        "digest-L4-0001 Верх",
+        "# Верх\n- Лиса — соседка сверху\n- [[Белка]] воровала корм у [[Лиса|Лисы]] с балкона\n\n"
+        "## Sources\n- [[2000000000]]\n");
+    f.onChat = namingByBody({ { "Лиса", "Лиса" } });
+
+    const auto result = f.pass();
+
+    ASSERT_EQ(result.pagesCreated, 1);
+    EXPECT_EQ(result.requests, 3);   // extractions only
+    const auto page = f.diary.pages().list().front();
+    // the unit that names the subject goes in verbatim, its [[links]] untouched, with the builder's own trailing
+    // link to the digest note name as it is on disk
+    EXPECT_NE(page.note.find("- Лиса — соседка сверху ([[digest-L4-0001 Верх]])"), AString::NPOS);
+    EXPECT_NE(page.note.find("- [[Белка]] воровала корм у [[Лиса|Лисы]] с балкона ([[digest-L4-0001 Верх]])"), AString::NPOS);
+}
+
+TEST(PageLifecycleUnit, ForeignDigestUnitsAreLeftOut) {
+    Fixture f("pages_lifecycle_foreign_diary");
+    f.saveEntry(BASE + 0, "Лиса гуляла по парку номер ноль");
+    f.saveEntry(BASE + 100, "Лиса рисует акварелью");
+    f.saveEntry(BASE + 200, "Вечером снова гуляла Лиса, мы пили чай");
+    f.saveDigest("digest-L4-0002 Чужое", "# Чужое\n- Белка воровала корм с балкона\n\n## Sources\n- [[2000000000]]\n");
+    f.onChat = namingByBody({ { "Лиса", "Лиса" } });
+
+    const auto result = f.pass();
+
+    ASSERT_EQ(result.pagesCreated, 1);
+    const auto page = f.diary.pages().list().front();
+    // a unit that does not name the subject never enters the page
+    EXPECT_EQ(page.note.find("Белка"), AString::NPOS);
+    EXPECT_EQ(page.note.find("digest-L4-0002"), AString::NPOS);
+    EXPECT_TRUE(page.note.contains("## Подробнее"));
+}
+
+TEST(PageLifecycleUnit, ShortSpellingsAreNeverAliases) {
     Fixture f("pages_lifecycle_aliases_diary");
     f.saveEntry(BASE + 0, "Лиса гуляла по парку номер ноль");
     f.saveEntry(BASE + 100, "Лиса рисует акварелью");
     f.saveEntry(BASE + 200, "Вечером снова гуляла Лиса, мы пили чай");
-    f.onChat = [&](const IOpenAIChat::Params& params, const IOpenAIChat::Session& messages) -> AString {
-        if (isDraftPrompt(params)) {
-            // the model claims a spelling that belongs to nobody and an over-short one: both must go
-            return draftAnswer("Лиса Хитрюга", "Лисичка, ая, @FoxRunner, FoxRunner", GOOD_LISA_NOTE);
-        }
-        EXPECT_TRUE(isExtractionPrompt(params));
-        return messages.last().content.contains("номер ноль") ? R"([{"name": "Лиса", "also": ["FoxRunner"]}])"
-                                                              : R"([{"name": "лиса"}])";
+    f.onChat = [](const IOpenAIChat::Params&, const IOpenAIChat::Session& messages) -> AString {
+        // the model hands an over-short spelling over: it must not become an alias
+        return messages.last().content.contains("номер ноль") ? R"([{"name": "Лиса", "also": ["FoxRunner", "ая"]}])" : R"([{"name": "лиса"}])";
     };
 
     const auto result = f.pass();
 
     ASSERT_EQ(result.pagesCreated, 1);
     const auto page = f.diary.pages().list().front();
-    // the title is the name the pass decided on (the most frequent spelling), not what the model wrote
     EXPECT_EQ(page.title, "Лиса");
-    // only the group's own spelling of the same folded name survives: Лисичка was never met in the entries,
-    // "ая" is too short, @FoxRunner folds onto FoxRunner which is a real spelling
     ASSERT_EQ(page.aliases.size(), 1);
     EXPECT_EQ(page.aliases.first(), "FoxRunner");
 }
@@ -293,10 +308,10 @@ TEST(PageLifecycleUnit, OneAndTwoEntriesAreCandidates) {
     const auto result = f.pass();
 
     EXPECT_EQ(result.pagesCreated, 0);
-    EXPECT_EQ(result.requests, 3);   // no draft calls
+    EXPECT_EQ(result.requests, 3);   // no page requests: pages are written by code
     ASSERT_EQ(result.candidatesTitles.size(), 2);
-    EXPECT_EQ(result.candidatesTitles[0], "Белка");       // two entries first
-    EXPECT_EQ(result.candidatesTitles[1], "Незнакомец");  // then the single one
+    EXPECT_EQ(result.candidatesTitles[0], "Белка");        // two entries first
+    EXPECT_EQ(result.candidatesTitles[1], "Незнакомец");   // then the single one
 
     const auto state = f.state();
     ASSERT_EQ(state.names.size(), 2);
@@ -322,7 +337,7 @@ TEST(PageLifecycleUnit, FunctionWordsNeverBecomeNames) {
 
     const auto result = f.pass();
 
-    // a pronoun names nothing: no group, no draft (three extractions, not a single page call), no page
+    // a pronoun names nothing: no group, no page
     EXPECT_EQ(result.requests, 3);
     EXPECT_EQ(result.pagesCreated, 0);
     const auto state = f.state();
@@ -336,10 +351,7 @@ TEST(PageLifecycleUnit, FunctionWordsAreFilteredFromAliasMaterial) {
     f.saveEntry(BASE + 0, "Лиса гуляла по парку номер ноль");
     f.saveEntry(BASE + 100, "Лиса рисует акварелью");
     f.saveEntry(BASE + 200, "Вечером снова гуляла Лиса, мы пили чай");
-    f.onChat = [&](const IOpenAIChat::Params& params, const IOpenAIChat::Session&) -> AString {
-        if (isDraftPrompt(params)) {
-            return draftAnswer("Лиса", "", GOOD_LISA_NOTE);
-        }
+    f.onChat = [](const IOpenAIChat::Params&, const IOpenAIChat::Session&) -> AString {
         // the model hands the pronouns over as spellings of a real entity: they must not become aliases
         return R"([{"name": "Лиса", "also": ["мне", "мной", "FoxRunner"]}])";
     };
@@ -374,9 +386,10 @@ TEST(PageLifecycleUnit, NoMergeByContainment) {
     f.saveEntry(BASE + 0, "Пётр Смирнов пришёл на встречу");
     f.saveEntry(BASE + 100, "Пётр позвонил вечером");
     f.saveEntry(BASE + 200, "пётр смирнов написал в чат");
-    f.onChat = namingByBody({ { "пришёл на встречу", "Пётр Смирнов" },
-                              { "позвонил вечером", "Пётр" },
-                              { "написал в чат", "пётр смирнов" } });
+    f.onChat = namingByBody(
+        { { "пришёл на встречу", "Пётр Смирнов" },
+          { "позвонил вечером", "Пётр" },
+          { "написал в чат", "пётр смирнов" } });
 
     const auto result = f.pass();
 
@@ -394,12 +407,7 @@ TEST(PageLifecycleUnit, SameNameDifferentCasesIsOneName) {
     f.saveEntry(BASE + 0, "Лиса гуляла по парку");
     f.saveEntry(BASE + 100, "лиса рисует акварелью");
     f.saveEntry(BASE + 200, "ЛИСА пьёт чай");
-    f.onChat = [&](const IOpenAIChat::Params& params, const IOpenAIChat::Session& messages) -> AString {
-        if (isDraftPrompt(params)) {
-            return draftAnswer("лиса", "", GOOD_LISA_NOTE);
-        }
-        return namingByBody({ { "Лиса", "Лиса" }, { "лиса", "лиса" }, { "ЛИСА", "ЛИСА" } })(params, messages);
-    };
+    f.onChat = namingByBody({ { "Лиса", "Лиса" }, { "лиса", "лиса" }, { "ЛИСА", "ЛИСА" } });
 
     const auto result = f.pass();
 
@@ -418,8 +426,8 @@ TEST(PageLifecycleUnit, SameNameDifferentCasesIsOneName) {
 
 TEST(PageLifecycleUnit, NameMatchingPageAliasCountsForIt) {
     Fixture f("pages_lifecycle_alias_diary");
-    f.diary.pages().save(Pages::Page { .title = "Лиса", .aliases = AStringVector { "Пётр Смирнов" },
-                                       .note = "Соседка сверху, любит кошек." });
+    f.diary.pages().save(Pages::Page {
+      .title = "Лиса", .aliases = AStringVector { "Пётр Смирнов" }, .note = "Соседка сверху, любит кошек." });
     f.saveEntry(BASE + 0, "Пётр Смирнов опять сверлил стену утром");
     f.saveEntry(BASE + 100, "Пётр Смирнов извинился вечером");
     f.saveEntry(BASE + 200, "Пётр Смирнов пообещал тишину");
@@ -427,7 +435,7 @@ TEST(PageLifecycleUnit, NameMatchingPageAliasCountsForIt) {
     const auto result = f.pass();
 
     EXPECT_EQ(result.pagesCreated, 0);
-    EXPECT_EQ(result.requests, 3);   // extractions only: the name resolves, no draft
+    EXPECT_EQ(result.requests, 3);   // extractions only: the name resolves to the page
     const auto state = f.state();
     EXPECT_TRUE(state.names.empty());
     EXPECT_TRUE(state.pending.empty());
@@ -443,7 +451,7 @@ TEST(PageLifecycleUnit, NeverOverwritesHandwrittenPage) {
     f.pass();   // the group accumulates two entries: a candidate
 
     // the page appears between the passes (she wrote it herself); a third entry pushes the group over the
-    // threshold — but the name now resolves to the page, so the pass must not draft over her file
+    // threshold — but the name now resolves to the page, so the pass must not build over her file
     f.diary.pages().save(Pages::Page { .title = "Лиса", .note = "Рукописная заметка, переписанная ею." });
     f.saveEntry(BASE + 200, "Вечером снова гуляла Лиса, мы пили чай");
     const auto before = f.pageFileText("Лиса");
@@ -455,347 +463,21 @@ TEST(PageLifecycleUnit, NeverOverwritesHandwrittenPage) {
     EXPECT_TRUE(state.names.empty());   // the group dissolved into the page
 }
 
-TEST(PageLifecycleUnit, CollidingDraftTitleIsRejected) {
-    Fixture f("pages_lifecycle_collision_diary");
-    f.diary.pages().save(Pages::Page { .title = "Лиса", .note = "Соседка сверху." });
-    f.saveEntry(BASE + 0, "Незнакомец написал мне первым, странный разговор");
-    f.saveEntry(BASE + 100, "Незнакомец спросил про встречу");
-    f.saveEntry(BASE + 200, "Незнакомец пропал на неделю");
-    f.onChat = [&](const IOpenAIChat::Params& params, const IOpenAIChat::Session&) -> AString {
-        if (isDraftPrompt(params)) {
-            // the model confuses the entity with an existing page: rejected whole, both attempts
-            return draftAnswer("Лиса", "", "Я не знаю, кто это, но он писал мне трижды. Пустышка. Пока не пишу "
-                                           "ничего больше об этом человеке, подожду следующих записей.");
-        }
-        return R"([{"name": "Незнакомец"}])";
-    };
-
-    const auto result = f.pass();
-
-    EXPECT_EQ(result.pagesCreated, 0);
-    EXPECT_EQ(result.requests, 5);   // three extractions + two draft attempts
-    const auto state = f.state();
-    // the group stays with a failure count and is retried on a later pass
-    ASSERT_EQ(state.names.size(), 1);
-    EXPECT_EQ(state.names.at("незнакомец").draftFailures, 1);
-}
-
-// ---------------------------------------------------------------- the about-subject checks
-
-TEST(PageLifecycleUnit, MechanicalCheckRejectsAForeignSubject) {
-    const AVector<Pages::Page> others = {
-      Pages::Page { .title = "Белка", .aliases = AStringVector { "Белочка" }, .note = "Воровала корм с балкона." },
-    };
-
-    // four occurrences of another page's name: rejected even though the subject is around
-    auto reason = page_lifecycle::aboutRejectReason(
-      "Я гуляла с Белкой в парке. Белка собирала орехи. Потом Белка убежала, и Белка вернулась.", { "Лиса" },
-      others);
-    ASSERT_TRUE(reason.hasValue());
-
-    // a single foreign mention outweighs the subject that is never named (the draft says «он» elsewhere)
-    reason = page_lifecycle::aboutRejectReason("Он написал мне первым, а Белка подтвердила.", { "Незнакомец" },
-                                               others);
-    ASSERT_TRUE(reason.hasValue());
-
-    // the check folds the way the app folds names: case means nothing
-    reason = page_lifecycle::aboutRejectReason("белочка пришла утром", { "Лиса" }, others);
-    ASSERT_TRUE(reason.hasValue());
-}
-
-TEST(PageLifecycleUnit, MechanicalCheckPassesAPronounDraft) {
-    const AVector<Pages::Page> others = {
-      Pages::Page { .title = "Белка", .note = "Воровала корм с балкона." },
-      Pages::Page { .title = "Лиса Хитрюга", .aliases = AStringVector { "FoxRunner", "Лисичка" }, .note = "ч" },
-    };
-
-    // «он» throughout: no name stands, nothing outweighs anything
-    EXPECT_FALSE(page_lifecycle::aboutRejectReason(
-      "Он написал мне первым и спросил про встречу. Он умеет исчезать. Я жду его ответа, он обещал вернуться.",
-      { "Незнакомец" }, others).hasValue());
-
-    // the subject's own name outweighs a single foreign mention (1 <= 2 and 1 <= 3)
-    EXPECT_FALSE(
-      page_lifecycle::aboutRejectReason("Лиса пришла утром. Лиса рисует. Белка смотрела. Лиса ушла.", { "Лиса" },
-                                        others).hasValue());
-}
-
-TEST(PageLifecycleUnit, MechanicalCheckIgnoresShortNames) {
-    const AVector<Pages::Page> others = {
-      Pages::Page { .title = "Як", .note = "Живёт на крыше." },   // two codepoints: too short to mean anybody
-    };
-    EXPECT_FALSE(page_lifecycle::aboutRejectReason("Як Як Як Як пришёл", { "Лиса" }, others).hasValue());
-}
-
-TEST(PageLifecycleUnit, AboutCheckAnswerParsing) {
-    const AStringVector subject = { "Незнакомец", "Мефодий" };
-    const AVector<Pages::Page> others = { Pages::Page { .title = "Белка", .note = "сестра" } };
-
-    // the boolean verdict the new seed asks for
-    EXPECT_TRUE(page_lifecycle::aboutCheckVerdict(R"({"about": true})", "Незнакомец", subject, others).accepted);
-    EXPECT_TRUE(page_lifecycle::aboutCheckVerdict("```json\n{\"about\": true}\n```", "Незнакомец", subject,
-                                                  others).accepted);
-    EXPECT_FALSE(page_lifecycle::aboutCheckVerdict(R"({"about": false})", "Незнакомец", subject, others).accepted);
-    EXPECT_FALSE(
-      page_lifecycle::aboutCheckVerdict(R"({"about": false})", "Незнакомец", subject, others).unparsable);
-
-    // the judge answering with a name instead: the subject or an alias accepts
-    auto verdict = page_lifecycle::aboutCheckVerdict(R"({"about": "Незнакомец"})", "Незнакомец", subject, others);
-    EXPECT_TRUE(verdict.accepted);
-    EXPECT_EQ(*verdict.name, "Незнакомец");
-    EXPECT_TRUE(page_lifecycle::aboutCheckVerdict("```json\n{\"about\": \"незнакомец\"}\n```", "Незнакомец",
-                                                  subject, others).accepted);
-    EXPECT_TRUE(
-      page_lifecycle::aboutCheckVerdict(R"({"about": "Мефодий"})", "Незнакомец", subject, others).accepted);
-
-    // a role or a real name the judge answers instead of the boolean: the judge describing the subject, accepts
-    verdict = page_lifecycle::aboutCheckVerdict(R"({"about": "подруга"})", "Незнакомец", subject, others);
-    EXPECT_TRUE(verdict.accepted);
-    EXPECT_EQ(*verdict.name, "подруга");
-
-    // naming a different existing page rejects, and it is a someone-else rejection, not an unparsable one
-    verdict = page_lifecycle::aboutCheckVerdict(R"({"about": "Белка"})", "Незнакомец", subject, others);
-    EXPECT_FALSE(verdict.accepted);
-    EXPECT_FALSE(verdict.unparsable);
-    EXPECT_EQ(*verdict.name, "Белка");
-
-    // unparsable answers reject as unparsable
-    verdict = page_lifecycle::aboutCheckVerdict("это не json вообще ни разу", "Незнакомец", subject, others);
-    EXPECT_FALSE(verdict.accepted);
-    EXPECT_TRUE(verdict.unparsable);
-    verdict = page_lifecycle::aboutCheckVerdict(R"({"noabout": "Незнакомец"})", "Незнакомец", subject, others);
-    EXPECT_FALSE(verdict.accepted);
-    EXPECT_TRUE(verdict.unparsable);
-    verdict = page_lifecycle::aboutCheckVerdict(R"({"about": ""})", "Незнакомец", subject, others);
-    EXPECT_FALSE(verdict.accepted);
-    EXPECT_TRUE(verdict.unparsable);
-}
-
-TEST(PageLifecycleUnit, ModelCheckRejectsOnSomeoneElse) {
-    MaintenanceJournalGuard guard("pages_lifecycle_rejected.jsonl");
-    Fixture f("pages_lifecycle_rejected_diary");
-    f.diary.pages().save(Pages::Page { .title = "Белка", .note = "Воровала корм с балкона." });
-    f.saveEntry(BASE + 0, "Незнакомец написал мне первым, странный разговор");
-    f.saveEntry(BASE + 100, "Незнакомец спросил про встречу");
-    f.saveEntry(BASE + 200, "Незнакомец пропал на неделю");
-    f.onChat = [&](const IOpenAIChat::Params& params, const IOpenAIChat::Session&) -> AString {
-        if (isDraftPrompt(params)) {
-            // no foreign name in the note: the mechanical check passes, the model check decides
-            return draftAnswer("Незнакомец", "",
-                               "Он написал мне первым и спросил про встречу, потом пропал на неделю. Я пока "
-                               "не поняла, кто это, но он явно из одного моего чата. Подожду, пока он снова "
-                               "объявится, и запишу, что он умеет исчезать.");
-        }
-        EXPECT_TRUE(isExtractionPrompt(params));
-        return R"([{"name": "Незнакомец"}])";
-    };
-    f.aboutCheckAnswer = R"({"about": "Белка"})";
-
-    const auto result = f.pass();
-
-    // a rejected draft is not a page: the only page around is the Белка one the fixture wrote
-    EXPECT_EQ(result.pagesCreated, 0);
-    const auto pages = f.diary.pages().list();
-    ASSERT_EQ(pages.size(), 1);
-    EXPECT_EQ(pages.first().title, "Белка");
-
-    auto rejected = findEvent(guard.file, "page.draft_rejected");
-    ASSERT_TRUE(rejected.hasValue());
-    EXPECT_EQ((*rejected)["title"].asString(), "Незнакомец");
-    EXPECT_EQ((*rejected)["reason"].asString(), "model-someone-else");
-    EXPECT_EQ((*rejected)["about"].asString(), "Белка");
-    EXPECT_EQ((*rejected)["what"].asString(), "the model check said: «Белка»");
-
-    const auto state = f.state();
-    ASSERT_EQ(state.names.size(), 1);
-    EXPECT_EQ(state.names.at("незнакомец").draftFailures, page_lifecycle::DRAFT_GIVE_UP_AFTER);
-    // she writes the page herself: the name went to the candidates list, with its entries
-    ASSERT_EQ(state.pending.candidates.size(), 1);
-    EXPECT_EQ(state.pending.candidates.first().name, "Незнакомец");
-    EXPECT_EQ(state.pending.candidates.first().entries.size(), 3);
-}
-
-TEST(PageLifecycleUnit, ModelCheckRejectsUnparsableAnswer) {
-    MaintenanceJournalGuard guard("pages_lifecycle_unparsable.jsonl");
-    Fixture f("pages_lifecycle_unparsable_diary");
-    f.saveEntry(BASE + 0, "Незнакомец написал мне первым, странный разговор");
-    f.saveEntry(BASE + 100, "Незнакомец спросил про встречу");
-    f.saveEntry(BASE + 200, "Незнакомец пропал на неделю");
-    f.onChat = [&](const IOpenAIChat::Params& params, const IOpenAIChat::Session&) -> AString {
-        if (isDraftPrompt(params)) {
-            return draftAnswer("Незнакомец", "",
-                               "Он написал мне первым и спросил про встречу, потом пропал на неделю. Я пока "
-                               "не поняла, кто это, но он явно из одного моего чата. Подожду, пока он снова "
-                               "объявится, и запишу, что он умеет исчезать.");
-        }
-        return R"([{"name": "Незнакомец"}])";
-    };
-    f.aboutCheckAnswer = "это не json вообще ни разу";
-
-    const auto result = f.pass();
-
-    EXPECT_EQ(result.pagesCreated, 0);
-    auto rejected = findEvent(guard.file, "page.draft_rejected");
-    ASSERT_TRUE(rejected.hasValue());
-    EXPECT_EQ((*rejected)["reason"].asString(), "model-unparsable");
-    EXPECT_FALSE(rejected->contains("about"));   // nothing to quote: the answer did not parse
-    ASSERT_EQ(f.state().pending.candidates.size(), 1);
-}
-
-TEST(PageLifecycleUnit, ModelCheckPassesOnSubject) {
-    Fixture f("pages_lifecycle_about_ok_diary");
-    f.saveEntry(BASE + 0, "Незнакомец написал мне первым, странный разговор");
-    f.saveEntry(BASE + 100, "Незнакомец спросил про встречу");
-    f.saveEntry(BASE + 200, "Незнакомец пропал на неделю");
-    f.onChat = [&](const IOpenAIChat::Params& params, const IOpenAIChat::Session&) -> AString {
-        if (isDraftPrompt(params)) {
-            return draftAnswer("Незнакомец", "",
-                               "Он написал мне первым и спросил про встречу, потом пропал на неделю. Я пока "
-                               "не поняла, кто это, но он явно из одного моего чата. Подожду, пока он снова "
-                               "объявится, и запишу, что он умеет исчезать.");
-        }
-        return R"([{"name": "Незнакомец"}])";
-    };
-    f.aboutCheckAnswer = R"({"about": true})";
-
-    const auto result = f.pass();
-
-    ASSERT_EQ(result.pagesCreated, 1);
-    EXPECT_EQ(result.createdTitles.first(), "Незнакомец");
-    EXPECT_TRUE(f.state().names.empty());
-}
-
-TEST(PageLifecycleUnit, PronounDraftPassesTheAboutCheck) {
-    // the defect this check must not reproduce: a first-person draft that never names its subject - only
-    // «она» and «подруга» stand in the note. The mechanical check passes it (no page names stand at all),
-    // the judge answers true, and the page is written.
-    Fixture f("pages_lifecycle_pronoun_diary");
-    f.saveEntry(BASE + 0, "Незнакомец написал мне первым, странный разговор");
-    f.saveEntry(BASE + 100, "Незнакомец спросил про встречу");
-    f.saveEntry(BASE + 200, "Незнакомец пропал на неделю");
-    f.onChat = [&](const IOpenAIChat::Params& params, const IOpenAIChat::Session&) -> AString {
-        if (isDraftPrompt(params)) {
-            return draftAnswer("Незнакомец", "",
-                               "Он написал мне первым и спросил про встречу, потом пропал на неделю. Она моя "
-                               "подруга из одного чата, хотя имя её я пока не записала. Подожду, пока он снова "
-                               "объявится, и спрошу про встречу ещё раз.");
-        }
-        return R"([{"name": "Незнакомец"}])";
-    };
-    f.aboutCheckAnswer = R"({"about": true})";
-
-    const auto result = f.pass();
-
-    ASSERT_EQ(result.pagesCreated, 1);
-    EXPECT_EQ(result.createdTitles.first(), "Незнакомец");
-    EXPECT_TRUE(f.state().names.empty());
-}
-
-TEST(PageLifecycleUnit, RoleAnswerPassesTheAboutCheck) {
-    // the judge answering with a role instead of the boolean - «подруга» - is the judge describing whom the
-    // page is about: it accepts, it is not a someone-else rejection
-    MaintenanceJournalGuard guard("pages_lifecycle_role.jsonl");
-    Fixture f("pages_lifecycle_role_diary");
-    f.saveEntry(BASE + 0, "Незнакомец написал мне первым, странный разговор");
-    f.saveEntry(BASE + 100, "Незнакомец спросил про встречу");
-    f.saveEntry(BASE + 200, "Незнакомец пропал на неделю");
-    f.onChat = [&](const IOpenAIChat::Params& params, const IOpenAIChat::Session&) -> AString {
-        if (isDraftPrompt(params)) {
-            return draftAnswer("Незнакомец", "",
-                               "Он написал мне первым и спросил про встречу, потом пропал на неделю. Она моя "
-                               "подруга из одного чата, хотя имя её я пока не записала. Подожду, пока он снова "
-                               "объявится, и спрошу про встречу ещё раз.");
-        }
-        return R"([{"name": "Незнакомец"}])";
-    };
-    f.aboutCheckAnswer = R"({"about": "подруга"})";
-
-    const auto result = f.pass();
-
-    ASSERT_EQ(result.pagesCreated, 1);
-    EXPECT_EQ(result.createdTitles.first(), "Незнакомец");
-    EXPECT_FALSE(findEvent(guard.file, "page.draft_rejected").hasValue());
-}
-
-TEST(PageLifecycleUnit, FalseVerdictRejectsAPersonWithoutAPage) {
-    // a draft about somebody who has no page, and the judge says so: rejected with model-someone-else,
-    // the name goes to her candidates list
-    MaintenanceJournalGuard guard("pages_lifecycle_false_verdict.jsonl");
-    Fixture f("pages_lifecycle_false_verdict_diary");
-    f.saveEntry(BASE + 0, "Незнакомец написал мне первым, странный разговор");
-    f.saveEntry(BASE + 100, "Незнакомец спросил про встречу");
-    f.saveEntry(BASE + 200, "Незнакомец пропал на неделю");
-    f.onChat = [&](const IOpenAIChat::Params& params, const IOpenAIChat::Session&) -> AString {
-        if (isDraftPrompt(params)) {
-            return draftAnswer("Незнакомец", "",
-                               "Он написал мне первым и спросил про встречу, потом пропал на неделю. Я пока "
-                               "не поняла, кто это, но он явно из одного моего чата. Подожду, пока он снова "
-                               "объявится, и запишу, что он умеет исчезать.");
-        }
-        return R"([{"name": "Незнакомец"}])";
-    };
-    f.aboutCheckAnswer = R"({"about": false})";
-
-    const auto result = f.pass();
-
-    EXPECT_EQ(result.pagesCreated, 0);
-    EXPECT_TRUE(f.diary.pages().list().empty());
-    auto rejected = findEvent(guard.file, "page.draft_rejected");
-    ASSERT_TRUE(rejected.hasValue());
-    EXPECT_EQ((*rejected)["reason"].asString(), "model-someone-else");
-    EXPECT_FALSE(rejected->contains("about"));   // the verdict was a plain false: nothing to quote
-    EXPECT_EQ((*rejected)["what"].asString(),
-              "the model check said the page is not mainly about the subject");
-    ASSERT_EQ(f.state().pending.candidates.size(), 1);
-    EXPECT_EQ(f.state().pending.candidates.first().name, "Незнакомец");
-}
-
-TEST(PageLifecycleUnit, MechanicalRejectionSkipsTheModelCheck) {
-    Fixture f("pages_lifecycle_mechanical_diary");
-    f.diary.pages().save(Pages::Page { .title = "Белка", .note = "Воровала корм с балкона." });
-    f.saveEntry(BASE + 0, "Незнакомец написал мне первым, странный разговор");
-    f.saveEntry(BASE + 100, "Незнакомец спросил про встречу");
-    f.saveEntry(BASE + 200, "Незнакомец пропал на неделю");
-    f.onChat = [&](const IOpenAIChat::Params& params, const IOpenAIChat::Session&) -> AString {
-        if (isDraftPrompt(params)) {
-            // the note is about Белка, five occurrences: the mechanical check rejects it outright
-            return draftAnswer("Незнакомец", "",
-                               "Белка написала мне первой. Белка спросила про встречу. Белка пропала на "
-                               "неделю, потом Белка вернулась, и Белка снова пропала.");
-        }
-        return R"([{"name": "Незнакомец"}])";
-    };
-    f.aboutCheckAnswer = R"({"about": "Белка"})";   // what the model would have said: it must not even be asked
-
-    const auto result = f.pass();
-
-    EXPECT_EQ(result.pagesCreated, 0);
-    EXPECT_EQ(result.requests, 4);   // three extractions + one draft: no about-check request was made
-    const auto state = f.state();
-    ASSERT_EQ(state.names.size(), 1);
-    EXPECT_EQ(state.names.at("незнакомец").draftFailures, page_lifecycle::DRAFT_GIVE_UP_AFTER);
-    ASSERT_EQ(state.pending.candidates.size(), 1);
-}
-
 // ---------------------------------------------------------------- poison entries, failed requests
 
 TEST(PageLifecycleUnit, PoisonEntryIsRetriedAndGivenUp) {
     Fixture f("pages_lifecycle_poison_diary");
     f.saveEntry(BASE + 0, "Лиса гуляла по парку");
     f.saveEntry(BASE + 100, "Незнакомец написал мне первым, странный разговор");
-    f.onChat = [&](const IOpenAIChat::Params& params, const IOpenAIChat::Session& messages) -> AString {
-        if (isExtractionPrompt(params)) {
-            if (messages.last().content.contains("Незнакомец")) {
-                return "это не json вообще ни разу";
-            }
-            return R"([{"name": "Лиса"}])";
+    f.onChat = [](const IOpenAIChat::Params&, const IOpenAIChat::Session& messages) -> AString {
+        if (messages.last().content.contains("Незнакомец")) {
+            return "это не json вообще ни разу";
         }
-        return draftAnswer("Лиса", "", "Я гуляю с ней по вечерам, она рисует акварелью и любит кошек. Мы "
-                                       "договорились сходить в ботанический сад, я жду этого. Соседка сверху.");
+        return R"([{"name": "Лиса"}])";
     };
 
     const auto first = f.pass();
-    EXPECT_EQ(first.requests, 3);   // the good entry + the poison entry's attempt and retry
+    EXPECT_EQ(first.requests, 3);                   // the good entry + the poison entry's attempt and retry
     ASSERT_EQ(f.state().entryFailures.size(), 1);   // one poison entry with one failed pass
     EXPECT_EQ(f.state().entryFailures.begin()->second, 1);
 
@@ -814,9 +496,7 @@ TEST(PageLifecycleUnit, PoisonEntryIsRetriedAndGivenUp) {
 TEST(PageLifecycleUnit, PoisonEntryReachesThreePassesBeforeGiveUp) {
     Fixture f("pages_lifecycle_poison_count_diary");
     f.saveEntry(BASE + 0, "Незнакомец написал мне первым, странный разговор");
-    f.onChat = [](const IOpenAIChat::Params&, const IOpenAIChat::Session&) -> AString {
-        return "не json";
-    };
+    f.onChat = [](const IOpenAIChat::Params&, const IOpenAIChat::Session&) -> AString { return "не json"; };
 
     EXPECT_EQ(f.pass().requests, 2);
     ASSERT_EQ(f.state().entryFailures.size(), 1);
@@ -914,12 +594,13 @@ TEST(PageLifecycleUnit, ListHoldsFivePerKindAndRespectsCooldowns) {
         f.saveEntry(BASE + (id++) * 100, "{} встретился мне утром первый раз"_format(name));
         f.saveEntry(BASE + (id++) * 100, "{} встретился мне вечером второй раз"_format(name));
     }
-    f.onChat = namingByBody({ { "Незнакомец", "Незнакомец" },
-                              { "Белка", "Белка" },
-                              { "Волк", "Волк" },
-                              { "Ёж", "Ёж" },
-                              { "Крот", "Крот" },
-                              { "Сова", "Сова" } });
+    f.onChat = namingByBody(
+        { { "Незнакомец", "Незнакомец" },
+          { "Белка", "Белка" },
+          { "Волк", "Волк" },
+          { "Ёж", "Ёж" },
+          { "Крот", "Крот" },
+          { "Сова", "Сова" } });
 
     const auto first = f.pass();
 
@@ -975,14 +656,8 @@ TEST(PageLifecycleUnit, DumpCarriesTheListAndJournalsWhatSheDid) {
     f.saveEntry(BASE + 100, "Лиса рисует акварелью");
     f.saveEntry(BASE + 200, "Вечером снова гуляла Лиса, мы пили чай");
     f.saveEntry(BASE + 300, "Незнакомец написал мне первым, странный разговор");
-    f.onChat = [&](const IOpenAIChat::Params& params, const IOpenAIChat::Session& messages) -> AString {
-        if (isDraftPrompt(params)) {
-            return draftAnswer("Лиса", "",
-                               "Я гуляю с ней по вечерам, она рисует акварелью и любит кошек. Мы договорились "
-                               "сходить в ботанический сад в следующем месяце, я жду этого. Она соседка сверху.");
-        }
-        return messages.last().content.contains("Незнакомец") ? R"([{"name": "Незнакомец"}])"
-                                                              : R"([{"name": "Лиса"}])";
+    f.onChat = [](const IOpenAIChat::Params&, const IOpenAIChat::Session& messages) -> AString {
+        return messages.last().content.contains("Незнакомец") ? R"([{"name": "Незнакомец"}])" : R"([{"name": "Лиса"}])";
     };
     f.pass();
     ASSERT_EQ(f.state().pending.candidates.size(), 1);
@@ -1004,10 +679,11 @@ TEST(PageLifecycleUnit, DumpCarriesTheListAndJournalsWhatSheDid) {
                "кто это, буду ждать следующих сообщений от него, потом решу, кто он такой вообще.";
     };
     IOpenAIChat::Session context;
-    context << IOpenAIChat::Message { .role = IOpenAIChat::Message::Role::USER,
-                                      .content = "<message chat_id=\"1\">привет</message>" };
-    const auto entries =
-      util::await_synchronously(util::diarySaveEntries(f.diary, context, { .systemPrompt = "тест" }, ASet<std::int64_t> {}, tail));
+    context << IOpenAIChat::Message {
+        .role = IOpenAIChat::Message::Role::USER, .content = "<message chat_id=\"1\">привет</message>"
+    };
+    const auto entries = util::await_synchronously(
+        util::diarySaveEntries(f.diary, context, { .systemPrompt = "тест" }, ASet<std::int64_t> {}, tail));
     EXPECT_EQ(entries.size(), 0);   // the piece was a page, not an entry
     bool wroteStranger = false;
     for (const auto& page : f.diary.pages().list()) {
@@ -1030,13 +706,196 @@ TEST(PageLifecycleUnit, WithoutAListThePromptIsUnchanged) {
         return "Обычный ответ, длиннее двадцати символов, чтобы сохраниться как запись.";
     };
     IOpenAIChat::Session context;
-    context << IOpenAIChat::Message { .role = IOpenAIChat::Message::Role::USER,
-                                      .content = "<message chat_id=\"1\">привет</message>" };
+    context << IOpenAIChat::Message {
+        .role = IOpenAIChat::Message::Role::USER, .content = "<message chat_id=\"1\">привет</message>"
+    };
     util::await_synchronously(util::diarySaveEntries(f.diary, context, { .systemPrompt = "тест" }, ASet<std::int64_t> {}));
 
     // the last user message is exactly the diary-save prompt
     ASSERT_EQ(f.chatContexts.size(), 1);
     EXPECT_EQ(f.chatContexts[0].last().content, before);
+}
+
+TEST(PageLifecycleUnit, DiarySaveSeedAsksForSeeAlso) {
+    // the <pages> rule: a page she writes in a dump ends with `## See also` citing what it was drawn from.
+    // Pinned against the seed, not the runtime file: prompts are data, and a runtime file may have diverged on
+    // purpose (the seeds are one-time only).
+    const auto seed = Prompts::diarySaveSeed();
+    EXPECT_NE(seed.find("<pages>"), AStringView::NPOS);
+    EXPECT_NE(seed.find("## See also"), AStringView::NPOS);
+}
+
+// ---------------------------------------------------------------- the refresh (page_view over the pyramid)
+
+TEST(PageLifecycleUnit, HarnessPageIsRebuiltWhenDigestsChange) {
+    MaintenanceJournalGuard guard("pages_lifecycle_refresh.jsonl");
+    Fixture f("pages_lifecycle_refresh_diary");
+    f.saveEntry(BASE + 0, "Лиса гуляла по парку номер ноль");
+    f.saveEntry(BASE + 100, "Лиса рисует акварелью");
+    f.saveEntry(BASE + 200, "Вечером снова гуляла Лиса, мы пили чай");
+    f.onChat = namingByBody({ { "Лиса", "Лиса" } });
+    f.pass();
+    const auto before = f.pageFileText("Лиса");
+
+    // a digest naming Лиса appears (the pyramid wrote overnight): the refresh rebuilds the page over it
+    f.saveDigest("digest-L4-0001 Верх", "# Верх\n- Лиса — соседка сверху\n\n## Sources\n- [[2000000000]]\n");
+    const auto result = f.refresh(page_lifecycle::RefreshOptions { .apply = true, .all = true });
+
+    ASSERT_EQ(result.rebuilt, 1);
+    ASSERT_EQ(result.rebuiltTitles.size(), 1);
+    EXPECT_EQ(result.rebuiltTitles.first(), "Лиса");
+    const auto page = f.diary.pages().list().front();
+    EXPECT_EQ(page.title, "Лиса");   // the name is the file name: links pointing here keep resolving
+    EXPECT_NE(page.note.find("- Лиса — соседка сверху ([[digest-L4-0001 Верх]])"), AString::NPOS);
+    EXPECT_NE(page.note.find("## Подробнее"), AString::NPOS);
+
+    auto rebuilt = findEvent(guard.file, "page.rebuilt");
+    ASSERT_TRUE(rebuilt.hasValue());
+    EXPECT_EQ((*rebuilt)["title"].asString(), "Лиса");
+    EXPECT_GT((*rebuilt)["body_before"].asInt(), 0);   // the see-also-only body the pass wrote
+    EXPECT_GT((*rebuilt)["body_after"].asInt(), (*rebuilt)["body_before"].asInt());   // now it carries units
+
+    // the ownership record moved with the body
+    ASSERT_FALSE(f.state().pages.at("лиса").ownedBodyFp.empty());
+    EXPECT_NE(f.state().pages.at("лиса").ownedDigestsFp, AString());
+
+    // the same digests again: the trigger does not fire, the page stays as it is
+    const auto second = f.refresh(page_lifecycle::RefreshOptions { .apply = true, .all = true });
+    EXPECT_EQ(second.rebuilt, 0);
+    auto unchanged = findEvent(guard.file, "page.rebuild");
+    ASSERT_TRUE(unchanged.hasValue());
+    EXPECT_EQ((*unchanged)["reason"].asString(), "digest-set-unchanged");
+    EXPECT_NE(f.pageFileText("Лиса"), before);   // the rebuilt body stays
+}
+
+TEST(PageLifecycleUnit, HandEditedPageIsNeverRefreshedWithoutForce) {
+    MaintenanceJournalGuard guard("pages_lifecycle_hand_edit.jsonl");
+    Fixture f("pages_lifecycle_hand_edit_diary");
+    f.saveEntry(BASE + 0, "Лиса гуляла по парку номер ноль");
+    f.saveEntry(BASE + 100, "Лиса рисует акварелью");
+    f.saveEntry(BASE + 200, "Вечером снова гуляла Лиса, мы пили чай");
+    f.onChat = namingByBody({ { "Лиса", "Лиса" } });
+    f.pass();
+    f.saveDigest("digest-L4-0001 Верх", "# Верх\n- Лиса — соседка сверху\n\n## Sources\n- [[2000000000]]\n");
+
+    // a hand edits the body after the harness wrote it: the fingerprint no longer matches
+    auto owned = f.diary.pages().list().front();
+    owned.note = "Переписано вручную: только то, что я сама решила оставить.";
+    f.diary.pages().save(owned);
+    const auto handText = f.pageFileText("Лиса");
+
+    const auto result = f.refresh(page_lifecycle::RefreshOptions { .apply = true, .all = true });
+
+    EXPECT_EQ(result.rebuilt, 0);
+    EXPECT_EQ(f.pageFileText("Лиса"), handText);   // byte-identical: the hand edit stands
+    auto skipped = findEvent(guard.file, "page.rebuild");
+    ASSERT_TRUE(skipped.hasValue());
+    EXPECT_EQ((*skipped)["reason"].asString(), "hand-edited");
+
+    // a page the fixture wrote directly has no record at all: hand-made, the same fence
+    f.diary.pages().save(Pages::Page { .title = "Белка", .note = "Воровала корм с балкона." });
+    const auto handMade = f.refresh(page_lifecycle::RefreshOptions { .apply = true, .all = true });
+    EXPECT_EQ(handMade.rebuilt, 0);
+    bool handMadeEvent = false;
+    for (const auto& event : eventsOf(guard.file, "page.rebuild")) {
+        handMadeEvent |= event["title"].asString() == "Белка" && event["reason"].asString() == "hand-made";
+    }
+    EXPECT_TRUE(handMadeEvent);
+}
+
+TEST(PageLifecycleUnit, ForceRebuildsHandMadeAndHandEditedPages) {
+    Fixture f("pages_lifecycle_force_diary");
+    f.saveEntry(BASE + 0, "Лиса гуляла по парку номер ноль");
+    f.saveEntry(BASE + 100, "Лиса рисует акварелью");
+    f.saveEntry(BASE + 200, "Вечером снова гуляла Лиса, мы пили чай");
+    f.onChat = namingByBody({ { "Лиса", "Лиса" } });
+    f.pass();
+    f.saveDigest("digest-L4-0001 Верх", "# Верх\n- Лиса — соседка сверху\n\n## Sources\n- [[2000000000]]\n");
+
+    // hand-edited
+    auto owned = f.diary.pages().list().front();
+    owned.note = "Переписано вручную.";
+    f.diary.pages().save(owned);
+    // hand-made
+    f.diary.pages().save(Pages::Page { .title = "Белка", .note = "Воровала корм с балкона." });
+
+    // --title names pages; --force is the only way past a hand edit or a missing record
+    const auto result = f.refresh(page_lifecycle::RefreshOptions {
+      .apply = true, .titles = AStringVector { "Лиса", "Белка" }, .force = true });
+
+    ASSERT_EQ(result.rebuilt, 2);
+    EXPECT_TRUE(result.rebuiltTitles.contains("Лиса"));
+    EXPECT_TRUE(result.rebuiltTitles.contains("Белка"));
+    // pages sort by title: pin the Лиса file itself
+    EXPECT_NE(f.pageFileText("Лиса").find("([[digest-L4-0001 Верх]])"), AString::NPOS);
+
+    // the forced pages are harness-owned from now on: the next refresh respects the trigger again
+    const auto second = f.refresh(page_lifecycle::RefreshOptions { .apply = true, .all = true });
+    EXPECT_EQ(second.rebuilt, 0);
+}
+
+TEST(PageLifecycleUnit, RefreshByAliasAndDryRunWritesNothing) {
+    Fixture f("pages_lifecycle_dry_diary");
+    f.saveEntry(BASE + 0, "Лиса гуляла по парку номер ноль");
+    f.saveEntry(BASE + 100, "Лиса рисует акварелью");
+    f.saveEntry(BASE + 200, "Вечером снова гуляла Лиса, мы пили чай");
+    f.onChat = [](const IOpenAIChat::Params&, const IOpenAIChat::Session& messages) -> AString {
+        return messages.last().content.contains("номер ноль") ? R"([{"name": "Лиса", "also": ["FoxRunner"]}])" : R"([{"name": "лиса"}])";
+    };
+    f.pass();
+    f.saveDigest("digest-L4-0001 Верх", "# Верх\n- Лиса — соседка сверху\n\n## Sources\n- [[2000000000]]\n");
+
+    // a dry run reports and journals, and writes nothing — neither the page nor the state
+    const auto text = f.pageFileText("Лиса");
+    const auto stateBefore = f.state().pages.at("лиса").ownedBodyFp;
+    MaintenanceJournalGuard guard("pages_lifecycle_dry.jsonl");
+    const auto dry = f.refresh(page_lifecycle::RefreshOptions { .titles = AStringVector { "FoxRunner" } });
+
+    // the title under test is the alias: --title resolves through aliases the same way
+    ASSERT_EQ(dry.wouldRebuild, 1);
+    EXPECT_EQ(dry.rebuilt, 0);
+    EXPECT_EQ(f.pageFileText("Лиса"), text);   // byte-identical
+    EXPECT_EQ(f.state().pages.at("лиса").ownedBodyFp, stateBefore);
+    auto would = findEvent(guard.file, "page.rebuild");
+    ASSERT_TRUE(would.hasValue());
+    EXPECT_EQ((*would)["reason"].asString(), "digest-set-changed");
+    EXPECT_EQ((*would)["applied"].asBool(), false);
+}
+
+TEST(PageLifecycleUnit, RebuiltPageKeepsTitleAndFrontmatter) {
+    // the pin: a rebuilt page keeps its file name and its frontmatter — only the body changes, so every link
+    // pointing at the page keeps resolving, and a property she added by hand survives the refresh
+    Fixture f("pages_lifecycle_frontmatter_diary");
+    f.saveEntry(BASE + 0, "Лиса гуляла по парку номер ноль");
+    f.saveEntry(BASE + 100, "Лиса рисует акварелью");
+    f.saveEntry(BASE + 200, "Вечером снова гуляла Лиса, мы пили чай");
+    f.onChat = [](const IOpenAIChat::Params&, const IOpenAIChat::Session& messages) -> AString {
+        return messages.last().content.contains("номер ноль") ? R"([{"name": "Лиса", "also": ["FoxRunner"]}])" : R"([{"name": "лиса"}])";
+    };
+    f.pass();
+
+    // she adds properties by hand (the note untouched: the body fingerprint still matches, the page is not
+    // fenced off)
+    auto owned = f.diary.pages().list().front();
+    owned.properties << Pages::Property { .key = "mood", .value = "рыжее" };
+    f.diary.pages().save(owned);
+
+    f.saveDigest("digest-L4-0001 Верх", "# Верх\n- Лиса — соседка сверху\n\n## Sources\n- [[2000000000]]\n");
+    const auto result = f.refresh(page_lifecycle::RefreshOptions { .apply = true, .all = true });
+    ASSERT_EQ(result.rebuilt, 1);
+
+    const auto page = f.diary.pages().list().front();
+    EXPECT_EQ(page.title, "Лиса");
+    ASSERT_EQ(page.aliases.size(), 1);
+    EXPECT_EQ(page.aliases.first(), "FoxRunner");
+    ASSERT_TRUE(page.property("mood").hasValue());
+    EXPECT_EQ(*page.property("mood"), "рыжее");
+    EXPECT_NE(page.note.find("([[digest-L4-0001 Верх]])"), AString::NPOS);
+    // the file did not move and the frontmatter stands: [[Лиса]] resolves to the same note as before
+    const auto fileAfter = f.pageFileText("Лиса");
+    EXPECT_TRUE(fileAfter.startsWith("---"));
+    EXPECT_NE(fileAfter.find("mood: рыжее"), AString::NPOS);
+    EXPECT_NE(fileAfter.find("# Лиса"), AString::NPOS);   // the heading is the title, untouched
 }
 
 // ---------------------------------------------------------------- the state
@@ -1070,12 +929,6 @@ TEST(PageLifecycleUnit, StateRoundTripsAndSurvivesAThrow) {
     // and the pages folder being a plain file makes Pages::save throw at the creation step
     f.saveEntry(BASE + 300, "Лиса пьёт чай");
     AFileOutputStream(f.diaryDir / "pages") << "not a directory";
-    f.onChat = [&](const IOpenAIChat::Params& params, const IOpenAIChat::Session&) -> AString {
-        if (isDraftPrompt(params)) {
-            return draftAnswer("Лиса", "", GOOD_LISA_NOTE);
-        }
-        return R"([{"name": "Лиса"}])";
-    };
     EXPECT_THROW(f.pass(), AException);
     const auto untouched = AString::fromUtf8(AByteBuffer::fromStream(AFileInputStream(stateFile)));
     EXPECT_EQ(untouched, before);
@@ -1109,6 +962,8 @@ TEST(PageLifecycleUnit, BootstrapAdoptsWithoutModelCalls) {
     ASSERT_EQ(state.pages.size(), 1);
     EXPECT_GT(state.pages.at("лиса").mtime, 0);   // the page starts with its current modification time
     EXPECT_EQ(state.pages.at("лиса").newEntries, 0);
+    // no ownership record: a page the harness has not written counts as hand-made
+    EXPECT_TRUE(state.pages.at("лиса").ownedBodyFp.empty());
     EXPECT_TRUE(state.names.empty());
     EXPECT_TRUE(state.pending.empty());
 }
@@ -1120,14 +975,7 @@ TEST(PageLifecycleUnit, DiscoverCreatesMissingPagesAndLeavesFilesAlone) {
     f.saveEntry(BASE + 100, "Незнакомец спросил про встречу");
     f.saveEntry(BASE + 200, "Незнакомец пропал на неделю");
     const auto before = f.pageFileText("Лиса");
-    f.onChat = [&](const IOpenAIChat::Params& params, const IOpenAIChat::Session&) -> AString {
-        if (isDraftPrompt(params)) {
-            return draftAnswer("Незнакомец", "",
-                               "Он написал мне первым и спросил про встречу, потом пропал на неделю. Я пока "
-                               "ничего о нём не поняла, но записала, что он умеет исчезать. Подожду дальше.");
-        }
-        return R"([{"name": "Незнакомец"}])";
-    };
+    f.onChat = namingByBody({ { "Незнакомец", "Незнакомец" } });
 
     page_lifecycle::bootstrap(f.diary, f.diaryDir);
     auto options = page_lifecycle::PassOptions { .discover = true };

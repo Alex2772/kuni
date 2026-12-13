@@ -5,6 +5,7 @@
 
 #include "PageLifecycle.h"
 
+#include "PageView.h"
 #include "config.h"
 #include "prompts.h"
 #include "tools/page_common.h"
@@ -13,6 +14,7 @@
 #include "util/json_utils.h"
 #include "util/stop_words.h"
 
+#include <AUI/Common/AByteBuffer.h>
 #include <AUI/IO/AFileInputStream.h>
 #include <AUI/Logging/ALogger.h>
 #include <AUI/Util/kAUI.h>
@@ -27,38 +29,27 @@ static constexpr auto LOG_TAG = "PageLifecycle";
 
 using namespace std::chrono_literals;
 
-AJSON_FIELDS(page_lifecycle::ListCandidate,
-             AJSON_FIELDS_ENTRY(name)
-             AJSON_FIELDS_ENTRY(entries))
+AJSON_FIELDS(page_lifecycle::ListCandidate, AJSON_FIELDS_ENTRY(name) AJSON_FIELDS_ENTRY(entries))
 
-AJSON_FIELDS(page_lifecycle::PendingList::Grown,
-             AJSON_FIELDS_ENTRY(title)
-             AJSON_FIELDS_ENTRY(newEntries))
+AJSON_FIELDS(page_lifecycle::PendingList::Grown, AJSON_FIELDS_ENTRY(title) AJSON_FIELDS_ENTRY(newEntries))
 
-AJSON_FIELDS(page_lifecycle::PendingList,
-             AJSON_FIELDS_ENTRY(enqueuedAt)
-             AJSON_FIELDS_ENTRY(grown)
-             AJSON_FIELDS_ENTRY(candidates))
+AJSON_FIELDS(page_lifecycle::PendingList, AJSON_FIELDS_ENTRY(enqueuedAt) AJSON_FIELDS_ENTRY(grown) AJSON_FIELDS_ENTRY(candidates))
 
-AJSON_FIELDS(page_lifecycle::State::Name,
-             AJSON_FIELDS_ENTRY(spellings)
-             AJSON_FIELDS_ENTRY(spellingCounts)
-             AJSON_FIELDS_ENTRY(entries)
-             AJSON_FIELDS_ENTRY(lastListed)
-             AJSON_FIELDS_ENTRY(draftFailures))
+AJSON_FIELDS(
+    page_lifecycle::State::Name,
+    AJSON_FIELDS_ENTRY(spellings) AJSON_FIELDS_ENTRY(spellingCounts) AJSON_FIELDS_ENTRY(entries) AJSON_FIELDS_ENTRY(lastListed))
 
-AJSON_FIELDS(page_lifecycle::State::Page,
-             AJSON_FIELDS_ENTRY(title)
-             AJSON_FIELDS_ENTRY(mtime)
-             AJSON_FIELDS_ENTRY(newEntries)
-             AJSON_FIELDS_ENTRY(lastListed))
+// the ownership fingerprints ride with the OPTIONAL flag: a state file written before they existed must keep
+// reading (a missing field leaves the record empty, and an empty record counts as hand-made)
+AJSON_FIELDS(
+    page_lifecycle::State::Page,
+    AJSON_FIELDS_ENTRY(title) AJSON_FIELDS_ENTRY(mtime) AJSON_FIELDS_ENTRY(newEntries) AJSON_FIELDS_ENTRY(lastListed)(
+        ownedBodyFp, "ownedBodyFp", AJsonFieldFlags::OPTIONAL)(ownedDigestsFp, "ownedDigestsFp", AJsonFieldFlags::OPTIONAL))
 
-AJSON_FIELDS(page_lifecycle::State,
-             AJSON_FIELDS_ENTRY(scanned)
-             AJSON_FIELDS_ENTRY(entryFailures)
-             AJSON_FIELDS_ENTRY(names)
-             AJSON_FIELDS_ENTRY(pages)
-             AJSON_FIELDS_ENTRY(pending))
+AJSON_FIELDS(
+    page_lifecycle::State,
+    AJSON_FIELDS_ENTRY(scanned) AJSON_FIELDS_ENTRY(entryFailures) AJSON_FIELDS_ENTRY(names) AJSON_FIELDS_ENTRY(pages)
+        AJSON_FIELDS_ENTRY(pending))
 
 namespace page_lifecycle {
 
@@ -96,6 +87,55 @@ AString truncateCodepoints(AStringView s, std::size_t maxCodepoints) {
 
 /**
 /**
+ * @brief The note normalized the way a page file reads back ({@link Pages::parseFile} trims the newlines): the
+ *       basis the ownership fingerprints are computed over, so a saved body and its read-back copy fingerprint
+ *       the same.
+ */
+AString normalizedNote(AStringView note) { return AString(note).trim('\n'); }
+
+/**
+ * @brief FNV-1a over the bytes: the stable fingerprint of a page body (std::hash is not stable between runs).
+ */
+std::uint64_t fnv1a(std::string_view bytes) {
+    std::uint64_t hash = 0xcbf29ce484222325;
+    for (const auto c : bytes) {
+        hash ^= static_cast<std::uint8_t>(c);
+        hash *= 0x100000001b3;
+    }
+    return hash;
+}
+
+/**
+ * @brief The hex fingerprint of a body: the ownership record {@link refreshPages} compares against the body on disk.
+ */
+AString fingerprintHex(std::uint64_t hash) {
+    AString result;
+    for (int i = 60; i >= 0; i -= 4) {
+        result += "0123456789abcdef"[static_cast<int>((hash >> i) & 0xF)];
+    }
+    return result;
+}
+
+/**
+ * @brief The fingerprint of the set of digests that name the subject: the rebuild trigger of a harness-owned page.
+ * @details
+ * Every digest whose text names the subject takes part by its note name, sorted — any level, because the body is
+ * built from levels 4..2 and `## Подробнее` reads the level below. A digest written, rebuilt or deleted changes the
+ * set and triggers a rebuild; a re-read does not.
+ */
+AString digestSetFingerprint(const page_view::Subject& subject, const AVector<page_view::Source>& digests) {
+    const auto folds = page_view::subjectFolds(subject);
+    AStringVector notes;
+    for (const auto& digest : digests) {
+        if (page_view::namesSubject(page_view::foldName(digest.text), folds)) {
+            notes << digest.note;
+        }
+    }
+    std::sort(notes.begin(), notes.end());
+    return fingerprintHex(fnv1a(notes.join('\n').bytes()));
+}
+
+/**
  * @brief Non-overlapping whole-word occurrences of an already-folded `name` in an already-folded `body`.
  * @details
  * The same discipline the title linkify follows: a match stands between neighbours that are not word codepoints
@@ -110,8 +150,8 @@ std::size_t countWholeWords(std::string_view foldedBody, std::string_view folded
          pos = foldedBody.find(foldedName, pos + foldedName.size())) {
         const auto end = pos + foldedName.size();
         const bool leftOk = pos == 0 || !page_tools::isWordCodepoint(page_tools::codepointBefore(foldedBody, pos));
-        const bool rightOk = end >= foldedBody.size() || !page_tools::isWordCodepoint(
-                                                                   page_tools::decodeCodepoint(foldedBody, end));
+        const bool rightOk =
+            end >= foldedBody.size() || !page_tools::isWordCodepoint(page_tools::decodeCodepoint(foldedBody, end));
         if (leftOk && rightOk) {
             ++count;
         }
@@ -152,15 +192,14 @@ AFuture<ChatOutcome> chatOnce(const PassOptions& options, AString systemPrompt, 
     ChatOutcome outcome;
     try {
         IOpenAIChat::Params params {
-          .systemPrompt = std::move(systemPrompt),
-          .maxOutputTokens = maxTokens,
-          .config = config().llmDiary,
-          .reasoningEffort = "off",
-          .temperature = 0.f,
+            .systemPrompt = std::move(systemPrompt),
+            .maxOutputTokens = maxTokens,
+            .config = config().llmDiary,
+            .reasoningEffort = "off",
+            .temperature = 0.f,
         };
         IOpenAIChat::Session messages;
-        messages << IOpenAIChat::Message { .role = IOpenAIChat::Message::Role::USER,
-                                           .content = std::move(userPrompt) };
+        messages << IOpenAIChat::Message { .role = IOpenAIChat::Message::Role::USER, .content = std::move(userPrompt) };
         auto response = co_await options.openAI->chat(std::move(params), std::move(messages));
         outcome.content = response.choices.at(0).message.content;
     } catch (const AException& e) {
@@ -303,8 +342,7 @@ struct EntryRow {
 AVector<EntryRow> orderedEntries(Diary& diary) {
     AVector<EntryRow> rows;
     for (const auto& entry : diary.list()) {
-        rows << EntryRow { .entry = &entry, .noteName = entry.fileStemOrId(),
-                           .date = entryDateUnix(entry).valueOr(0) };
+        rows << EntryRow { .entry = &entry, .noteName = entry.fileStemOrId(), .date = entryDateUnix(entry).valueOr(0) };
     }
     std::sort(rows.begin(), rows.end(), [](const EntryRow& a, const EntryRow& b) { return a.noteName < b.noteName; });
     return rows;
@@ -354,24 +392,6 @@ AStringVector linkTargets(AStringView note) {
         pos = bytes.find("[[", end + 2);
     }
     return result;
-}
-
-/**
- * @brief True when the note carries a line that would parse as a dump-piece header (`Page:`, `ID:`, `Aliases:`,
- *       `Users:`): the draft must not smuggle structure into its note.
- */
-bool hasHeaderLines(AStringView note) {
-    for (const auto& line : AStringView(note).split('\n')) {
-        const auto colon = line.find(':');
-        if (colon == AStringView::npos) {
-            continue;
-        }
-        const auto key = AString(line.substr(0, colon).trim()).lowercase();
-        if (key == "page" || key == "id" || key == "aliases" || key == "users") {
-            return true;
-        }
-    }
-    return false;
 }
 
 /**
@@ -434,63 +454,6 @@ AStringVector sortedEntries(const State::Name& group) {
 }
 
 /**
- * @brief The user message of the page draft: the decided title, the spellings, the entries' titles and openings.
- */
-AString buildDraftPrompt(const AString& title, const State::Name& group, const AVector<EntryRow>& rows) {
-    AString userPrompt = "Страница: {}\nНаписания имени: {}\n\nМои записи, в которых упоминается {} (от старых "
-                         "к новым, отделяются линией):\n\n"_format(title, group.spellings.join(", "), title);
-    std::size_t budget = DRAFT_BUDGET_CODEPOINTS;
-    for (const auto& entryName : sortedEntries(group)) {
-        const auto rowIt =
-          std::find_if(rows.begin(), rows.end(), [&](const EntryRow& row) { return row.noteName == entryName; });
-        if (rowIt == rows.end()) {
-            continue;
-        }
-        const auto opening = truncateCodepoints(util::trimAscii(AStringView(rowIt->entry->freeformBody)),
-                                                std::min(DRAFT_OPENING_CODEPOINTS, budget));
-        if (opening.empty()) {
-            continue;
-        }
-        budget -= codepointLength(opening);
-        userPrompt += "### {}\n{}\n\n"_format(entryName, opening);
-        if (budget == 0) {
-            break;
-        }
-    }
-    return userPrompt;
-}
-
-/**
- * @brief Validates the draft answer: a `Page:` piece whose title folds onto no existing page, whose note is within
- *       the length bounds and carries no header lines. Returns the note.
- */
-AOptional<AString> validateDraft(const AString& title, const AString& answer, const AMap<AString, AString>& folds) {
-    auto piece = Pages::fromPiece(answer);
-    if (!piece) {
-        ALogger::warn(LOG_TAG) << "page \"{}\": the draft answer does not start with a Page: line"_format(title);
-        return std::nullopt;
-    }
-    if (folds.contains(foldSpelling(piece->title))) {
-        ALogger::warn(LOG_TAG)
-          << "page \"{}\": the draft's title \"{}\" folds onto an existing page; rejected"_format(title, piece->title);
-        return std::nullopt;
-    }
-    auto note = AString(util::trimAscii(AStringView(piece->note)));
-    const auto length = codepointLength(note);
-    if (length < NOTE_MIN_CODEPOINTS || length > NOTE_MAX_CODEPOINTS) {
-        ALogger::warn(LOG_TAG)
-          << "page \"{}\": the draft note is {} codepoints, out of {}..{}; rejected"_format(
-            title, length, NOTE_MIN_CODEPOINTS, NOTE_MAX_CODEPOINTS);
-        return std::nullopt;
-    }
-    if (hasHeaderLines(note)) {
-        ALogger::warn(LOG_TAG) << "page \"{}\": the draft note carries header lines; rejected"_format(title);
-        return std::nullopt;
-    }
-    return note;
-}
-
-/**
  * @brief The unix date of an entry note name's `YYYY-MM-DD HH-MM-SS` prefix; nullopt when the name carries none.
  */
 AOptional<std::int64_t> dateFromNoteName(AStringView noteName) {
@@ -512,9 +475,9 @@ AOptional<std::int64_t> dateFromNoteName(AStringView noteName) {
     const auto hour = digitsAt(11, 2);
     const auto minute = digitsAt(14, 2);
     const auto second = digitsAt(17, 2);
-    if (noteName[4] != '-' || noteName[7] != '-' || noteName[10] != ' ' || noteName[13] != '-' ||
-        noteName[16] != '-' || month < 1 || month > 12 || day < 1 || day > 31 || hour < 0 || hour > 23 ||
-        minute < 0 || minute > 59 || second < 0 || second > 59) {
+    if (noteName[4] != '-' || noteName[7] != '-' || noteName[10] != ' ' || noteName[13] != '-' || noteName[16] != '-' ||
+        month < 1 || month > 12 || day < 1 || day > 31 || hour < 0 || hour > 23 || minute < 0 || minute > 59 ||
+        second < 0 || second > 59) {
         return std::nullopt;
     }
     const std::chrono::year_month_day date { std::chrono::year { year } / month / day };
@@ -522,8 +485,8 @@ AOptional<std::int64_t> dateFromNoteName(AStringView noteName) {
         return std::nullopt;
     }
     const auto moment =
-      std::chrono::sys_days(date) + std::chrono::hours { hour } + std::chrono::minutes { minute } +
-      std::chrono::seconds { second };
+        std::chrono::sys_days(date) + std::chrono::hours { hour } + std::chrono::minutes { minute } +
+        std::chrono::seconds { second };
     return std::chrono::duration_cast<std::chrono::seconds>(moment.time_since_epoch()).count();
 }
 
@@ -534,7 +497,7 @@ void dissolveResolvedNames(State& state, const AMap<AString, AString>& folds, AS
     for (auto it = state.names.begin(); it != state.names.end();) {
         if (folds.contains(it->first)) {
             ALogger::info(LOG_TAG) << "name \"{}\" resolves to page \"{}\"; the group dissolves"_format(
-              displaySpelling(it->second), pageTitle);
+                displaySpelling(it->second), pageTitle);
             it = state.names.erase(it);
         } else {
             ++it;
@@ -581,159 +544,6 @@ AOptional<std::int64_t> entryDateUnix(const Diary::EntryEx& entry) {
     return std::nullopt;
 }
 
-AOptional<AString> aboutRejectReason(AStringView note,
-                                     const AStringVector& subjectNames,
-                                     const AVector<Pages::Page>& otherPages) {
-    const auto foldedBody = util::foldCase(note).bytes();
-    const auto countable = [](AStringView name) {
-        return page_tools::lengthInCodepoints(name) >= ABOUT_NAME_MIN_CODEPOINTS;
-    };
-    std::size_t subjectCount = 0;
-    ASet<AString> subjectFolds;
-    for (const auto& name : subjectNames) {
-        const auto folded = util::foldCase(AString(name).trim());
-        if (folded.empty() || !countable(folded) || !subjectFolds.insert(folded).second) {
-            continue;
-        }
-        subjectCount += countWholeWords(foldedBody, folded.bytes());
-    }
-    for (const auto& page : otherPages) {
-        AStringVector names;
-        names << page.title;
-        names << page.aliases;
-        for (const auto& name : names) {
-            const auto folded = util::foldCase(AString(name).trim());
-            if (folded.empty() || !countable(folded) || subjectFolds.contains(folded)) {
-                continue;   // noise, too short to mean anybody, or the subject's own spelling
-            }
-            const auto occurrences = countWholeWords(foldedBody, folded.bytes());
-            if (occurrences > ABOUT_OTHER_NAME_MAX) {
-                return "имя «{}» чужой страницы встречается в записке {} раз"_format(name, occurrences);
-            }
-            if (occurrences > subjectCount) {
-                return "чужое имя «{}» ({}) перевешивает имя субъекта ({})"_format(name, occurrences, subjectCount);
-            }
-        }
-    }
-    return std::nullopt;
-}
-
-namespace {
-
-/**
- * @brief The model check's answer, parsed defensively: a boolean verdict, a name the judge answered instead of
- *       the boolean, or nothing readable at all.
- * @details
- * // Alex2772 (13 Dec 2026): the check used to demand whom the page is about, and the judge answering with a
- * role or a real name («Собеседник», «Подруга», a first name) rejected 35 of 41 good drafts on a real-diary dry
- * run - a first-person draft often never names its subject, and the judge describing the person by their role
- * is a page about the subject. The question now is whether, not whom.
- */
-struct AboutAnswer {
-    enum class Kind { Boolean, Name, Unparsable };
-    Kind kind = Kind::Unparsable;
-    bool boolean = false;   ///< Kind::Boolean: the verdict.
-    AString name;           ///< Kind::Name: what the judge answered instead of the boolean.
-};
-
-AboutAnswer parseAboutAnswer(AStringView raw) {
-    auto span = jsonObjectSpan(raw);
-    if (!span) {
-        return {};
-    }
-    AJson json;
-    try {
-        json = AJson::fromString(*span);
-    } catch (const AException&) {
-        return {};
-    }
-    auto object = json.asObjectOpt();
-    if (!object) {
-        return {};
-    }
-    auto field = object->contains("about");
-    if (!field) {
-        return {};
-    }
-    AboutAnswer parsed;
-    if (field->second.isString()) {
-        auto trimmed = field->second.asString().trim();
-        if (!trimmed.empty()) {
-            parsed.kind = AboutAnswer::Kind::Name;
-            parsed.name = std::move(trimmed);
-        }
-        return parsed;
-    }
-    if (field->second.isBool()) {
-        parsed.kind = AboutAnswer::Kind::Boolean;
-        parsed.boolean = field->second.asBool();
-        return parsed;
-    }
-    return parsed;   // neither a boolean nor a name: unparsable
-}
-
-/**
- * @brief True when a parsed verdict names the subject: its folded spelling equals the title's or an alias's.
- */
-bool namesSubject(AStringView verdict, const AString& title, const AStringVector& subjectNames) {
-    const auto folded = foldSpelling(verdict);
-    if (folded == foldSpelling(title)) {
-        return true;
-    }
-    for (const auto& name : subjectNames) {
-        if (folded == foldSpelling(name)) {
-            return true;
-        }
-    }
-    return false;
-}
-
-/**
- * @brief True when a verdict names a page other than the subject: its folded spelling equals another page's
- *       title or one of that page's aliases.
- */
-bool namesAnotherPage(AStringView verdict, const AVector<Pages::Page>& otherPages) {
-    const auto folded = foldSpelling(verdict);
-    for (const auto& page : otherPages) {
-        if (foldSpelling(page.title) == folded) {
-            return true;
-        }
-        for (const auto& alias : page.aliases) {
-            if (foldSpelling(alias) == folded) {
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
-}   // namespace
-
-AboutVerdict aboutCheckVerdict(AStringView answer,
-                                      const AString& title,
-                                      const AStringVector& subjectNames,
-                                      const AVector<Pages::Page>& otherPages) {
-    const auto parsed = parseAboutAnswer(answer);
-    switch (parsed.kind) {
-    case AboutAnswer::Kind::Boolean:
-        return { .accepted = parsed.boolean };
-    case AboutAnswer::Kind::Name:
-        // the judge answered with a name or a role instead of the boolean: naming the subject (by any of its
-        // names) accepts, naming a different existing page rejects, anything else - «Подруга», a real name
-        // without a page, a nickname - is the judge describing whom the page is about, and it accepts
-        if (namesSubject(parsed.name, title, subjectNames)) {
-            return { .accepted = true, .name = parsed.name };
-        }
-        if (namesAnotherPage(parsed.name, otherPages)) {
-            return { .accepted = false, .name = parsed.name };
-        }
-        return { .accepted = true, .name = parsed.name };
-    case AboutAnswer::Kind::Unparsable:
-        return { .accepted = false, .unparsable = true };
-    }
-    return { .accepted = false, .unparsable = true };
-}
-
 BootstrapResult bootstrap(Diary& diary, const APath& diaryDir, bool dryRun) {
     State state;
     const auto rows = orderedEntries(diary);
@@ -741,16 +551,15 @@ BootstrapResult bootstrap(Diary& diary, const APath& diaryDir, bool dryRun) {
         state.scanned << row.noteName;
     }
     for (const auto& page : diary.pages().list()) {
-        state.pages[foldSpelling(page.title)] = State::Page { .title = page.title,
-                                                              .mtime = pageMtime(diaryDir, page),
-                                                              .newEntries = 0,
-                                                              .lastListed = 0 };
+        state.pages[foldSpelling(page.title)] =
+            State::Page { .title = page.title, .mtime = pageMtime(diaryDir, page), .newEntries = 0, .lastListed = 0 };
     }
     if (!dryRun) {
         saveState(diaryDir, state);
     }
-    return BootstrapResult { .entriesScanned = static_cast<int>(state.scanned.size()),
-                             .pagesTracked = static_cast<int>(state.pages.size()) };
+    return BootstrapResult {
+        .entriesScanned = static_cast<int>(state.scanned.size()), .pagesTracked = static_cast<int>(state.pages.size())
+    };
 }
 
 DumpTail takeDumpTail(Diary& diary) {
@@ -761,9 +570,10 @@ DumpTail takeDumpTail(Diary& diary) {
     }
     DumpTail tail { .prompt = renderListTail(state.pending), .listedTitles = state.pending.listedTitles() };
     const maintenance_log::Session session { .trigger = "dump" };
-    maintenance_log::log(session, "pages.list_delivered",
-                         { .grownTitles = state.pending.grownTitles(),
-                           .candidatesTitles = state.pending.candidateNames() });
+    maintenance_log::log(
+        session,
+        "pages.list_delivered",
+        { .grownTitles = state.pending.grownTitles(), .candidatesTitles = state.pending.candidateNames() });
     state.pending = {};
     saveState(diaryDir, state);
     return tail;
@@ -772,8 +582,7 @@ DumpTail takeDumpTail(Diary& diary) {
 AString renderListTail(const PendingList& list) {
     AString grown;
     for (const auto& page : list.grown) {
-        grown += "- [[{}]] — {} новых записей с момента последней записи страницы\n"_format(page.title,
-                                                                                           page.newEntries);
+        grown += "- [[{}]] — {} новых записей с момента последней записи страницы\n"_format(page.title, page.newEntries);
     }
     AString candidates;
     for (const auto& candidate : list.candidates) {
@@ -785,8 +594,7 @@ AString renderListTail(const PendingList& list) {
     }
     auto tail = prompts().pageLists;
     tail.replaceAll("${GROWN}", grown.empty() ? "- (нет)" : AString(util::trimAscii(AStringView(grown))));
-    tail.replaceAll("${CANDIDATES}",
-                    candidates.empty() ? "- (нет)" : AString(util::trimAscii(AStringView(candidates))));
+    tail.replaceAll("${CANDIDATES}", candidates.empty() ? "- (нет)" : AString(util::trimAscii(AStringView(candidates))));
     return tail;
 }
 
@@ -796,9 +604,8 @@ AFuture<PassResult> runPass(PassOptions options, Diary& diary) {
         throw AException("pages-pass: no LLM client");
     }
     PassResult result;
-    const auto now = options.now.valueOr(std::chrono::duration_cast<std::chrono::seconds>(
-                                           std::chrono::system_clock::now().time_since_epoch())
-                                           .count());
+    const auto now = options.now.valueOr(
+        std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count());
     const maintenance_log::Session fallbackSession { .trigger = "pages-pass" };
     const auto& session = options.session ? *options.session : fallbackSession;
     const auto startedAt = std::chrono::steady_clock::now();
@@ -894,8 +701,7 @@ AFuture<PassResult> runPass(PassOptions options, Diary& diary) {
 
     const auto extractPrompt = [&](const EntryRow& row) {
         return "### запись {}\n\n{}"_format(
-          row.noteName,
-          truncateCodepoints(util::trimAscii(AStringView(row.entry->freeformBody)), EXTRACT_BODY_CODEPOINTS));
+            row.noteName, truncateCodepoints(util::trimAscii(AStringView(row.entry->freeformBody)), EXTRACT_BODY_CODEPOINTS));
     };
 
     std::size_t next = 0;
@@ -912,9 +718,9 @@ AFuture<PassResult> runPass(PassOptions options, Diary& diary) {
         AVector<InFlight> batch;
         while (batch.size() < streams && next < todo.size() && !guardTriggered()) {
             const auto* row = todo[next];
-            batch << InFlight { .future = chatOnce(options, prompts().entityExtract, extractPrompt(*row), 300),
-                                .row = row,
-                                .prompt = extractPrompt(*row) };
+            batch << InFlight {
+                .future = chatOnce(options, prompts().entityExtract, extractPrompt(*row), 300), .row = row, .prompt = extractPrompt(*row)
+            };
             ++next;
         }
         for (const auto& flight : batch) {
@@ -940,8 +746,8 @@ AFuture<PassResult> runPass(PassOptions options, Diary& diary) {
                 // ENTRY_GIVE_UP_AFTER failed passes — it must not keep the sleep from ending
                 const auto failures = ++state.entryFailures[flight.row->noteName];
                 if (failures >= ENTRY_GIVE_UP_AFTER) {
-                    ALogger::warn(LOG_TAG) << "{}: extraction given up after {} failed passes"_format(
-                      flight.row->noteName, failures);
+                    ALogger::warn(LOG_TAG)
+                        << "{}: extraction given up after {} failed passes"_format(flight.row->noteName, failures);
                     state.entryFailures.erase(flight.row->noteName);
                     state.scanned << flight.row->noteName;
                 }
@@ -954,10 +760,11 @@ AFuture<PassResult> runPass(PassOptions options, Diary& diary) {
     }
     if (guardTriggered()) {
         result.stoppedByFailures = true;
-        maintenance_log::log(session, "maintenance.error",
-                             { .stage = "pages.pass",
-                               .what = "{} requests failed in a row (--abort-after {})"_format(consecutiveFailures,
-                                                                                              abortAfter) });
+        maintenance_log::log(
+            session,
+            "maintenance.error",
+            { .stage = "pages.pass",
+              .what = "{} requests failed in a row (--abort-after {})"_format(consecutiveFailures, abortAfter) });
     }
 
     // -------- resolution and accumulation: a spelling that folds onto a page (its title, an alias or the file
@@ -977,8 +784,9 @@ AFuture<PassResult> runPass(PassOptions options, Diary& diary) {
         }
         if (auto items = itemsByNote.find(row->noteName); items != itemsByNote.end()) {
             for (const auto& item : items->second) {
-                FoldedItem folded { .folded = foldSpelling(item.name),
-                                    .name = SpellingCount { .original = item.name, .count = 1 } };
+                FoldedItem folded {
+                    .folded = foldSpelling(item.name), .name = SpellingCount { .original = item.name, .count = 1 }
+                };
                 for (const auto& spelling : item.also) {
                     folded.also << SpellingCount { .original = spelling, .count = 1 };
                 }
@@ -1017,14 +825,16 @@ AFuture<PassResult> runPass(PassOptions options, Diary& diary) {
         }
     }
 
-    // -------- page creation: unmatched names that PAGE_ENTRIES_MIN or more entries mention and that no page covers
-    AVector<std::pair<AString, AString>> drafts;   // (folded key, display title)
+    // -------- page creation: unmatched names that PAGE_ENTRIES_MIN or more entries mention and that no page
+    // covers. The page is built by code from the digest pyramid (page_view::build) — no model writes a page, and
+    // nothing here writes into the digests folder: the pyramid is only read.
+    AVector<std::pair<AString, AString>> creations;   // (folded key, display title)
     for (auto& [folded, group] : state.names) {
-        if (static_cast<int>(group.entries.size()) >= PAGE_ENTRIES_MIN && group.draftFailures < DRAFT_GIVE_UP_AFTER) {
-            drafts << std::pair { folded, displaySpelling(group) };
+        if (static_cast<int>(group.entries.size()) >= PAGE_ENTRIES_MIN) {
+            creations << std::pair { folded, displaySpelling(group) };
         }
     }
-    std::sort(drafts.begin(), drafts.end(), [&](const auto& a, const auto& b) {
+    std::sort(creations.begin(), creations.end(), [&](const auto& a, const auto& b) {
         const auto entriesOf = [&](const AString& key) {
             return state.names.contains(key) ? state.names.at(key).entries.size() : std::size_t { 0 };
         };
@@ -1034,10 +844,19 @@ AFuture<PassResult> runPass(PassOptions options, Diary& diary) {
         return a.first < b.first;
     });
 
+    // what the builder draws from: the whole pyramid and every entry, all read-only
+    page_view::Digests sources;
+    for (const auto& digest : Digests(Digests::Init { .diaryDir = options.diaryDir }).list()) {
+        sources.digests << page_view::Source { .note = digest.fileName, .level = digest.level, .text = digest.text };
+    }
+    for (const auto& row : rows) {
+        sources.entries << page_view::Source { .note = row.noteName, .level = 0, .text = row.entry->freeformBody };
+    }
+
     int created = 0;
-    for (const auto& [folded, title] : drafts) {
-        if (created >= static_cast<int>(MAX_PAGES_PER_PASS) || guardTriggered()) {
-            break;   // the rest wait for the next sleep; a gone endpoint must not burn through the names
+    for (const auto& [folded, title] : creations) {
+        if (created >= static_cast<int>(MAX_PAGES_PER_PASS)) {
+            break;   // the rest wait for the next sleep
         }
         if (!state.names.contains(folded)) {
             continue;   // the group dissolved: a page created above claimed one of its spellings
@@ -1049,7 +868,7 @@ AFuture<PassResult> runPass(PassOptions options, Diary& diary) {
         const auto& group = state.names.at(folded);
 
         // aliases: the group's other spellings that are long enough, unclaimed and not contested by another
-        // unmatched group; the model's own Aliases: line is never trusted
+        // unmatched group
         AStringVector aliases;
         for (const auto& spelling : group.spellings) {
             const auto spellingFold = foldSpelling(spelling);
@@ -1060,125 +879,38 @@ AFuture<PassResult> runPass(PassOptions options, Diary& diary) {
             aliases << spelling;
         }
 
-        // the draft: one request plus one retry; a draft that fails validation is given up for this sleep and
-        // retried on a later one, at most DRAFT_GIVE_UP_AFTER times. The draft is built from the entries alone.
-        const auto userPrompt = buildDraftPrompt(title, group, rows);
+        // the body: verbatim units of the top digest layers that name the subject, then `## Подробнее` — a subject
+        // the top layers never name gets an empty body and only the see-also section, which is a valid page. No
+        // model is asked, no draft is validated, nothing is linkified: the units go out byte for byte.
+        const page_view::Subject subject { .title = title, .aliases = aliases };
+        auto body = page_view::build(subject, pages, sources);
 
-        // the subject's own names the about-subject checks count by: the decided title and the validated aliases.
-        // Alex2772 (12 Dec 2026): copied by hand - AUI's operator<< appends a non-const lvalue container through
-        // make_move_iterator and empties it, and aliases must survive until the page is built from it.
-        AStringVector subjectNames = aliases;
-        subjectNames << title;
-
-        AOptional<AString> note;
-
-        /**
-         * @brief A draft that is not about its subject: the journal's reason token, the model's verdict and the
-         *       human-readable detail.
-         */
-        struct Rejection {
-            AString reason;
-            AOptional<AString> about;
-            AOptional<AString> what;
-        };
-        AOptional<Rejection> rejection;
-        for (int attempt = 0; attempt < MAX_ATTEMPTS && !note.hasValue() && !rejection.hasValue() &&
-                               !guardTriggered();
-             ++attempt) {
-            auto answer = co_await chatOnce(options, prompts().pageDraft, userPrompt, 1500);
-            ++result.requests;
-            if (answer.failed) {
-                ++consecutiveFailures;
-                continue;
-            }
-            consecutiveFailures = 0;
-            note = validateDraft(title, answer.content, folds);
-            if (!note.hasValue()) {
-                continue;   // a junk answer: retried, then given up for this sleep, as before
-            }
-            // the mechanical check first: another page's name outweighing the subject's own is already a draft
-            // about somebody else, and it costs no model call
-            if (auto reason = aboutRejectReason(*note, subjectNames, pages)) {
-                rejection = Rejection { .reason = "mechanical",
-                                        .what = AString(util::trimAscii(AStringView(*reason))) };
-                note.reset();
-                break;
-            }
-            auto verdict = co_await chatOnce(options, prompts().pageAboutCheck,
-                                             "Заголовок страницы: {}\n\n{}"_format(title, *note),
-                                             ABOUT_CHECK_MAX_TOKENS);
-            ++result.requests;
-            if (verdict.failed) {
-                ++consecutiveFailures;
-                note.reset();
-                continue;   // a gone endpoint is any other transport failure; the attempt loop may redraft
-            }
-            consecutiveFailures = 0;
-            const auto verdictCheck = aboutCheckVerdict(verdict.content, title, subjectNames, pages);
-            if (!verdictCheck.accepted) {
-                const bool unparsable = verdictCheck.unparsable;
-                rejection = Rejection {
-                    .reason = unparsable ? AString("model-unparsable") : AString("model-someone-else"),
-                    .about = verdictCheck.name,
-                    .what = unparsable ? AString("the model check's answer did not parse")
-                             : verdictCheck.name ? "the model check said: «{}»"_format(*verdictCheck.name)
-                                                 : AString("the model check said the page is not mainly about the "
-                                                           "subject"),
-                };
-                note.reset();
-                break;
-            }
-        }
-        if (guardTriggered()) {
-            result.stoppedByFailures = true;
-            maintenance_log::log(session, "maintenance.error",
-                                 { .stage = "pages.pass",
-                                   .what = "{} requests failed in a row (--abort-after {})"_format(
-                                     consecutiveFailures, abortAfter) });
-            break;
-        }
-        if (rejection.hasValue()) {
-            // Alex2772 (12 Dec 2026): a draft that is not about its subject is definitive — at temperature 0 the
-            // same input writes the same wrong page, so the harness stops drafting the name and hands it to her:
-            // draftFailures reaches DRAFT_GIVE_UP_AFTER, which is exactly the candidates path of the list below.
-            // A rejection is not a transport failure: the guard above stays untouched.
-            state.names[folded].draftFailures = DRAFT_GIVE_UP_AFTER;
-            maintenance_log::log(session, "page.draft_rejected",
-                                 { .reason = rejection->reason,
-                                   .title = title,
-                                   .about = rejection->about,
-                                   .what = rejection->what });
-            ALogger::warn(LOG_TAG) << "page \"" << title << "\": the draft is not about its subject ("
-                                   << rejection->reason << "); the name goes to her candidates";
-            continue;
-        }
-        if (!note.hasValue()) {
-            ++state.names[folded].draftFailures;
-            ALogger::warn(LOG_TAG) << "page \"{}\": no valid draft this pass ({} failed pass(es))"_format(
-              title, state.names[folded].draftFailures);
-            continue;
-        }
-
-        Pages::Page page { .title = title, .aliases = std::move(aliases), .note = std::move(*note) };
-        page.note = page_tools::linkifyPageOwnNote(page.note, pages, page, config().linkifyPageAliases);
+        Pages::Page page { .title = title, .aliases = std::move(aliases), .note = normalizedNote(body) };
         // the harness writes a page only at creation, and only where no page stands: the title was resolved as
         // unmatched above, so a hand-edited page file stays byte-identical
         diary.pages().save(page);
         ++created;
         ++result.pagesCreated;
         result.createdTitles << page.title;
-        maintenance_log::log(session, "page.written",
-                             { .title = page.title,
-                               .created = true,
-                               .entriesLinked = util::countEntryLinks(diary, page.note) });
+        maintenance_log::log(
+            session,
+            "page.written",
+            { .title = page.title, .created = true, .entriesLinked = util::countEntryLinks(diary, page.note) });
         ALogger::info(LOG_TAG) << "page \"{}\" created from {} entr{}"_format(
-          page.title, group.entries.size(), group.entries.size() == 1 ? "y" : "ies");
+            page.title, group.entries.size(), group.entries.size() == 1 ? "y" : "ies");
 
-        // the new page claims its title and aliases: names that fold onto them resolve from now on
-        state.pages[folded] = State::Page { .title = page.title,
-                                            .mtime = pageMtime(options.diaryDir, page),
-                                            .newEntries = 0,
-                                            .lastListed = 0 };
+        // the new page claims its title and aliases: names that fold onto them resolve from now on. The
+        // ownership fingerprints ride along: this body was written by the harness (the nightly refresh may
+        // rebuild it when the digests naming the subject change), and the digest set it was built from is the
+        // rebuild trigger.
+        state.pages[folded] = State::Page {
+            .title = page.title,
+            .mtime = pageMtime(options.diaryDir, page),
+            .newEntries = 0,
+            .lastListed = 0,
+            .ownedBodyFp = fingerprintHex(fnv1a(page.note.bytes())),
+            .ownedDigestsFp = digestSetFingerprint(subject, sources.digests)
+        };
         folds.emplace(folded, folded);
         for (const auto& alias : page.aliases) {
             folds.emplace(foldSpelling(alias), folded);
@@ -1211,8 +943,8 @@ AFuture<PassResult> runPass(PassOptions options, Diary& diary) {
             if (now - group.lastListed < CANDIDATE_LIST_COOLDOWN) {
                 continue;   // a name she ignores must not come back every night
             }
-            const bool givenUp = group.draftFailures >= DRAFT_GIVE_UP_AFTER;
-            if (static_cast<int>(group.entries.size()) < PAGE_ENTRIES_MIN || givenUp) {
+            // a name under the threshold is a candidate; names at or over it got their pages above
+            if (static_cast<int>(group.entries.size()) < PAGE_ENTRIES_MIN) {
                 candidates << std::pair { folded, displaySpelling(group) };
             }
         }
@@ -1223,8 +955,9 @@ AFuture<PassResult> runPass(PassOptions options, Diary& diary) {
                     return newest;
                 }
                 for (const auto& entry : state.names.at(key).entries) {
-                    const auto rowIt =
-                      std::find_if(rows.begin(), rows.end(), [&](const EntryRow& row) { return row.noteName == entry; });
+                    const auto rowIt = std::find_if(rows.begin(), rows.end(), [&](const EntryRow& row) {
+                        return row.noteName == entry;
+                    });
                     if (rowIt != rows.end()) {
                         newest = std::max(newest, rowIt->date);
                     }
@@ -1263,9 +996,8 @@ AFuture<PassResult> runPass(PassOptions options, Diary& diary) {
         // a newer list replaces one that was never delivered; an empty list leaves the pending one alone
         result.grownTitles = state.pending.grownTitles();
         result.candidatesTitles = state.pending.candidateNames();
-        maintenance_log::log(session, "pages.list_enqueued",
-                             { .grownTitles = result.grownTitles,
-                               .candidatesTitles = result.candidatesTitles });
+        maintenance_log::log(
+            session, "pages.list_enqueued", { .grownTitles = result.grownTitles, .candidatesTitles = result.candidatesTitles });
     }
 
     // -------- scanned: everything processed this run, the given-up entries included; --discover leaves the
@@ -1283,12 +1015,111 @@ AFuture<PassResult> runPass(PassOptions options, Diary& diary) {
 
     saveState(options.diaryDir, state);
 
-    maintenance_log::log(session, "pages.pass",
-                         { .entriesScanned = result.entriesScanned,
-                           .createdTitles = result.createdTitles,
-                           .grownTitles = result.grownTitles,
-                           .candidatesTitles = result.candidatesTitles,
-                           .seconds = journalSeconds() });
+    maintenance_log::log(
+        session,
+        "pages.pass",
+        { .entriesScanned = result.entriesScanned,
+          .createdTitles = result.createdTitles,
+          .grownTitles = result.grownTitles,
+          .candidatesTitles = result.candidatesTitles,
+          .seconds = journalSeconds() });
+
+    co_return result;
+}
+
+AFuture<RefreshResult> refreshPages(RefreshOptions options, Diary& diary) {
+    RefreshResult result;
+    const auto now = options.now.valueOr(
+        std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count());
+    const maintenance_log::Session fallbackSession { .trigger = "pages-rebuild" };
+    const auto& session = options.session ? *options.session : fallbackSession;
+
+    auto state = readState(options.diaryDir);
+    const auto pages = diary.pages().list();
+
+    // what the builder draws from: the whole pyramid and every entry, all read-only — nothing here writes into
+    // the digests folder (Alex2772, 13 Dec 2026: the owner ruled digests are never rewritten; a rebuilt page
+    // keeps its name, and its links follow the digests' note names as they are on disk)
+    page_view::Digests sources;
+    for (const auto& digest : Digests(Digests::Init { .diaryDir = options.diaryDir }).list()) {
+        sources.digests << page_view::Source { .note = digest.fileName, .level = digest.level, .text = digest.text };
+    }
+    for (const auto& row : orderedEntries(diary)) {
+        sources.entries << page_view::Source { .note = row.noteName, .level = 0, .text = row.entry->freeformBody };
+    }
+
+    for (const auto& page : pages) {
+        const auto folded = foldSpelling(page.title);
+        auto& record = state.pages[folded];
+        const bool named = std::any_of(options.titles.begin(), options.titles.end(), [&](const AString& t) {
+            if (foldSpelling(t) == folded) {
+                return true;
+            }
+            return std::any_of(page.aliases.begin(), page.aliases.end(), [&](const AString& alias) {
+                return foldSpelling(alias) == foldSpelling(t);
+            });
+        });
+        if (!named && !options.all) {
+            continue;
+        }
+        ++result.considered;
+
+        // the ownership record is compared against the note as it is on disk, not the whole file: a property she
+        // added by hand must not fence the page off from the refresh
+        const auto file = options.diaryDir / "pages" / "{}.md"_format(Diary::sanitizeFileName(page.title));
+        if (!file.isRegularFileExists()) {
+            continue;   // gone between the listing and the refresh
+        }
+        const auto onDisk = Pages::parseFile(
+            file.filenameWithoutExtension(), AString::fromUtf8(AByteBuffer::fromStream(AFileInputStream(file))));
+        const bool handMade = record.ownedBodyFp.empty();
+        const bool handEdited = !handMade && fingerprintHex(fnv1a(onDisk.note.bytes())) != record.ownedBodyFp;
+        if ((handMade || handEdited) && !(options.force && named)) {
+            maintenance_log::log(
+                session, "page.rebuild", { .reason = handMade ? AString("hand-made") : AString("hand-edited"), .title = page.title });
+            continue;
+        }
+
+        // the rebuild trigger: the set of digests naming the subject, as it stands now
+        const page_view::Subject subject { .title = onDisk.title, .aliases = onDisk.aliases };
+        const auto trigger = digestSetFingerprint(subject, sources.digests);
+        if (!options.force && !record.ownedDigestsFp.empty() && trigger == record.ownedDigestsFp) {
+            maintenance_log::log(session, "page.rebuild", { .reason = AString("digest-set-unchanged"), .title = page.title });
+            continue;
+        }
+
+        auto body = page_view::build(subject, pages, sources);
+        if (!options.apply) {
+            ++result.wouldRebuild;
+            maintenance_log::log(
+                session, "page.rebuild", { .reason = AString("digest-set-changed"), .title = page.title, .applied = false });
+            continue;
+        }
+
+        // only the body changes: the title and the frontmatter of the file stay exactly as they are, so every
+        // link pointing at the page keeps resolving
+        auto rewritten = onDisk;
+        const auto bodyBefore = page_tools::lengthInCodepoints(rewritten.note);
+        rewritten.note = normalizedNote(body);
+        diary.pages().save(rewritten);
+        ++result.rebuilt;
+        result.rebuiltTitles << rewritten.title;
+        record.title = rewritten.title;
+        record.mtime = pageMtime(options.diaryDir, rewritten);
+        record.ownedBodyFp = fingerprintHex(fnv1a(rewritten.note.bytes()));
+        record.ownedDigestsFp = trigger;
+        maintenance_log::log(
+            session,
+            "page.rebuilt",
+            { .title = rewritten.title,
+              .bodyBefore = static_cast<int>(bodyBefore),
+              .bodyAfter = static_cast<int>(page_tools::lengthInCodepoints(rewritten.note)) });
+        ALogger::info(LOG_TAG) << "page \"" << rewritten.title << "\" rebuilt from the digest pyramid";
+    }
+
+    if (options.apply) {
+        saveState(options.diaryDir, state);
+    }
 
     co_return result;
 }

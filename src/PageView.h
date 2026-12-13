@@ -4,7 +4,6 @@
 #include <Digests.h>
 #include <tools/page_common.h>
 #include <Pages.h>
-#include <PageLifecycle.h>
 
 #include <AUI/Common/AOptional.h>
 #include <AUI/Common/AString.h>
@@ -93,10 +92,10 @@ inline int countOccurrences(AStringView foldedText, AStringView foldedName) {
     return count;
 }
 
-namespace {
-
-/// The subject's names, folded and deduplicated.
-AVector<AString> subjectFolds(const Subject& subject) {
+/**
+ * @brief The subject's names, folded and deduplicated.
+ */
+inline AVector<AString> subjectFolds(const Subject& subject) {
     AVector<AString> folds;
     auto add = [&](const AString& name) {
         const auto f = foldName(name);
@@ -112,7 +111,7 @@ AVector<AString> subjectFolds(const Subject& subject) {
 }
 
 /// True when the folded text names the subject: any of its names, whole words.
-bool namesSubject(AStringView foldedText, const AVector<AString>& folds) {
+inline bool namesSubject(AStringView foldedText, const AVector<AString>& folds) {
     for (const auto& f : folds) {
         if (countOccurrences(foldedText, f) > 0) {
             return true;
@@ -122,13 +121,15 @@ bool namesSubject(AStringView foldedText, const AVector<AString>& folds) {
 }
 
 /// Total whole-word mentions of the subject's names in the folded text.
-int subjectMentions(AStringView foldedText, const AVector<AString>& folds) {
+inline int subjectMentions(AStringView foldedText, const AVector<AString>& folds) {
     int count = 0;
     for (const auto& f : folds) {
         count += countOccurrences(foldedText, f);
     }
     return count;
 }
+
+namespace {
 
 /// The units of a digest: its bullet lines, or — when the digest is prose — its sentences.
 AVector<AString> unitsOf(AStringView text) {
