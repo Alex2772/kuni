@@ -907,13 +907,19 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
             }
 
             if (candidates.empty() && navTitle.empty()) {
-                AStringVector needles;
+                // the terms the way the header of a result spells them: the model sees they were separate
+                // terms, not one phrase
+                AString query;
                 if (!pattern.empty()) {
-                    needles << pattern;
+                    query += " pattern=\"{}\""_format(pattern);
                 }
-                needles << allOf;
-                needles << anyOf;
-                co_return "No notes contain \"{}\". If you recall by meaning rather than by exact text, try #entry_search."_format(needles.join(", "));
+                if (!allOf.empty()) {
+                    query += " all_of=\"{}\""_format(AStringVector(allOf).join(", "));
+                }
+                if (!anyOf.empty()) {
+                    query += " any_of=\"{}\" terms_total=\"{}\""_format(AStringVector(anyOf).join(", "), anyOf.size());
+                }
+                co_return "No notes contain{}. If you recall by meaning rather than by exact text, try #entry_search."_format(query);
             }
 
             std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) {
