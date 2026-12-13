@@ -16,7 +16,8 @@
 // one search over every note, as in a search engine: the model asks for a name and a hobby in one query (all_of),
 // gets a hit list of pages, digests and entries ranked by inbound links - the more links, the higher a note
 // stands - and opens a hit with the tool its kind names (the footer). Where the digests are poorly linked to, the
-// fix is their sources counting as links, not a special rule in the ranking.
+// fix is their sources counting as links, not a special rule in the ranking. The snippet (the shown line) is the
+// line with the most of the query's terms, so a two-word query shows the line that carries the rare word.
 //
 
 #include "entry_grep.h"
@@ -31,23 +32,6 @@ constexpr int DEFAULT_MAX_RESULTS = 20;
 constexpr int MAX_RESULTS = 50;
 constexpr std::size_t LINE_CODEPOINTS = 160;
 constexpr std::size_t MIN_PATTERN_CODEPOINTS = 2;
-
-/**
- * @brief The line of `body` that contains the byte at matchPos, trimmed.
- * @details
- * matchPos comes from a search over the case-folded copy; foldCase preserves UTF-8 byte offsets, so
- * the position is valid in the original body as well.
- */
-AString firstMatchingLine(AStringView body, std::size_t matchPos) {
-    const auto bytes = body.bytes();
-    auto lineStart = bytes.rfind('\n', matchPos);
-    lineStart = lineStart == std::string_view::npos ? 0 : lineStart + 1;
-    auto lineEnd = bytes.find('\n', matchPos);
-    if (lineEnd == std::string_view::npos) {
-        lineEnd = bytes.size();
-    }
-    return AStringView(bytes.substr(lineStart, lineEnd - lineStart)).trim(" \t");
-}
 
 enum class NoteKind {
     ENTRY,
@@ -93,7 +77,7 @@ AString renderHit(int index, const Hit& hit) {
  * @brief The earliest position of a term that matches, or npos when a required term is missing.
  * @details
  * The constraints of the modes combine: the pattern (when given) must match, every all_of term must match, at
- * least one any_of term must match. The earliest matching position drives the first matching line.
+ * least one any_of term must match.
  */
 std::size_t matchPosition(AStringView foldedBody, AStringView foldedPattern, const AVector<AString>& foldedAllOf,
                           const AVector<AString>& foldedAnyOf) {
@@ -109,25 +93,48 @@ std::size_t matchPosition(AStringView foldedBody, AStringView foldedPattern, con
         if (pos == AString::NPOS) {
             return AString::NPOS;
         }
-        if (firstPos == AString::NPOS || pos < firstPos) {
-            firstPos = pos;
-        }
     }
     bool anyMatched = false;
     for (const auto& term : foldedAnyOf) {
-        const auto pos = foldedBody.find(term);
-        if (pos == AString::NPOS) {
-            continue;
-        }
-        anyMatched = true;
-        if (firstPos == AString::NPOS || pos < firstPos) {
-            firstPos = pos;
+        if (foldedBody.contains(term)) {
+            anyMatched = true;
+            break;
         }
     }
     if (!foldedAnyOf.empty() && !anyMatched) {
         return AString::NPOS;
     }
-    return firstPos;
+    return 0;
+}
+
+// Alex2772 (13 Dec 2026): the shown line is the reason the note matched. The line of the earliest term position
+// usually quotes the common term of a two-term query and hides the rare one the query was about - measured on the
+// owner's two-word probe: 13 of 20 shown lines named the common word only. So the snippet is the first line that
+// contains the most of the query's terms; on a tie the earliest such line.
+/**
+ * @brief The first line of `body` that contains the most of the query's folded terms; the earliest such line on a
+ *        tie.
+ */
+AString bestMatchingLine(AStringView body, const AVector<AString>& foldedTerms) {
+    int best = 0;
+    AString bestLine;
+    for (const auto& line : AString(body).split('\n')) {
+        const auto folded = entry_tools::foldCase(line);
+        int count = 0;
+        for (const auto& term : foldedTerms) {
+            if (!term.empty() && folded.contains(term)) {
+                ++count;
+                if (count == foldedTerms.size()) {
+                    break;   // the whole query on one line: no line can do better
+                }
+            }
+        }
+        if (count > best) {
+            best = count;
+            bestLine = AString(line).trim(" \t");
+        }
+    }
+    return bestLine;
 }
 }   // namespace
 
@@ -215,6 +222,20 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
             for (const auto& term : anyOf) {
                 foldedAnyOf << entry_tools::foldCase(term);
             }
+            // the query's terms, deduplicated: they drive the snippet (the line that contains the most of them)
+            AVector<AString> foldedTerms;
+            const auto pushTerm = [&](const AString& term) {
+                if (!term.empty() && !foldedTerms.contains(term)) {
+                    foldedTerms << term;
+                }
+            };
+            pushTerm(foldedPattern);
+            for (const auto& term : foldedAllOf) {
+                pushTerm(term);
+            }
+            for (const auto& term : foldedAnyOf) {
+                pushTerm(term);
+            }
 
             // the search-engine ranking: the index counts, per folded link target, how many distinct notes link
             // with it; a note's inbound count is the sum over its own names (see entry_tools::inboundLinkCount)
@@ -222,11 +243,9 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
 
             AVector<Hit> hits;
             const auto search = [&](NoteKind kind, AString id, int level, int links, AStringView text) {
-                // the earliest match may sit in the heading line (a digest or a page is searched as its title
-                // plus its body - what the open tool shows)
+                // a digest or a page is searched as its title plus its body - what the open tool shows
                 const auto foldedBody = entry_tools::foldCase(text);
-                const auto firstPos = matchPosition(foldedBody, foldedPattern, foldedAllOf, foldedAnyOf);
-                if (firstPos == AString::NPOS) {
+                if (matchPosition(foldedBody, foldedPattern, foldedAllOf, foldedAnyOf) == AString::NPOS) {
                     return;
                 }
                 hits.push_back({
@@ -234,7 +253,7 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
                   .id = std::move(id),
                   .level = level,
                   .links = links,
-                  .firstLine = entry_tools::excerpt(firstMatchingLine(text, firstPos), LINE_CODEPOINTS),
+                  .firstLine = entry_tools::excerpt(bestMatchingLine(text, foldedTerms), LINE_CODEPOINTS),
                 });
             };
 

@@ -530,3 +530,30 @@ TEST(EntryGrepTest, EmptyResultMessage) {
     // the search now covers every kind of note, not the diary entries only
     EXPECT_TRUE(result.contains("No notes contain")) << "result = " << result;
 }
+
+// The snippet is the reason the note matched: the line that contains the most of the query's terms, not the
+// earliest matching line - that one usually quotes the common term and hides the rare one the query was about.
+TEST(EntryGrepTest, SnippetIsTheLineWithTheMostTerms) {
+    auto openAI = _new<OpenAIMock>();
+    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+
+    saveEntry(diary, "1000", "Мы гуляли в парке до темноты.\nА Белка сидела в том же парке и ждала хозяина.");
+    saveEntry(diary, "2000", "Про парк заметка.\nА ещё про белку.");
+
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+
+    auto tool = tools::entryGrep(diary);
+    OpenAITools tools {};
+
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
+                                                                            {"pattern", AJson()},
+                                                                            {"all_of", AJson::Array { "парк", "белк" }},
+                                                                            {"max_results", AJson()},
+                                                                          })));
+
+    // the entry whose second line holds both terms shows that line, not the first one with the common term only
+    EXPECT_TRUE(result.contains("А Белка сидела в том же парке и ждала хозяина.")) << "result = " << result;
+    EXPECT_FALSE(result.contains("Мы гуляли в парке до темноты.")) << "result = " << result;
+    // a tie (one term per line) keeps the earliest such line
+    EXPECT_TRUE(result.contains("Про парк заметка.")) << "result = " << result;
+}
