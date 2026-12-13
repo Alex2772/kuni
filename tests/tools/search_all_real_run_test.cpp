@@ -129,7 +129,7 @@ TEST(SearchAllRealRun, GrepWithAllOfAndEntryReadOnScratchVault) {
 // skips when the variable is unset. Nothing is written but what the tools themselves write: the usage stats of
 // the entry entry_read opens. Prints the tools' output verbatim; the whole tool call is timed.
 TEST(SearchAllRealRun, OnTheRuntimeVault) {
-    const auto diaryDir = [] -> APath {
+    const auto diaryDir = []() -> APath {
         if (const auto* dir = std::getenv("KUNI_REAL_RUN_DIARY"); dir && *dir) {
             return APath(dir);
         }
@@ -190,4 +190,16 @@ TEST(SearchAllRealRun, OnTheRuntimeVault) {
 
     EXPECT_TRUE(grep.contains("notes_matched=")) << "result = " << grep;
     EXPECT_TRUE(read.contains("часть дайджеста:")) << "result = " << read;
+
+    // the same two terms standing in different lines of one entry of the runtime vault: the passage covers them
+    // over its lines
+    const auto grepBegin2 = std::chrono::steady_clock::now();
+    const auto grep2 = util::await_synchronously(grepTool.handler(ctxFor(tools, grepArgs)));
+    const auto grep2Ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - grepBegin2).count();
+    std::cout << "===== entry_grep all_of=\"Белка, хорёк\" (the terms in different lines of one entry; "
+              << grep2Ms << " ms whole tool call) =====\n"
+              << grep2.toStdString() << "\n"
+              << std::endl;
+    EXPECT_TRUE(grep2.contains("notes_matched=")) << "result = " << grep2;
 }
