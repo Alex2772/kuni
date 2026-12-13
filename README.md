@@ -185,7 +185,16 @@ which page, where the numbers in a dumped context come from — lives in the app
 injects the right page when a chat opens. Kuni herself is the application's part that knows both.
 
 The model reaches all of it through tools that hand over the raw notes — `entry_search`, `entry_read`, `entry_grep`,
-`page_find`, `page_read`, `digest_overview`, `digest_read` — next to the summarising `ask`.
+`page_find`, `page_read`, `digest_overview`, `digest_read` — next to the summarising `ask`. `entry_grep` is the one
+exact-text search over every kind of note — entries, digests and pages alike: a single `pattern`, a list of `any_of`
+terms (any of them matches) or a list of `all_of` terms (every one required). The hits are ranked by inbound links —
+how many distinct notes link to the note, a page being linked through its title or any of its aliases, and a digest
+also being linked by each of its sources, so it stands above the facts it summarises; ties go newest first. Every hit
+names its kind, and the footer says which tool opens it (`#entry_read`, `#digest_read`, `#page_read`); `entry_read`
+ends with a «часть дайджеста» line listing the digests that cite the entry, highest level first — computed from the
+digests listing on every read, never written into the entry. The reason is the same one sentence that governs the
+page ordering: everything here works like an adult search engine — the more links, the higher a note stands in the
+results.
 
 ### Links
 
