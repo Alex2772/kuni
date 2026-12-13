@@ -14,21 +14,26 @@
 //
 // Alex2772 (13 Dec 2026):
 // one search over every note, as in a search engine: the model asks for a name and a hobby in one query (all_of),
-// gets a hit list of pages, digests and entries ranked by inbound links - the more links, the higher a note
-// stands - and opens a hit with the tool its kind names (the footer). Where the digests are poorly linked to, the
-// fix is their sources counting as links, not a special rule in the ranking. A hit is a link and the passage that
-// answers the query: the heading `## [[name]]` (the same name the open tool takes), then the note's line that
-// holds the most of the query's terms - cut to a window around the rarest term, the words of the query in bold,
-// links bolded whole. links= and the kind labels stay out of the model's sight; the ranking alone uses them.
+// gets a hit list of pages, digests and entries - a page the query names by its exact title or alias first - and
+// opens a hit with the tool its kind names (the footer). Relevance has more weight than the number of links: the
+// score is idf-saturated term occurrences (BM25's saturation and length normalisation), lines that carry all the
+// query's words at weight 1, a word in the note's own name at weight 2, and links at 0.1·ln(1 + links); ties go
+// newest first. A hit is a link and the passage that answers the query: the heading `## [[name]]` (the same name
+// the open tool takes), then the note's line that holds the most of the query's terms - cut to a window around
+// the rarest term, the words of the query in bold, links bolded whole. links= and the kind labels stay out of the
+// model's sight; the ranking alone uses them.
 //
 
 #include "entry_grep.h"
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
+#include <numeric>
 #include <range/v3/view/take.hpp>
 
 #include "entry_common.h"
+#include "page_common.h"
 
 namespace {
 constexpr int DEFAULT_MAX_RESULTS = 20;
@@ -42,32 +47,6 @@ enum class NoteKind {
     ENTRY,
     DIGEST,
     PAGE,
-};
-
-struct Hit {
-    NoteKind kind;
-
-    /**
-     * @brief The note name exactly what the open tool takes, so the model opens the link it sees: a page - its
-     *        title, a digest - its full note name, an entry - its file name without .md. Also the tie-break key.
-     */
-    AString name;
-
-    /**
-     * @brief Inbound links: how many distinct notes link to this one (a digest is also linked by its sources).
-     *        The primary ranking key, descending. Not shown to the model.
-     */
-    int links = 0;
-
-    /**
-     * @brief The line that holds the most of the query's terms (the snippet's source), original spelling, uncut.
-     */
-    AString line;
-
-    /**
-     * @brief The query's folded terms that occur in this note: what the passage bolds.
-     */
-    AVector<AString> terms;
 };
 
 AString cpSlice(AStringView text, std::size_t cpStart, std::size_t cpCount) {
@@ -161,25 +140,32 @@ AString boldPlain(AStringView text, const AVector<AString>& terms) {
 
 /**
  * @brief Bolds a `[[…]]` segment: a term that is the target, or part of it, bolds the whole link
- *        `**[[target]]**`; a term inside the visible alias of `[[target|alias]]` bolds the alias only
- *        `[[target|**alias**]]`.
+ *        (`**[[target]]**`, `**[[target|alias]]**`); a term inside the visible alias of `[[target|alias]]` bolds
+ *        the alias only, `[[target|**alias**]]`.
  */
 AString boldLink(AStringView inner, const AVector<AString>& terms) {
     const auto bar = inner.find('|');
-    if (bar == std::string_view::npos) {
-        const auto foldedTarget = entry_tools::foldCase(inner);
+    if (bar != std::string_view::npos) {
+        const auto target = inner.substr(0, bar);
+        const auto foldedTarget = entry_tools::foldCase(target);
         for (const auto& term : terms) {
             if (!term.empty() && foldedTarget.contains(term)) {
                 return "**[[" + AString(inner) + "]]**";
             }
         }
+        const auto alias = inner.substr(bar + 1);
+        const auto foldedAlias = entry_tools::foldCase(alias);
+        for (const auto& term : terms) {
+            if (!term.empty() && foldedAlias.contains(term)) {
+                return "[[" + AString(target) + "|**" + AString(alias) + "**]]";
+            }
+        }
         return "[[" + AString(inner) + "]]";
     }
-    const auto alias = inner.substr(bar + 1);
-    const auto foldedAlias = entry_tools::foldCase(alias);
+    const auto foldedTarget = entry_tools::foldCase(inner);
     for (const auto& term : terms) {
-        if (!term.empty() && foldedAlias.contains(term)) {
-            return "[[" + AString(inner.substr(0, bar)) + "|**" + AString(alias) + "**]]";
+        if (!term.empty() && foldedTarget.contains(term)) {
+            return "**[[" + AString(inner) + "]]**";
         }
     }
     return "[[" + AString(inner) + "]]";
@@ -272,13 +258,16 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
                        "containing an exact word, name or phrase, case-insensitive (Latin and Cyrillic). Each hit "
                        "is a link and the passage that answers the query: the heading `## [[name]]` and the note's "
                        "line with the words of the query in bold - open the name with #entry_read (an entry), "
-                       "#digest_read (the name starts with digest-L) or #page_read (a page). Use it when you need "
-                       "an exact match (a nickname, a place, a quote); for recalling by meaning use #entry_search. "
-                       "To require several words pass them in all_of: only notes containing every one of them "
-                       "match. any_of is the other direction (\"any of these words\") - a good first probe when "
-                       "you only vaguely remember the topic. Hits are ranked like a search engine ranks pages: "
-                       "the more notes link to a note (a digest is also linked by the facts it summarises), the "
-                       "higher it stands; ties go newest first.",
+                       "#digest_read (the name starts with digest-L) or #page_read (a page). A page the query "
+                       "names by its exact title or alias comes first, even when its text matches none of the "
+                       "terms. Use it when you need an exact match (a nickname, a place, a quote); for recalling "
+                       "by meaning use #entry_search. To require several words pass them in all_of: only notes "
+                       "containing every one of them match. any_of is the other direction (\"any of these words\") "
+                       "- a good first probe when you only vaguely remember the topic. Hits are ranked by "
+                       "relevance to the query - how strongly the words occur, the note's length taken into "
+                       "account, lines that carry all the words counting extra, a word in the note's own name "
+                       "lifting it - and only a small bonus for inbound links (a digest is also linked by the "
+                       "facts it summarises); ties go newest first.",
         .parameters =
             {
                 .properties =
@@ -372,37 +361,135 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
             // first occurrence of the rarest term - the words the query is about, not the common ones.
             AMap<AString, int> termNoteCounts;
 
-            AVector<Hit> hits;
-            const auto search = [&](NoteKind kind, AString name, int links, AStringView text) {
+            // idf comes from the same scan: N = notes searched, df(t) = notes containing the term, whatever the
+            // modes matched afterwards.
+            int notesSearched = 0;
+            AMap<AString, int> termDf;
+
+            struct Candidate {
+                NoteKind kind;
+
+                /**
+                 * @brief The name the open tool takes (the heading's link).
+                 */
+                AString name;
+
+                int links = 0;
+
+                /**
+                 * @brief The snippet's source line: the first line that satisfies the query on its own, else the
+                 *        line with the most distinct terms.
+                 */
+                AString line;
+
+                AVector<AString> matchedTerms;
+                AVector<int> tf;
+                AVector<int> nameHit;
+                int coLines = 0;
+                int len = 0;
+                double score = 0;
+            };
+
+            AVector<Candidate> candidates;
+            const auto search = [&](NoteKind kind, AString name, AStringView nameText, int links, AStringView text) {
                 // a digest or a page is searched as its title plus its body - what the open tool shows
                 const auto foldedBody = entry_tools::foldCase(text);
-                if (!noteMatches(foldedBody, foldedPattern, foldedAllOf, foldedAnyOf)) {
-                    return;
-                }
-                AVector<AString> present;
+                notesSearched += 1;
+
+                // one pass over the query's terms: presence decides candidacy and fills df
+                AVector<AString> matchedTerms;
                 for (const auto& term : foldedTerms) {
-                    if (!term.empty() && foldedBody.contains(term)) {
-                        present << term;
-                        ++termNoteCounts[term];
+                    if (term.empty()) {
+                        continue;
+                    }
+                    if (foldedBody.contains(term)) {
+                        ++termDf[term];
+                        matchedTerms << term;
                     }
                 }
-                hits.push_back({
-                  .kind = kind,
-                  .name = std::move(name),
-                  .links = links,
-                  .line = bestMatchingLine(text, foldedTerms),
-                  .terms = std::move(present),
-                });
+                const auto isMatched = [&](AStringView term) {
+                    return std::find(matchedTerms.begin(), matchedTerms.end(), term) != matchedTerms.end();
+                };
+                const bool allOfOk = std::all_of(foldedAllOf.begin(), foldedAllOf.end(), isMatched);
+                const bool patternOk = foldedPattern.empty() || isMatched(foldedPattern);
+                const bool anyOfOk = foldedAnyOf.empty() ||
+                                     std::any_of(foldedAnyOf.begin(), foldedAnyOf.end(), isMatched);
+                if (!allOfOk || !patternOk || !anyOfOk) {
+                    return;
+                }
+
+                // rarity of a term among the matched notes: the snippet window centres on the rarest
+                for (const auto& term : matchedTerms) {
+                    ++termNoteCounts[term];
+                }
+
+                Candidate candidate;
+                candidate.kind = kind;
+                candidate.name = std::move(name);
+                candidate.links = links;
+                candidate.len = int(foldedBody.size());
+                candidate.matchedTerms = std::move(matchedTerms);
+
+                // tf, nameHit and the snippet's source line in one pass over the candidate's lines; coLines is
+                // the number of lines that carry every matched term of the query
+                const auto foldedNameText = entry_tools::foldCase(nameText);
+                const auto textBytes = text.bytes();
+                const auto foldedBytes = foldedBody.bytes();
+                std::size_t lineStart = 0;
+                int bestDistinct = 0;
+                AString mostTermsLine;
+                for (;;) {
+                    const auto nl = textBytes.find('\n', lineStart);
+                    const auto lineLen = (nl == std::string_view::npos ? textBytes.size() : nl) - lineStart;
+                    bool every = true;
+                    int distinct = 0;
+                    for (const auto& term : candidate.matchedTerms) {
+                        if (foldedBytes.substr(lineStart, lineLen).find(term) != std::string_view::npos) {
+                            ++distinct;
+                        } else {
+                            every = false;
+                        }
+                    }
+                    if (every) {
+                        ++candidate.coLines;
+                        if (candidate.line.empty()) {
+                            candidate.line = AString(textBytes.substr(lineStart, lineLen)).trim(" \t");
+                        }
+                    } else if (distinct > bestDistinct) {
+                        bestDistinct = distinct;
+                        mostTermsLine = AString(textBytes.substr(lineStart, lineLen)).trim(" \t");
+                    }
+                    if (nl == std::string_view::npos) {
+                        break;
+                    }
+                    lineStart = nl + 1;
+                }
+                if (candidate.line.empty()) {
+                    candidate.line = std::move(mostTermsLine);
+                }
+
+                for (const auto& term : candidate.matchedTerms) {
+                    int occurrences = 0;
+                    for (auto pos = foldedBody.find(term); pos != AString::NPOS;
+                         pos = foldedBody.find(term, pos + term.size())) {
+                        ++occurrences;
+                    }
+                    candidate.tf << occurrences;
+                    candidate.nameHit << (foldedNameText.contains(term) ? 1 : 0);
+                }
+                candidates.push_back(std::move(candidate));
             };
 
             for (const auto& entry : diary.list()) {
                 search(NoteKind::ENTRY,
+                       entry.fileStemOrId(),
                        entry.fileStemOrId(),
                        entry_tools::inboundLinkCount(linkCounts, { entry.fileStemOrId(), entry.id }),
                        entry.freeformBody);
             }
             for (const auto& digest : diary.digests().list()) {
                 search(NoteKind::DIGEST,
+                       digest.fileName,
                        digest.fileName,
                        entry_tools::inboundLinkCount(linkCounts, { digest.id, digest.fileName }),
                        digest.title + "\n" + digest.text);
@@ -414,11 +501,84 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
                 names << page.fileName;
                 search(NoteKind::PAGE,
                        page.title,
+                       page.title + " " + AStringVector(page.aliases).join(" "),
                        entry_tools::inboundLinkCount(linkCounts, names),
                        page.title + "\n" + page.note);
             }
 
-            if (hits.empty()) {
+            // Alex2772 (13 Dec 2026): relevance over authority, measured on the real vault - the holders of facts
+            // are raw entries with 0-3 links, and every weight put on links pushed the big pages and digests that
+            // merely mention the words above them. idf·sat (BM25's saturation and length normalisation), lines
+            // that carry all the words at weight 1, the note's own name at weight 2, links at 0.1·ln(1 + links).
+            constexpr double BM25_K = 1.2;
+            constexpr double BM25_B = 0.75;
+            const double avgLen = double(std::accumulate(candidates.begin(), candidates.end(), std::int64_t {},
+                                                         [](std::int64_t sum, const Candidate& c) { return sum + c.len; })) /
+                                  double(candidates.size());
+            AMap<AString, double> idf;
+            for (const auto& [term, df] : termDf) {
+                if (df > 0) {
+                    idf.emplace(term, std::log(double(notesSearched) / double(df)));
+                }
+            }
+            for (auto& candidate : candidates) {
+                double score = 0;
+                double idfMass = 0;
+                double nameBonus = 0;
+                for (std::size_t i = 0; i < candidate.matchedTerms.size(); ++i) {
+                    const auto it = idf.find(candidate.matchedTerms[i]);
+                    const double idfT = it == idf.end() ? 0.0 : it->second;
+                    const double tf = candidate.tf[i];
+                    const double sat = tf * (BM25_K + 1) /
+                                       (tf + BM25_K * (1 - BM25_B + BM25_B * candidate.len / avgLen));
+                    score += idfT * sat;
+                    idfMass += idfT;
+                    if (candidate.nameHit[i]) {
+                        nameBonus += idfT;
+                    }
+                }
+                score += 1.0 * idfMass * candidate.coLines;
+                score += 2.0 * nameBonus;
+                score += 0.1 * std::log1p(double(candidate.links));
+                candidate.score = score;
+            }
+
+            // navigational resolution, before any output decision: a query that is one word names a page - the
+            // page whose title or alias equals that word (compact, case-insensitive comparison) is the first hit
+            // even when its text matches nothing. A two-word query never fires (measured).
+            const int termTotal = int(allOf.size()) + int(anyOf.size()) + (pattern.empty() ? 0 : 1);
+            AString navTitle;
+            AString navLine;
+            bool navIsCandidate = false;
+            if (termTotal == 1) {
+                const auto singleTerm = allOf.empty() ? (anyOf.empty() ? pattern : anyOf.first()) : allOf.first();
+                const bool literal = pattern.empty() ||
+                                     pattern.find_first_of(".^$|()[]{}*+?\\") == AString::NPOS;
+                if (literal) {
+                    const auto compactQuery = page_tools::compactName(singleTerm);
+                    for (const auto& page : diary.pages().list()) {
+                        bool named = page_tools::compactName(page.title) == compactQuery;
+                        for (const auto& alias : page.aliases) {
+                            named = named || page_tools::compactName(alias) == compactQuery;
+                        }
+                        if (!named) {
+                            continue;
+                        }
+                        navTitle = page.title;
+                        navIsCandidate = std::any_of(candidates.begin(), candidates.end(), [&](const Candidate& c) {
+                            return c.kind == NoteKind::PAGE && c.name == navTitle;
+                        });
+                        if (!navIsCandidate) {
+                            // the page's text matched none of the terms: returned anyway, its first line shown
+                            const auto firstLine = AString(page.note).split('\n').first().trim();
+                            navLine = firstLine.empty() ? AString(page.title) : AString(firstLine);
+                        }
+                        break;
+                    }
+                }
+            }
+
+            if (candidates.empty() && navTitle.empty()) {
                 AStringVector needles;
                 if (!pattern.empty()) {
                     needles << pattern;
@@ -428,7 +588,10 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
                 co_return "No notes contain \"{}\". If you recall by meaning rather than by exact text, try #entry_search."_format(needles.join(", "));
             }
 
-            std::sort(hits.begin(), hits.end(), [](const Hit& a, const Hit& b) {
+            std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) {
+                if (a.score != b.score) {
+                    return a.score > b.score;
+                }
                 if (a.links != b.links) {
                     return a.links > b.links;
                 }
@@ -437,6 +600,22 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
                 // keeps the order deterministic. No level rule for digests: the count alone decides.
                 return a.name > b.name;
             });
+
+            if (!navTitle.empty()) {
+                if (navIsCandidate) {
+                    // the named page is a candidate: it is the first hit, above whatever scored higher
+                    auto it = std::find_if(candidates.begin(), candidates.end(), [&](const Candidate& c) {
+                        return c.kind == NoteKind::PAGE && c.name == navTitle;
+                    });
+                    std::rotate(candidates.begin(), it, it + 1);
+                } else {
+                    Candidate nav;
+                    nav.kind = NoteKind::PAGE;
+                    nav.name = navTitle;
+                    nav.line = std::move(navLine);
+                    candidates.insert(candidates.begin(), std::move(nav));
+                }
+            }
 
             AString out = "<diary_grep";
             if (!pattern.empty()) {
@@ -448,12 +627,13 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
             if (!anyOf.empty()) {
                 out += " any_of=\"{}\" terms_total=\"{}\""_format(AStringVector(anyOf).join(", "), anyOf.size());
             }
-            out += " notes_matched=\"{}\" shown=\"{}\">\n"_format(hits.size(), std::min<std::size_t>(hits.size(), static_cast<std::size_t>(maxResults)));
-            for (const auto& hit : hits | ranges::view::take(maxResults)) {
+            const auto matchedCount = candidates.size() - (navTitle.empty() || navIsCandidate ? 0 : 1);
+            out += " notes_matched=\"{}\" shown=\"{}\">\n"_format(matchedCount, std::min<std::size_t>(candidates.size(), static_cast<std::size_t>(maxResults)));
+            for (const auto& hit : candidates | ranges::view::take(maxResults)) {
                 // the rarest term of the query among the ones this note carries: the window centres on it
                 const AString* rarest = nullptr;
                 int rarestCount = std::numeric_limits<int>::max();
-                for (const auto& term : hit.terms) {
+                for (const auto& term : hit.matchedTerms) {
                     const auto it = termNoteCounts.find(term);
                     const int count = it == termNoteCounts.end() ? std::numeric_limits<int>::max() : it->second;
                     if (count < rarestCount) {
@@ -462,7 +642,7 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
                     }
                 }
                 out += "## [[{}]]\n\n"_format(hit.name);
-                out += boldPassage(snippetWindow(hit.line, rarest == nullptr ? AString {} : *rarest), hit.terms);
+                out += boldPassage(snippetWindow(hit.line, rarest == nullptr ? AString {} : *rarest), hit.matchedTerms);
                 out += "\n\n";
             }
 

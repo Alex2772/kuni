@@ -458,3 +458,48 @@ TEST(SearchRankPerf, AllNotesIndexBuildStaysWithinOrderOfEntryScan) {
               << indexMs << " ms over " << PERF_ENTRY_COUNT << " entries, " << PERF_DIGEST_COUNT
               << " digests, 2 pages" << std::endl;
 }
+
+// The scored grep: a two-term query over the 30k-entry fixture makes every entry a candidate; the whole tool call
+// (scan, score, sort, render) must stay within the order of the scan itself.
+TEST(SearchRankPerf, TwoTermGrepScoringWithinOrderOfScan) {
+    auto openAI = _new<OpenAIMock>();
+    auto dir = makeIndexedDiaryDir("grep_scoring_perf_diary");
+    Diary diary({.diaryDir = dir, .openAI = openAI});
+    for (int i = 0; i < int(PERF_ENTRY_COUNT); ++i) {
+        diary.save(Diary::EntryEx { .id = "{}"_format(1'700'000'000 + i),
+                                    .freeformBody = "Entry number {}: Anna and Lara walked in Prague."_format(i) });
+    }
+    diary.reload();
+
+    // the scan baseline: one folded contains per term per entry
+    const auto scanBegin = std::chrono::steady_clock::now();
+    int matched = 0;
+    for (const auto& entry : diary.list()) {
+        const auto folded = util::foldCase(entry.freeformBody);
+        if (folded.contains("anna") && folded.contains("prague")) {
+            ++matched;
+        }
+    }
+    const auto scanMs =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - scanBegin).count();
+    ASSERT_EQ(matched, int(PERF_ENTRY_COUNT));
+
+    OpenAITools tools {};
+    auto grepTool = tools::entryGrep(diary);
+    const auto grepBegin = std::chrono::steady_clock::now();
+    auto result = util::await_synchronously(grepTool.handler(ctxFor(tools, AJson::Object {
+                                                                            {"pattern", AJson()},
+                                                                            {"all_of", AJson::Array { "Anna", "Prague" }},
+                                                                            {"max_results", 20},
+                                                                          })));
+    const auto grepMs =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - grepBegin).count();
+
+    EXPECT_TRUE(result.contains("notes_matched=\"30000\"")) << result;
+    EXPECT_TRUE(result.contains("shown=\"20\"")) << result;
+    EXPECT_LE(grepMs, std::max<int64_t>(10 * scanMs, 300))
+        << "scan = " << scanMs << " ms, scored grep = " << grepMs << " ms";
+
+    std::cout << "[perf] grep scoring: scan " << scanMs << " ms, two-term scored grep " << grepMs << " ms over "
+              << PERF_ENTRY_COUNT << " entries" << std::endl;
+}

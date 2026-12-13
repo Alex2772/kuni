@@ -122,18 +122,16 @@ TEST(EntryGrepTest, CaseInsensitiveLatinAndCyrillic) {
     EXPECT_TRUE(latinResult.contains("The **park** was quiet.")) << "result = " << latinResult;
 }
 
-// The search-engine ranking: hits are ordered by inbound links first; the newest-first tie-break stands behind
-// it. The link counts drive the order and are not shown to the model.
-TEST(EntryGrepTest, SortsByInboundLinksThenNewest) {
+// Relevance over authority: a short note that is about the terms stands above a long one that mentions them once,
+// with no links at all involved.
+TEST(EntryGrepTest, ShortNoteAboutTheTermsAboveLongMention) {
     auto openAI = _new<OpenAIMock>();
     Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
 
-    saveEntry(diary, "1000", "Раз про парк.\nДва про парк.\nТри про парк.");
-    saveEntry(diary, "2000", "Парк снова.\nИ парк опять.");
-    // three notes link [[1000]], one links [[2000]]: the entry id doubles as the note name
-    saveEntry(diary, "3000", "[[1000]] был там дважды.");
-    saveEntry(diary, "4000", "[[1000]] и [[2000]] вместе.");
-    saveEntry(diary, "5000", "[[1000]] снова.");
+    saveEntry(diary, "1000", "Парк рядом.");
+    saveEntry(diary, "1100", AString("Дорога вела мимо домов и магазинов, мимо чужих окон, и где-то в конце ") +
+                               "этой долгой дороги был наконец парк.");
+    saveEntry(diary, "1200", "Ничего примечательного.");
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
@@ -142,11 +140,108 @@ TEST(EntryGrepTest, SortsByInboundLinksThenNewest) {
 
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"pattern", "парк"} })));
 
+    ASSERT_NE(result.find("## [[1000]]"), AString::NPOS) << "result = " << result;
+    ASSERT_NE(result.find("## [[1100]]"), AString::NPOS) << "result = " << result;
+    EXPECT_LT(result.find("## [[1000]]"), result.find("## [[1100]]")) << "result = " << result;
     EXPECT_TRUE(result.contains("notes_matched=\"2\"")) << "result = " << result;
+}
+
+// A query word in the note's own name lifts the hit.
+TEST(EntryGrepTest, TermInNameLiftsTheHit) {
+    auto openAI = _new<OpenAIMock>();
+    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+
+    saveEntry(diary, "Парк у дома", "Текст про парк вчера.");
+    saveEntry(diary, "1100", "Текст про парк завтра.");
+    saveEntry(diary, "1200", "Ничего примечательного.");
+
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+
+    auto tool = tools::entryGrep(diary);
+    OpenAITools tools {};
+
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"pattern", "парк"} })));
+
+    ASSERT_NE(result.find("## [[Парк у дома]]"), AString::NPOS) << "result = " << result;
+    ASSERT_NE(result.find("## [[1100]]"), AString::NPOS) << "result = " << result;
+    EXPECT_LT(result.find("## [[Парк у дома]]"), result.find("## [[1100]]")) << "result = " << result;
+}
+
+// The words standing together on one line lift the hit above a note where they stand apart.
+TEST(EntryGrepTest, TermsOnOneLineAboveApart) {
+    auto openAI = _new<OpenAIMock>();
+    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+
+    saveEntry(diary, "1000", "Парк и Белка встретились.");
+    saveEntry(diary, "1100", "Парк шумел.\nБелка пришла.");
+    saveEntry(diary, "1200", "Ничего примечательного.");
+
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+
+    auto tool = tools::entryGrep(diary);
+    OpenAITools tools {};
+
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
+                                                                            {"pattern", AJson()},
+                                                                            {"all_of", AJson::Array { "парк", "белк" }},
+                                                                            {"max_results", AJson()},
+                                                                          })));
+
+    ASSERT_NE(result.find("## [[1000]]"), AString::NPOS) << "result = " << result;
+    ASSERT_NE(result.find("## [[1100]]"), AString::NPOS) << "result = " << result;
+    EXPECT_LT(result.find("## [[1000]]"), result.find("## [[1100]]")) << "result = " << result;
+    // the snippet is the line the hit was ranked by: the co-line, not the note's first line
+    EXPECT_TRUE(result.contains("**Парк** и **Белк**а встретились.")) << "result = " << result;
+}
+
+// Authority helps only inside equal relevance: a note with far more links but plainly lower relevance stays below.
+TEST(EntryGrepTest, MoreLinksButLowerRelevanceStaysBelow) {
+    auto openAI = _new<OpenAIMock>();
+    auto diaryDir = makeDiaryDir("entry_grep_diary");
+    Diary diary({.diaryDir = diaryDir, .openAI = openAI});
+
+    saveEntry(diary, "1000", "Белка в парке. Белка спит.");
+    saveEntry(diary, "2000", "Парк упомянут вскользь.");
+    for (const auto* id : { "3000", "3100", "3200", "3300", "3400" }) {
+        saveEntry(diary, id, "[[2000]] и что-то ещё.");
+    }
+
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+
+    auto tool = tools::entryGrep(diary);
+    OpenAITools tools {};
+
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
+                                                                            {"pattern", AJson()},
+                                                                            {"any_of", AJson::Array { "парк", "белк" }},
+                                                                            {"max_results", AJson()},
+                                                                          })));
+
     ASSERT_NE(result.find("## [[1000]]"), AString::NPOS) << "result = " << result;
     ASSERT_NE(result.find("## [[2000]]"), AString::NPOS) << "result = " << result;
     EXPECT_LT(result.find("## [[1000]]"), result.find("## [[2000]]")) << "result = " << result;
-    EXPECT_FALSE(result.contains("links=")) << "result = " << result;
+    EXPECT_TRUE(result.contains("notes_matched=\"2\"")) << "result = " << result;
+}
+
+// Among equal relevance the inbound links decide.
+TEST(EntryGrepTest, LinksBreakATie) {
+    auto openAI = _new<OpenAIMock>();
+    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+
+    saveEntry(diary, "1000", "Парк рядом.");
+    saveEntry(diary, "2000", "Парк рядом.");
+    saveEntry(diary, "1200", "[[1000]] связка.");
+
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+
+    auto tool = tools::entryGrep(diary);
+    OpenAITools tools {};
+
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"pattern", "парк"} })));
+
+    ASSERT_NE(result.find("## [[1000]]"), AString::NPOS) << "result = " << result;
+    ASSERT_NE(result.find("## [[2000]]"), AString::NPOS) << "result = " << result;
+    EXPECT_LT(result.find("## [[1000]]"), result.find("## [[2000]]")) << "result = " << result;
 }
 
 TEST(EntryGrepTest, FoldsYo) {
@@ -331,12 +426,15 @@ TEST(EntryGrepTest, PageWithMoreInboundLinksRanksAbove) {
     EXPECT_TRUE(result.contains("Хорёк в **парк**е.")) << "result = " << result;
 }
 
-TEST(EntryGrepTest, DigestRanksAboveTheEntryItCites) {
+// Relevance beats authority: the entry that carries the term twice stands above the digest that cites it, even
+// though the digest holds the extra links of its sources. (Was DigestRanksAboveTheEntryItCites: links alone no
+// longer order the hits.)
+TEST(EntryGrepTest, RelevanceBeatsLinks) {
     auto openAI = _new<OpenAIMock>();
     auto diaryDir = makeDiaryDir("entry_grep_diary");
     Diary diary({.diaryDir = diaryDir, .openAI = openAI});
 
-    saveEntry(diary, "1700000001", "Белка кормит хорька в парке.");
+    saveEntry(diary, "1700000001", "Белка кормит хорька. Белка спит в парке.");
     // cited, but no hit itself: the sources are links, not search results
     saveEntry(diary, "1700000002", "Хорёк спит в домике.");
     writeDigest(diaryDir, "digest-L1-0001 Сводка",
@@ -351,11 +449,11 @@ TEST(EntryGrepTest, DigestRanksAboveTheEntryItCites) {
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, args)));
 
     EXPECT_TRUE(result.contains("notes_matched=\"2\"")) << "result = " << result;
-    // the digest is linked by both of its sources (2 links), the cited entry only by the digest (1 link)
-    ASSERT_NE(result.find("## [[digest-L1-0001 Сводка]]"), AString::NPOS) << "result = " << result;
+    // the entry carries the term twice, the digest once and holds 2 source links on top: relevance still wins
     ASSERT_NE(result.find("## [[1700000001]]"), AString::NPOS) << "result = " << result;
-    EXPECT_LT(result.find("## [[digest-L1-0001 Сводка]]"), result.find("## [[1700000001]]")) << "result = " << result;
-    EXPECT_TRUE(result.contains("**Белка** была довольна.")) << "result = " << result;
+    ASSERT_NE(result.find("## [[digest-L1-0001 Сводка]]"), AString::NPOS) << "result = " << result;
+    EXPECT_LT(result.find("## [[1700000001]]"), result.find("## [[digest-L1-0001 Сводка]]")) << "result = " << result;
+    EXPECT_TRUE(result.contains("**Белка** кормит хорька. **Белка** спит в парке.")) << "result = " << result;
     EXPECT_FALSE(result.contains("1700000002")) << "result = " << result;
 }
 
@@ -389,8 +487,9 @@ TEST(EntryGrepTest, DigestWithMoreSourcesRanksAbove) {
     EXPECT_TRUE(result.contains("notes_matched=\"2\"")) << "result = " << result;
 }
 
-TEST(EntryGrepTest, AnyOfMatchesAnyTerm) {
-    // any_of: a note matches when it contains at least one term; only the terms the note carries are bolded.
+TEST(EntryGrepTest, AnyOfRanksByMatchedTerms) {
+    // any_of: a note matches when it contains at least one term; a note that matched more of them (and so carries
+    // a higher relevance) stands above one that matched fewer; only the terms the note carries are bolded.
     auto openAI = _new<OpenAIMock>();
     Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
 
@@ -414,8 +513,8 @@ TEST(EntryGrepTest, AnyOfMatchesAnyTerm) {
     EXPECT_TRUE(result.contains("Были в **парк**е и в **gym** на следующей улице.")) << "result = " << result;
     EXPECT_TRUE(result.contains("Были в **Парк**е.")) << "result = " << result;
     EXPECT_FALSE(result.contains("id=3000")) << "result = " << result;
-    // neither entry is linked by anybody: the tie-break (newest first) orders
-    EXPECT_LT(result.find("## [[2000]]"), result.find("## [[1000]]")) << "result = " << result;
+    // the entry that matched both terms carries the higher relevance and stands above the one-term note
+    EXPECT_LT(result.find("## [[1000]]"), result.find("## [[2000]]")) << "result = " << result;
 }
 
 TEST(EntryGrepTest, AnyOfTieBreaksNewestFirst) {
@@ -547,9 +646,139 @@ TEST(EntryGrepTest, EmptyResultMessage) {
     EXPECT_TRUE(result.contains("No notes contain")) << "result = " << result;
 }
 
-// The snippet is the reason the note matched: the line that contains the most of the query's terms, not the
-// earliest matching line - that one usually quotes the common term and hides the rare one the query was about.
-TEST(EntryGrepTest, SnippetIsTheLineWithTheMostTerms) {
+// =====================================================================
+// Navigational: a query that is one word names a page - the page whose title or alias equals that word (compact,
+// case-insensitive) is the first hit even when its text matches nothing. Two words never fire.
+// =====================================================================
+
+TEST(EntryGrepTest, NavigationalPageFirstByTitle) {
+    auto openAI = _new<OpenAIMock>();
+    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+
+    AString filler;
+    for (int i = 0; i < 40; ++i) {
+        filler += "токен{} "_format(i);
+    }
+    diary.pages().save(Pages::Page { .title = "Белка", .note = filler + "Соседка сверху." });
+    saveEntry(diary, "1000", "Белка была в парке.");
+
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+
+    auto tool = tools::entryGrep(diary);
+    OpenAITools tools {};
+
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
+                                                                            {"pattern", AJson()},
+                                                                            {"any_of", AJson::Array { "белка" }},
+                                                                            {"max_results", AJson()},
+                                                                          })));
+
+    // by score alone the short entry would win (the page's matching line is its title, its body is long): the
+    // navigational rule puts the named page first
+    ASSERT_NE(result.find("## [[Белка]]"), AString::NPOS) << "result = " << result;
+    ASSERT_NE(result.find("## [[1000]]"), AString::NPOS) << "result = " << result;
+    EXPECT_LT(result.find("## [[Белка]]"), result.find("## [[1000]]")) << "result = " << result;
+    EXPECT_TRUE(result.contains("notes_matched=\"2\"")) << "result = " << result;
+}
+
+TEST(EntryGrepTest, NavigationalPageFirstByAliasAndCompact) {
+    auto openAI = _new<OpenAIMock>();
+    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+
+    diary.pages().save(Pages::Page { .title = "Лиса Хитрюга",
+                                     .aliases = AStringVector { "FoxRunner" },
+                                     .note = "Чат, где она шалит." });
+    saveEntry(diary, "1000", "FoxRunner написала в чате.");
+    saveEntry(diary, "1100", "Лиса Хитрюга была озорной.");
+
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+
+    auto tool = tools::entryGrep(diary);
+    OpenAITools tools {};
+
+    // by alias: the page's text carries no foxrunner, the entry does - the page still comes first
+    auto byAlias = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
+                                                                             {"pattern", AJson()},
+                                                                             {"any_of", AJson::Array { "foxrunner" }},
+                                                                             {"max_results", AJson()},
+                                                                           })));
+    ASSERT_NE(byAlias.find("## [[Лиса Хитрюга]]"), AString::NPOS) << "result = " << byAlias;
+    ASSERT_NE(byAlias.find("## [[1000]]"), AString::NPOS) << "result = " << byAlias;
+    EXPECT_LT(byAlias.find("## [[Лиса Хитрюга]]"), byAlias.find("## [[1000]]")) << "result = " << byAlias;
+    EXPECT_TRUE(byAlias.contains("notes_matched=\"1\"")) << "result = " << byAlias;
+    EXPECT_TRUE(byAlias.contains("shown=\"2\"")) << "result = " << byAlias;
+
+    // by the compact comparison: the run-together spelling names the page, its text matches nothing and no entry
+    // carries it either - the page is the only hit
+    auto compact = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
+                                                                              {"pattern", AJson()},
+                                                                              {"any_of", AJson::Array { "ЛИСА-ХИТРЮГА" }},
+                                                                              {"max_results", AJson()},
+                                                                            })));
+    EXPECT_TRUE(compact.contains("## [[Лиса Хитрюга]]")) << "result = " << compact;
+    EXPECT_TRUE(compact.contains("notes_matched=\"0\"")) << "result = " << compact;
+    EXPECT_TRUE(compact.contains("shown=\"1\"")) << "result = " << compact;
+    EXPECT_FALSE(compact.contains("## [[1000]]")) << "result = " << compact;
+}
+
+TEST(EntryGrepTest, NavigationalDoesNotFireForTwoTerms) {
+    auto openAI = _new<OpenAIMock>();
+    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+
+    AString filler;
+    for (int i = 0; i < 40; ++i) {
+        filler += "токен{} "_format(i);
+    }
+    // the page's title is exactly the two words joined and carries both of them, so it matches the query and earns
+    // the name bonus - but no navigational promotion: the entry that carries each term twice stands above it
+    diary.pages().save(Pages::Page { .title = "Парк и белка", .note = filler + "Загадка." });
+    saveEntry(diary, "Парк и белка рядом", "Парк и белка. Белка и парк.");
+
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+
+    auto tool = tools::entryGrep(diary);
+    OpenAITools tools {};
+
+    for (const auto& mode : AJson::Array {
+                               AJson::Object { {"all_of", AJson::Array { "парк", "белк" }} },
+                               AJson::Object { {"any_of", AJson::Array { "парк", "белк" }} },
+                             }) {
+        auto args = mode;
+        args["max_results"] = AJson();
+        auto result = util::await_synchronously(tool.handler(ctxFor(tools, args)));
+        EXPECT_TRUE(result.contains("## [[Парк и белка]]")) << "result = " << result;
+        ASSERT_NE(result.find("## [[Парк и белка рядом]]"), AString::NPOS) << "result = " << result;
+        EXPECT_LT(result.find("## [[Парк и белка рядом]]"), result.find("## [[Парк и белка]]"))
+            << "result = " << result;
+    }
+}
+
+TEST(EntryGrepTest, NavigationalPatternLiteralVsRegex) {
+    auto openAI = _new<OpenAIMock>();
+    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+
+    diary.pages().save(Pages::Page { .title = "Белка", .note = "Соседка сверху." });
+
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+
+    auto tool = tools::entryGrep(diary);
+    OpenAITools tools {};
+
+    // a literal single-term pattern fires: the page is a candidate through its own title
+    auto literal = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"pattern", "белка"} })));
+    EXPECT_TRUE(literal.contains("## [[Белка]]")) << "result = " << literal;
+    EXPECT_TRUE(literal.contains("notes_matched=\"1\"")) << "result = " << literal;
+    EXPECT_TRUE(literal.contains("shown=\"1\"")) << "result = " << literal;
+
+    // a regular expression does not fire navigational and matches nothing here (grep is a substring search)
+    auto regex = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"pattern", "бел.*"} })));
+    EXPECT_FALSE(regex.contains("## [[Белка]]")) << "result = " << regex;
+    EXPECT_TRUE(regex.contains("No notes contain")) << "result = " << regex;
+}
+
+// The snippet is the line the hit was ranked by: the first line that satisfies the query on its own (carries all
+// the all_of terms); when no line does, the line with the most distinct terms.
+TEST(EntryGrepTest, SnippetByCoLineElseMostTerms) {
     auto openAI = _new<OpenAIMock>();
     Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
 
@@ -592,12 +821,13 @@ TEST(EntryGrepTest, LinkWrappedTermBoldedWhole) {
     EXPECT_FALSE(result.contains("**Лиса**")) << "result = " << result;
 }
 
-// A term inside the visible alias of `[[target|alias]]` bolds the alias only.
+// A term inside the visible alias of `[[target|alias]]` bolds the alias only; a term that stands in the target
+// bolds the whole link, whatever the alias shows.
 TEST(EntryGrepTest, AliasLinkBoldedAlias) {
     auto openAI = _new<OpenAIMock>();
     Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
 
-    saveEntry(diary, "1000", "Пришёл [[Лиса|лисичка]] с тортом.");
+    saveEntry(diary, "1000", "Пришёл [[Лиса|лисичка]] с тортом. Ушёл [[Лиса|лисичка]] без торта.");
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
@@ -606,8 +836,13 @@ TEST(EntryGrepTest, AliasLinkBoldedAlias) {
 
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"pattern", "лисичка"} })));
 
-    EXPECT_TRUE(result.contains("Пришёл [[Лиса|**лисичка**]] с тортом.")) << "result = " << result;
+    EXPECT_EQ(countOccurrences(result, "[[Лиса|**лисичка**]]"), 2) << "result = " << result;
     EXPECT_FALSE(result.contains("**[[Alex2772")) << "result = " << result;
+
+    // the term stands in the target while the alias shows something else: the whole link is bolded
+    auto target = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"pattern", "лиса"} })));
+    EXPECT_EQ(countOccurrences(target, "**[[Лиса|лисичка]]**"), 2) << "result = " << target;
+    EXPECT_FALSE(target.contains("[[Лиса|**лисичка**]]")) << "result = " << target;
 }
 
 // An occurrence inside a longer plain word is bolded in place.

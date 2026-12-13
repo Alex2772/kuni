@@ -187,19 +187,21 @@ injects the right page when a chat opens. Kuni herself is the application's part
 The model reaches all of it through tools that hand over the raw notes — `entry_search`, `entry_read`, `entry_grep`,
 `page_find`, `page_read`, `digest_overview`, `digest_read` — next to the summarising `ask`. `entry_grep` is the one
 exact-text search over every kind of note — entries, digests and pages alike: a single `pattern`, a list of `any_of`
-terms (any of them matches) or a list of `all_of` terms (every one required). The hits are ranked by inbound links —
-how many distinct notes link to the note, a page being linked through its title or any of its aliases, and a digest
-also being linked by each of its sources, so it stands above the facts it summarises; ties go newest first. A hit is
-a link and the passage that answers the query: the heading `## [[name]]` is exactly the name the read tool takes, so
-the model opens the link it sees, and the passage is the note's line that holds the most of the query's words — cut,
-in a long line, to a window around the rarest of them, with every occurrence of a query word in bold (`**так**`, a
-word inside `[[…]]` bolds the link, a word that is an alias bolds the alias) — so the snippet is the reason the note
-matched, as in a search engine; the footer explains by the name's shape which tool opens it. `entry_read`
+terms (any of them matches) or a list of `all_of` terms (every one required). A hit is a link and the passage that
+answers the query: the heading `## [[name]]` is exactly the name the read tool takes, so the model opens the link it
+sees, and the passage is the note's line that holds the most of the query's words — cut, in a long line, to a window
+around the rarest of them, with every occurrence of a query word in bold (`**так**`, a word inside `[[…]]` bolds the
+link, a word that is an alias bolds the alias) — so the snippet is the reason the note matched, as in a search
+engine; the footer explains by the name's shape which tool opens it. Relevance has more weight than the number of
+links: the hits are ranked by how strongly the query's words occur (saturated, the note's length taken into
+account), lines that carry all the words counting extra and a word in the note's own name lifting it, with only a
+small bonus for inbound links (a digest is also linked by each of its sources); ties go newest first. A page the
+query names by its exact title or alias — compared compactly, as `page_find` compares names — is the first hit even
+when its text matches none of the words. `entry_read`
 ends with a «часть дайджеста» line listing the digests that cite the entry, highest level first — answered from the
 digests listing's source map, the sources of every digest resolved once per listing and dropped with it (the same
-map the search ranking builds on), never written into the entry. The reason is the same one sentence that governs the
-page ordering: everything here works like an adult search engine — the more links, the higher a note stands in the
-results.
+map the link bonus builds on), never written into the entry. The reason is the same one sentence that governs the
+page ordering: everything here works like an adult search engine — relevance first, links only a small bonus.
 
 ### Links
 
