@@ -367,7 +367,7 @@ TEST(SearchRankPerf, DigestSourcesResolvedOncePerListing) {
     const auto grepMs =
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - grepBegin).count();
     EXPECT_TRUE(grep.contains("notes_matched=")) << "result = " << grep;
-    EXPECT_TRUE(grep.contains("digest id=")) << "result = " << grep;
+    EXPECT_TRUE(grep.contains("## [[digest-L1-")) << "result = " << grep;
 
     // (c) one entry_read of an entry the digests cite: the «часть дайджеста» line is answered from the map
     auto readTool = tools::entryRead(diary);

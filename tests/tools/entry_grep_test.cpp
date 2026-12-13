@@ -695,26 +695,27 @@ TEST(EntryGrepTest, SnippetWithLinksAndTermsInsideOneAliasLink) {
     auto tool = tools::entryGrep(diary);
     OpenAITools tools {};
 
-    // both terms stand inside the alias of one link: the line matches and is shown with its markup
+    // both terms stand inside the alias of one link: the line matches and the alias is bolded whole
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
                                                                             {"pattern", AJson()},
                                                                             {"all_of", AJson::Array { "рыжая", "фотограф" }},
                                                                             {"any_of", AJson()},
                                                                             {"max_results", AJson()},
                                                                           })));
-    EXPECT_TRUE(result.contains("Соседка [[Лиса|рыжая соседка с фотографиями]] болтала без умолку."))
+    EXPECT_TRUE(result.contains("## [[3000]]")) << "result = " << result;
+    EXPECT_TRUE(result.contains("[[Лиса|**рыжая соседка с фотографиями**]] болтала без умолку."))
         << "result = " << result;
     EXPECT_FALSE(result.contains("Лиса пришла вечером.")) << "result = " << result;
 
-    // the matching line is a [[link]] line: the snippet is that line, not the plain one above it
+    // the matching line is a [[link]] line: the snippet is that line, the link bolded whole
     result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
                                                                {"pattern", AJson()},
                                                                {"all_of", AJson::Array { "лиса", "парк" }},
                                                                {"any_of", AJson()},
                                                                {"max_results", AJson()},
                                                              })));
-    EXPECT_TRUE(result.contains("entry id=3001")) << "result = " << result;
-    EXPECT_TRUE(result.contains("[[Лиса]] позвала Белку гулять в парк.")) << "result = " << result;
+    EXPECT_TRUE(result.contains("## [[3001]]")) << "result = " << result;
+    EXPECT_TRUE(result.contains("**[[Лиса]]** позвала Белку гулять в **парк**.")) << "result = " << result;
     EXPECT_FALSE(result.contains("Белка ждала у подъезда.")) << "result = " << result;
 }
 
@@ -761,17 +762,15 @@ TEST(EntryGrepTest, HarnessBuiltPageRanksByInboundLinks) {
 
     // the page (3 inbound: three entries link it) stands above the digest (2: its source credit plus the
     // page's unit link), above the entry the digest cites (2: the digest's source link plus the page's
-    // See also) and above the rest (1 each: the page's See also cites them); ties go newest first
-    EXPECT_TRUE(result.contains("page title=Лиса links=3")) << "result = " << result;
-    EXPECT_TRUE(result.contains("digest id=digest-L4-0001 level=4 links=2")) << "result = " << result;
-    EXPECT_TRUE(result.contains("entry id=1739000000 links=2")) << "result = " << result;
-    EXPECT_TRUE(result.contains("entry id=1739000003 links=1")) << "result = " << result;
-    const auto page = result.find("page title=");
-    const auto digest = result.find("digest id=");
-    const auto cited = result.find("entry id=1739000000");
-    const auto newest = result.find("entry id=1739000003");
-    const auto middle = result.find("entry id=1739000002");
-    const auto oldest = result.find("entry id=1739000001");
+    // See also) and above the rest (1 each: the page's See also cites them); ties go newest first. The counts
+    // drive the ranking alone: the listing shows no numbers, a hit is the link and the passage.
+    EXPECT_TRUE(result.contains("notes_matched=\"6\"")) << "result = " << result;
+    const auto page = result.find("## [[Лиса]]");
+    const auto digest = result.find("## [[digest-L4-0001 Верх]]");
+    const auto cited = result.find("## [[1739000000]]");
+    const auto newest = result.find("## [[1739000003]]");
+    const auto middle = result.find("## [[1739000002]]");
+    const auto oldest = result.find("## [[1739000001]]");
     ASSERT_NE(page, AString::NPOS) << "result = " << result;
     ASSERT_NE(digest, AString::NPOS) << "result = " << result;
     ASSERT_NE(cited, AString::NPOS) << "result = " << result;

@@ -516,5 +516,6 @@ TEST(SearchRank, SeesTheLinksOfARebuiltPage) {
 
     auto grepTool = tools::entryGrep(f.diary);
     auto grep = f.run(grepTool, AJson::Object { { "pattern", "Prague" } });
-    EXPECT_TRUE(grep.contains("entry id=1776310404 links=1")) << "result = " << grep;
+    // the hit is the link the open tool takes: the entry opens by its note name
+    EXPECT_TRUE(grep.contains("## [[2026-04-16 03-33-24 Anna moved to Prague]]")) << "result = " << grep;
 }
