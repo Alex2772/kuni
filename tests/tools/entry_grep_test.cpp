@@ -629,6 +629,154 @@ TEST(EntryGrepTest, RejectsShortAllOfTerm) {
     EXPECT_TRUE(result.contains("too short")) << "result = " << result;
 }
 
+// A long line with two terms ~500 codepoints apart: the window anchors on the rare term (fewer notes carry it)
+// and starts after the line's beginning, hiding the common term's start.
+TEST(EntryGrepTest, LongLineTwoTermsWindowedOnTheRareTerm) {
+    auto openAI = _new<OpenAIMock>();
+    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+
+    AString filler;
+    for (int i = 0; i < 62; ++i) {
+        filler += "токен{} "_format(i);
+    }
+    saveEntry(diary, "1000", "Парк " + filler + "Белка у пруда.");
+    saveEntry(diary, "1100", "Парк отдельно.");
+
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+
+    auto tool = tools::entryGrep(diary);
+    OpenAITools tools {};
+
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
+                                                                            {"pattern", AJson()},
+                                                                            {"all_of", AJson::Array { "парк", "белк" }},
+                                                                            {"max_results", AJson()},
+                                                                          })));
+
+    ASSERT_NE(result.find("## [[1000]]"), AString::NPOS) << "result = " << result;
+    EXPECT_TRUE(result.contains("**Белк**а у пруда.")) << "result = " << result;
+    EXPECT_TRUE(result.contains("…")) << "result = " << result;
+    EXPECT_FALSE(result.contains("Парк")) << "result = " << result;
+}
+
+// The terms stand on different lines: both lines are printed, one under another, the line with more terms first.
+TEST(EntryGrepTest, TwoLinesApartPrintedBoth) {
+    auto openAI = _new<OpenAIMock>();
+    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+
+    saveEntry(diary, "1000", "Парк и хорёк у дома.\nБелка на скамейке.");
+
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+
+    auto tool = tools::entryGrep(diary);
+    OpenAITools tools {};
+
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
+                                                                            {"pattern", AJson()},
+                                                                            {"any_of", AJson::Array { "парк", "белк", "хорёк" }},
+                                                                            {"max_results", AJson()},
+                                                                          })));
+
+    EXPECT_TRUE(result.contains("**Парк** и **хорёк** у дома.\n**Белк**а на скамейке.")) << "result = " << result;
+}
+
+// The terms need three lines: three lines are printed, no more, rarest uncovered term first after the head line.
+TEST(EntryGrepTest, ThreeLinesCoverThreeTerms) {
+    auto openAI = _new<OpenAIMock>();
+    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+
+    saveEntry(diary, "1000", "Парк у дома.\nБелка на скамейке.\nХорёк у подъезда.");
+    saveEntry(diary, "1100", "Хорёк спит.");
+
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+
+    auto tool = tools::entryGrep(diary);
+    OpenAITools tools {};
+
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
+                                                                            {"pattern", AJson()},
+                                                                            {"any_of", AJson::Array { "парк", "белк", "хорёк" }},
+                                                                            {"max_results", AJson()},
+                                                                          })));
+
+    EXPECT_TRUE(result.contains("**Парк** у дома.\n**Белк**а на скамейке.\n**Хорёк** у подъезда."))
+        << "result = " << result;
+}
+
+// A line whose only matched term is the common one is windowed on that term, never on the line's beginning.
+TEST(EntryGrepTest, CommonTermOnlyLineWindowedOnIt) {
+    auto openAI = _new<OpenAIMock>();
+    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+
+    AString filler;
+    for (int i = 0; i < 40; ++i) {
+        filler += "токен{} "_format(i);
+    }
+    saveEntry(diary, "1000", filler + "упомянул хорёка вскользь.");
+    saveEntry(diary, "1100", "Хорёк спит.");
+
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+
+    auto tool = tools::entryGrep(diary);
+    OpenAITools tools {};
+
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
+                                                                            {"pattern", AJson()},
+                                                                            {"any_of", AJson::Array { "хорёк" }},
+                                                                            {"max_results", AJson()},
+                                                                          })));
+
+    ASSERT_NE(result.find("## [[1000]]"), AString::NPOS) << "result = " << result;
+    EXPECT_TRUE(result.contains("**хорёк**а")) << "result = " << result;
+    EXPECT_TRUE(result.contains("…")) << "result = " << result;
+    EXPECT_FALSE(result.contains("токен0")) << "result = " << result;
+}
+
+// A term near the line's end: the window shifts back to keep it, and there is nothing to cut after it.
+TEST(EntryGrepTest, TermNearLineEndKept) {
+    auto openAI = _new<OpenAIMock>();
+    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+
+    AString filler;
+    for (int i = 0; i < 90; ++i) {
+        filler += "токен{} "_format(i);
+    }
+    saveEntry(diary, "1000", filler + "а утром пришла Белка.");
+
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+
+    auto tool = tools::entryGrep(diary);
+    OpenAITools tools {};
+
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
+                                                                            {"pattern", AJson()},
+                                                                            {"any_of", AJson::Array { "белк" }},
+                                                                            {"max_results", AJson()},
+                                                                          })));
+
+    EXPECT_TRUE(result.contains("**Белк**а.")) << "result = " << result;
+    EXPECT_TRUE(result.contains("…")) << "result = " << result;
+    EXPECT_EQ(countOccurrences(result, "…"), 1) << "result = " << result;
+}
+
+// A short line is printed whole, without ellipsis.
+TEST(EntryGrepTest, ShortLinePrintedWhole) {
+    auto openAI = _new<OpenAIMock>();
+    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+
+    saveEntry(diary, "1000", "Парк рядом.");
+
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+
+    auto tool = tools::entryGrep(diary);
+    OpenAITools tools {};
+
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"pattern", "парк"} })));
+
+    EXPECT_TRUE(result.contains("**Парк** рядом.")) << "result = " << result;
+    EXPECT_FALSE(result.contains("…")) << "result = " << result;
+}
+
 TEST(EntryGrepTest, EmptyResultMessage) {
     auto openAI = _new<OpenAIMock>();
     Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
@@ -799,8 +947,8 @@ TEST(EntryGrepTest, SnippetByCoLineElseMostTerms) {
     // the entry whose second line holds both terms shows that line, with both words in bold
     EXPECT_TRUE(result.contains("А **Белк**а сидела в том же **парк**е и ждала хозяина.")) << "result = " << result;
     EXPECT_FALSE(result.contains("Мы гуляли в парке до темноты.")) << "result = " << result;
-    // a tie (one term per line) keeps the earliest such line
-    EXPECT_TRUE(result.contains("Про **парк** заметка.")) << "result = " << result;
+    // no line carries both terms: the passage covers them with two lines, the one with a term first
+    EXPECT_TRUE(result.contains("Про **парк** заметка.\nА ещё про **белк**у.")) << "result = " << result;
 }
 
 // A term that stands inside `[[target]]` bolds the whole link: the model opens what it sees.

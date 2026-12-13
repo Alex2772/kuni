@@ -75,8 +75,11 @@ AString snippetWindow(AStringView line, const AString& rarest) {
     if (cpEnd == total && cpEnd - cpStart < SNIPPET_WINDOW) {
         cpStart = cpEnd - SNIPPET_WINDOW;
     }
-    // sentence bounds: start after a sentence end near the left edge, end at a sentence end near the right one
-    for (std::size_t i = cpStart; i < std::min(rareCp, cpStart + SNIPPET_SENTENCE_SLACK); ++i) {
+    // a sentence boundary may move the start earlier, but only within the window's own leading part - never past
+    // the anchored term
+    const auto leadingFrom = rareCp > SNIPPET_SENTENCE_SLACK ? rareCp - SNIPPET_SENTENCE_SLACK : 0;
+    for (std::size_t i = cpStart; i > leadingFrom;) {
+        --i;
         if (isSentencePunctuation(AUtf8View(line.bytes()).substr(i, 1).bytes())) {
             cpStart = i + 1;
             break;
@@ -198,56 +201,70 @@ AString boldPassage(AStringView passage, const AVector<AString>& terms) {
     return result;
 }
 
+// Alex2772 (13 Dec 2026): the passage shows every term of the query. The line of the earliest term position
+// usually quotes the common term of a two-term query and hides the rare one - measured on the owner's two-word
+// probe: 8 of 20 passages named the common word only. So the passage is the smallest set of lines that covers the
+// matched terms: the line with the most distinct terms first, then, rarest uncovered term first, the first line
+// that carries it; at most three lines.
 /**
- * @brief True when the note satisfies the query: the pattern (when given) must match, every all_of term must
- *        match, at least one any_of term must match.
+ * @brief One line of a candidate, for the snippet selection: its span in the searched text, its trimmed text, the
+ *        indices of the query's matched terms it carries, and how many of them.
  */
-bool noteMatches(AStringView foldedBody, AStringView foldedPattern, const AVector<AString>& foldedAllOf,
-                 const AVector<AString>& foldedAnyOf) {
-    if (!foldedPattern.empty() && !foldedBody.contains(foldedPattern)) {
-        return false;
-    }
-    for (const auto& term : foldedAllOf) {
-        if (!foldedBody.contains(term)) {
-            return false;
-        }
-    }
-    for (const auto& term : foldedAnyOf) {
-        if (foldedBody.contains(term)) {
-            return true;
-        }
-    }
-    return foldedAnyOf.empty();
-}
+struct LinePiece {
+    int start = 0;
+    int len = 0;
+    AString text;
+    AVector<int> terms;
+    int distinct = 0;
+};
 
-// Alex2772 (13 Dec 2026): the shown line is the reason the note matched. The line of the earliest term position
-// usually quotes the common term of a two-term query and hides the rare one the query was about - measured on the
-// owner's two-word probe: 13 of 20 shown lines named the common word only. So the snippet is the first line that
-// contains the most of the query's terms; on a tie the earliest such line.
 /**
- * @brief The first line of `body` that contains the most of the query's folded terms; the earliest such line on a
- *        tie.
+ * @brief The lines of the passage, in print order: the first line that carries every matched term of the query;
+ *        otherwise the smallest set of lines that covers them - the line with the most distinct terms first, then,
+ *        for each term still uncovered (the rarest first, by df over the searched notes), the first line that
+ *        carries it - at most three lines.
  */
-AString bestMatchingLine(AStringView body, const AVector<AString>& foldedTerms) {
-    int best = 0;
-    AString bestLine;
-    for (const auto& line : AString(body).split('\n')) {
-        const auto folded = entry_tools::foldCase(line);
-        int count = 0;
-        for (const auto& term : foldedTerms) {
-            if (!term.empty() && folded.contains(term)) {
-                ++count;
-                if (count == foldedTerms.size()) {
-                    break;   // the whole query on one line: no line can do better
+AVector<int> selectPassageLines(const AVector<LinePiece>& lines, const AVector<AString>& matchedTerms,
+                                const AMap<AString, int>& termDf) {
+    AVector<int> chosen;
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        if (lines[i].terms.size() == matchedTerms.size()) {
+            chosen << int(i);
+            return chosen;
+        }
+    }
+    std::size_t best = 0;
+    for (std::size_t i = 1; i < lines.size(); ++i) {
+        if (lines[i].distinct > lines[best].distinct) {
+            best = i;
+        }
+    }
+    chosen << int(best);
+    ASet<int> covered(lines[best].terms.begin(), lines[best].terms.end());
+    AVector<int> remaining;
+    for (std::size_t t = 0; t < matchedTerms.size(); ++t) {
+        if (!covered.contains(int(t))) {
+            remaining << int(t);
+        }
+    }
+    std::stable_sort(remaining.begin(), remaining.end(), [&](int a, int b) {
+        return termDf.at(matchedTerms[a]) < termDf.at(matchedTerms[b]);
+    });
+    for (int ti : remaining) {
+        if (covered.contains(ti) || chosen.size() == 3) {
+            continue;
+        }
+        for (std::size_t i = 0; i < lines.size(); ++i) {
+            if (lines[i].terms.contains(ti)) {
+                chosen << int(i);
+                for (int t : lines[i].terms) {
+                    covered << t;
                 }
+                break;
             }
         }
-        if (count > best) {
-            best = count;
-            bestLine = AString(line).trim(" \t");
-        }
     }
-    return bestLine;
+    return chosen;
 }
 }   // namespace
 
@@ -362,7 +379,8 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
             AMap<AString, int> termNoteCounts;
 
             // idf comes from the same scan: N = notes searched, df(t) = notes containing the term, whatever the
-            // modes matched afterwards.
+            // modes matched afterwards. The df is also the rarity the snippet anchors and covers by: on an all_of
+            // query every matched note contains every term, so counting matched notes would tie all terms.
             int notesSearched = 0;
             AMap<AString, int> termDf;
 
@@ -377,10 +395,10 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
                 int links = 0;
 
                 /**
-                 * @brief The snippet's source line: the first line that satisfies the query on its own, else the
-                 *        line with the most distinct terms.
+                 * @brief The lines the passage may be built from (the ones carrying at least one matched term),
+                 *        in note order.
                  */
-                AString line;
+                AVector<LinePiece> lines;
 
                 AVector<AString> matchedTerms;
                 AVector<int> tf;
@@ -418,11 +436,6 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
                     return;
                 }
 
-                // rarity of a term among the matched notes: the snippet window centres on the rarest
-                for (const auto& term : matchedTerms) {
-                    ++termNoteCounts[term];
-                }
-
                 Candidate candidate;
                 candidate.kind = kind;
                 candidate.name = std::move(name);
@@ -430,42 +443,39 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
                 candidate.len = int(foldedBody.size());
                 candidate.matchedTerms = std::move(matchedTerms);
 
-                // tf, nameHit and the snippet's source line in one pass over the candidate's lines; coLines is
+                // tf, nameHit and the snippet's line pieces in one pass over the candidate's lines; coLines is
                 // the number of lines that carry every matched term of the query
                 const auto foldedNameText = entry_tools::foldCase(nameText);
                 const auto textBytes = text.bytes();
                 const auto foldedBytes = foldedBody.bytes();
                 std::size_t lineStart = 0;
-                int bestDistinct = 0;
-                AString mostTermsLine;
                 for (;;) {
                     const auto nl = textBytes.find('\n', lineStart);
                     const auto lineLen = (nl == std::string_view::npos ? textBytes.size() : nl) - lineStart;
+                    LinePiece piece;
+                    piece.start = int(lineStart);
+                    piece.len = int(lineLen);
                     bool every = true;
-                    int distinct = 0;
-                    for (const auto& term : candidate.matchedTerms) {
-                        if (foldedBytes.substr(lineStart, lineLen).find(term) != std::string_view::npos) {
-                            ++distinct;
+                    for (std::size_t ti = 0; ti < candidate.matchedTerms.size(); ++ti) {
+                        if (foldedBytes.substr(lineStart, lineLen).find(candidate.matchedTerms[ti]) !=
+                            std::string_view::npos) {
+                            piece.terms << int(ti);
                         } else {
                             every = false;
                         }
                     }
+                    piece.distinct = int(piece.terms.size());
                     if (every) {
                         ++candidate.coLines;
-                        if (candidate.line.empty()) {
-                            candidate.line = AString(textBytes.substr(lineStart, lineLen)).trim(" \t");
-                        }
-                    } else if (distinct > bestDistinct) {
-                        bestDistinct = distinct;
-                        mostTermsLine = AString(textBytes.substr(lineStart, lineLen)).trim(" \t");
+                    }
+                    if (piece.terms.size() > 0) {
+                        piece.text = AString(textBytes.substr(lineStart, lineLen)).trim(" \t");
+                        candidate.lines.push_back(std::move(piece));
                     }
                     if (nl == std::string_view::npos) {
                         break;
                     }
                     lineStart = nl + 1;
-                }
-                if (candidate.line.empty()) {
-                    candidate.line = std::move(mostTermsLine);
                 }
 
                 for (const auto& term : candidate.matchedTerms) {
@@ -612,7 +622,7 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
                     Candidate nav;
                     nav.kind = NoteKind::PAGE;
                     nav.name = navTitle;
-                    nav.line = std::move(navLine);
+                    nav.lines.push_back(LinePiece { .text = std::move(navLine) });
                     candidates.insert(candidates.begin(), std::move(nav));
                 }
             }
@@ -630,19 +640,30 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
             const auto matchedCount = candidates.size() - (navTitle.empty() || navIsCandidate ? 0 : 1);
             out += " notes_matched=\"{}\" shown=\"{}\">\n"_format(matchedCount, std::min<std::size_t>(candidates.size(), static_cast<std::size_t>(maxResults)));
             for (const auto& hit : candidates | ranges::view::take(maxResults)) {
-                // the rarest term of the query among the ones this note carries: the window centres on it
-                const AString* rarest = nullptr;
-                int rarestCount = std::numeric_limits<int>::max();
-                for (const auto& term : hit.matchedTerms) {
-                    const auto it = termNoteCounts.find(term);
-                    const int count = it == termNoteCounts.end() ? std::numeric_limits<int>::max() : it->second;
-                    if (count < rarestCount) {
-                        rarestCount = count;
-                        rarest = &term;
-                    }
-                }
                 out += "## [[{}]]\n\n"_format(hit.name);
-                out += boldPassage(snippetWindow(hit.line, rarest == nullptr ? AString {} : *rarest), hit.matchedTerms);
+                const auto chosen = selectPassageLines(hit.lines, hit.matchedTerms, termDf);
+                bool firstLine = true;
+                for (int li : chosen) {
+                    if (!firstLine) {
+                        out += "\n";
+                    }
+                    firstLine = false;
+                    // each printed line is windowed on the rarest matched term the line itself carries (df over
+                    // the searched notes)
+                    const AString* rarest = nullptr;
+                    int rarestDf = std::numeric_limits<int>::max();
+                    for (int ti : hit.lines[std::size_t(li)].terms) {
+                        const auto it = termDf.find(hit.matchedTerms[std::size_t(ti)]);
+                        const int df = it == termDf.end() ? std::numeric_limits<int>::max() : it->second;
+                        if (df < rarestDf) {
+                            rarestDf = df;
+                            rarest = &hit.matchedTerms[std::size_t(ti)];
+                        }
+                    }
+                    out += boldPassage(snippetWindow(hit.lines[std::size_t(li)].text,
+                                                     rarest == nullptr ? AString {} : *rarest),
+                                       hit.matchedTerms);
+                }
                 out += "\n\n";
             }
 
