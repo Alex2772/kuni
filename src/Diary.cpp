@@ -718,16 +718,62 @@ void Diary::unload(std::list<EntryEx>::const_iterator it) {
     save(*it);
     // the indexes hold pointers into, and answer for, the cached listing: the erasure invalidates them
     mNameIndex.reset();
-    mEntryLinkCounts.reset();
+    mNoteLinkCounts.reset();
     mCachedDiary->erase(it);
 }
 
-AMap<AString, int> Diary::buildEntryLinkCounts(const std::list<EntryEx>& listing) {
-    ALOG_TRACE(LOG_TAG) << "Diary::buildEntryLinkCounts";
+AMap<AString, int> Diary::buildNoteLinkCounts(Diary& diary, const std::list<EntryEx>& listing) {
+    ALOG_TRACE(LOG_TAG) << "Diary::buildNoteLinkCounts";
     AMap<AString, int> counts;
+    // the entries: per-target counts of distinct entries, the same counts the page ranking has always answered from
     for (const auto& entry : listing) {
         for (const auto& target : foldedLinkTargets(entry.freeformBody)) {
             ++counts[target];
+        }
+    }
+    // the digests: their links come pre-parsed (Digests::Digest::links, deduplicated); one digest counts once per
+    // target even when it names it through two spellings
+    const auto digests = diary.digests().list();
+    for (const auto& digest : digests) {
+        for (const auto& target : digest.links) {
+            ++counts[util::foldCase(target)];
+        }
+        // Alex2772 (13 Dec 2026): a digest is also linked by each of its sources - a link of a digest that names
+        // an entry or another digest counts in both directions - so a digest stands above the facts it
+        // summarises in the search-engine ranking. One classification path (Digests::classifySources) decides
+        // what each link names; a source is credited once, however many spellings cite it, and a digest does not
+        // link itself.
+        const auto sources = Digests::classifySources(diary, digests, digest);
+        ASet<AString> creditedEntries;
+        ASet<AString> creditedDigests;
+        for (const auto& source : sources) {
+            if (source.kind == Digests::Source::Kind::MISSING) {
+                continue;   // a missing source names a note that no longer exists: nobody to credit
+            }
+            if (source.kind == Digests::Source::Kind::DIGEST && source.id == digest.id) {
+                continue;   // a digest does not link itself
+            }
+            // an entry source and a digest source are credited in separate sets: an entry id and a digest id
+            // may collide (a hand-written digest named in digits)
+            auto& credited = source.kind == Digests::Source::Kind::ENTRY ? creditedEntries : creditedDigests;
+            if (credited.insert(source.id).second) {
+                ++counts[util::foldCase(digest.id)];
+            }
+        }
+    }
+    // the pages: scanned in place; a page's own note does not count for the page itself
+    const auto pages = diary.pages().list();
+    for (const auto& page : pages) {
+        ASet<AString> ownNames;
+        ownNames << util::foldCase(page.title);
+        for (const auto& alias : page.aliases) {
+            ownNames << util::foldCase(alias);
+        }
+        ownNames << util::foldCase(page.fileName);
+        for (const auto& target : foldedLinkTargets(page.note)) {
+            if (!ownNames.contains(target)) {
+                ++counts[target];
+            }
         }
     }
     return counts;

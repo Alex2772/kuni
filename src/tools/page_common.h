@@ -152,58 +152,25 @@ inline bool matchesByQuery(const Pages::Page& page, AStringView query) {
  * The search-engine ordering of the page tools: a page that more notes link to is the main page about the
  * thing a query named, ahead of a page that merely shares a spelling. A note is an entry, a digest or another
  * page; a link counts through any spelling that resolves to the page — `[[Title]]`, `[[Title|as written]]`, a
- * link written through an alias — resolved the way {@link findPage} resolves: a title claim beats an alias
- * claim, an alias claim beats a file name, the first claimant in the listing order wins. One note linking
- * twice counts once; a page's own note does not count for the page itself.
+ * link written through an alias. One note linking twice through one spelling counts once; a page's own note
+ * does not count for the page itself.
  *
- * The entries answer from the diary's link index (built once per listing, see {@link Diary::entryLinkCounts});
- * the digests carry their link targets pre-parsed ({@link Digests::Digest::links}); the pages folder is read
- * fresh on every call anyway, so the page notes are scanned in place.
+ * The counts answer from the diary's all-notes link index (built once per listing, see {@link
+ * Diary::noteLinkCounts}), the same index #entry_grep ranks its hits by; the pages listing is read fresh on
+ * every call, so a page created or renamed since the index was built is answered from its names alone (a page
+ * linked by nobody counts as 0, which is what a fresh page's count is).
  */
 inline AMap<AString, int> inboundLinkCounts(Diary& diary) {
     const auto pages = diary.pages().list();
+    const auto& index = diary.noteLinkCounts();
     AMap<AString, int> counts;
-    // folded name -> canonical title; findPage's precedence: all titles first, then aliases, then file names,
-    // the first claimant in the listing order wins on each pass
-    AMap<AString, AString> resolver;
     for (const auto& page : pages) {
-        resolver.emplace(entry_tools::foldCase(page.title), page.title);
-    }
-    for (const auto& page : pages) {
-        for (const auto& alias : page.aliases) {
-            resolver.emplace(entry_tools::foldCase(alias), page.title);
-        }
-    }
-    for (const auto& page : pages) {
-        resolver.emplace(entry_tools::foldCase(page.fileName), page.title);
-    }
-
-    // entries: per-target counts of distinct entries, answered by the index
-    for (const auto& [foldedTarget, n] : diary.entryLinkCounts()) {
-        if (auto it = resolver.find(foldedTarget); it != resolver.end()) {
-            counts[it->second] += n;
-        }
-    }
-    // digests: the listing carries the link targets pre-parsed; one digest counts once per page even when its
-    // links reach the page through two different spellings
-    for (const auto& digest : diary.digests().list()) {
-        ASet<AString> resolvedHere;
-        for (const auto& target : digest.links) {
-            if (auto it = resolver.find(entry_tools::foldCase(target.trim()));
-                it != resolver.end() && resolvedHere.insert(it->second).second) {
-                ++counts[it->second];
-            }
-        }
-    }
-    // other pages: scanned in place; a page's own note does not count for the page itself
-    for (const auto& page : pages) {
-        ASet<AString> resolvedHere;
-        for (const auto& target : Diary::foldedLinkTargets(page.note)) {
-            if (auto it = resolver.find(target);
-                it != resolver.end() && it->second != page.title && resolvedHere.insert(it->second).second) {
-                ++counts[it->second];
-            }
-        }
+        // a page is linked through its title or any of its aliases; the file name spelling included
+        AVector<AStringView> names;
+        names << page.title;
+        names << page.aliases;
+        names << page.fileName;
+        counts[page.title] = entry_tools::inboundLinkCount(index, names);
     }
     return counts;
 }

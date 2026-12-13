@@ -1,15 +1,22 @@
 //
-// entry_grep: case-insensitive substring search over diary entry bodies (ASCII and Cyrillic).
-// Substring rather than regex: the pattern comes from an LLM, and exact matching is easier to get
-// right for both sides.
+// entry_grep: case-insensitive substring search over every note of the vault - diary entries (long-term memory),
+// memory digests and pages. Substring rather than regex: the pattern comes from an LLM, and exact matching is
+// easier to get right for both sides.
 //
-// `any_of` widens the search to "any of these words", ranked by how many distinct terms an entry
-// contains.
+// `any_of` widens the search to "any of these words"; `all_of` narrows it to "every word required". The hits are
+// ranked the way a search engine ranks pages: by inbound links - how many distinct notes link to the note (a
+// digest is also linked by each of its sources, see Diary::noteLinkCounts) - and ties go newest first, so the
+// match count no longer decides the order.
 //
 // Alex2772 (10 Dec 2026):
-// any_of (multi-word probe, ranked by distinct terms matched, then newest first) was added after
-// measuring the recall eval: it is the strongest single path into the diary, while a single exact
-// phrase is much weaker.
+// any_of (multi-word probe) was added after measuring the recall eval: it is the strongest single path into the
+// diary, while a single exact phrase is much weaker.
+//
+// Alex2772 (13 Dec 2026):
+// one search over every note, as in a search engine: the model asks for a name and a hobby in one query (all_of),
+// gets a hit list of pages, digests and entries ranked by inbound links - the more links, the higher a note
+// stands - and opens a hit with the tool its kind names (the footer). Where the digests are poorly linked to, the
+// fix is their sources counting as links, not a special rule in the ranking.
 //
 
 #include "entry_grep.h"
@@ -42,60 +49,137 @@ AString firstMatchingLine(AStringView body, std::size_t matchPos) {
     return AStringView(bytes.substr(lineStart, lineEnd - lineStart)).trim(" \t");
 }
 
-int countMatches(AStringView foldedBody, AStringView foldedPattern) {
-    int count = 0;
-    for (auto pos = foldedBody.find(foldedPattern); pos != AString::NPOS; pos = foldedBody.find(foldedPattern, pos + foldedPattern.length())) {
-        ++count;
-    }
-    return count;
-}
+enum class NoteKind {
+    ENTRY,
+    DIGEST,
+    PAGE,
+};
 
 struct Hit {
+    NoteKind kind;
+
+    /**
+     * @brief What the open tool takes: an entry id, a digest id or a page title. Also the tie-break key.
+     */
     AString id;
 
     /**
-     * Single-pattern mode: number of substring occurrences; any_of mode: number of distinct terms
-     * matched. Entries are ranked by it, descending.
+     * @brief Pyramid level of a digest; 0 for the other kinds.
      */
-    int rank = 0;
+    int level = 0;
+
+    /**
+     * @brief Inbound links: how many distinct notes link to this one (a digest is also linked by its sources).
+     *        The primary ranking key, descending.
+     */
+    int links = 0;
 
     AString firstLine;
 };
+
+AString renderHit(int index, const Hit& hit) {
+    switch (hit.kind) {
+    case NoteKind::ENTRY:
+        return "[{}] entry id={} links={} | {}\n"_format(index, hit.id, hit.links, hit.firstLine);
+    case NoteKind::DIGEST:
+        return "[{}] digest id={} level={} links={} | {}\n"_format(index, hit.id, hit.level, hit.links, hit.firstLine);
+    case NoteKind::PAGE:
+        return "[{}] page title={} links={} | {}\n"_format(index, hit.id, hit.links, hit.firstLine);
+    }
+    return {};
+}
+
+/**
+ * @brief The earliest position of a term that matches, or npos when a required term is missing.
+ * @details
+ * The constraints of the modes combine: the pattern (when given) must match, every all_of term must match, at
+ * least one any_of term must match. The earliest matching position drives the first matching line.
+ */
+std::size_t matchPosition(AStringView foldedBody, AStringView foldedPattern, const AVector<AString>& foldedAllOf,
+                          const AVector<AString>& foldedAnyOf) {
+    std::size_t firstPos = AString::NPOS;
+    if (!foldedPattern.empty()) {
+        firstPos = foldedBody.find(foldedPattern);
+        if (firstPos == AString::NPOS) {
+            return AString::NPOS;
+        }
+    }
+    for (const auto& term : foldedAllOf) {
+        const auto pos = foldedBody.find(term);
+        if (pos == AString::NPOS) {
+            return AString::NPOS;
+        }
+        if (firstPos == AString::NPOS || pos < firstPos) {
+            firstPos = pos;
+        }
+    }
+    bool anyMatched = false;
+    for (const auto& term : foldedAnyOf) {
+        const auto pos = foldedBody.find(term);
+        if (pos == AString::NPOS) {
+            continue;
+        }
+        anyMatched = true;
+        if (firstPos == AString::NPOS || pos < firstPos) {
+            firstPos = pos;
+        }
+    }
+    if (!foldedAnyOf.empty() && !anyMatched) {
+        return AString::NPOS;
+    }
+    return firstPos;
+}
 }   // namespace
 
 OpenAITools::Tool tools::entryGrep(Diary& diary) {
     return {
         .name = "entry_grep",
-        .description = "Finds diary entries (long-term memory) containing an exact word, name or phrase, "
-                       "case-insensitive (Latin and Cyrillic). Returns the number of matching entries and, "
-                       "for each hit, the entry id, the match count and the first matching line. Use it when "
-                       "you need an exact match (a nickname, a place, a quote); for recalling by meaning use "
-                       "#entry_search. any_of searches for several words at once (\"any of these words\") and "
-                       "ranks entries by how many of them they contain - a good first probe when you only "
-                       "vaguely remember the topic. Follow up with #entry_read to open an entry in full.",
+        .description = "Finds any of YOUR notes - diary entries (long-term memory), memory digests and pages - "
+                       "containing an exact word, name or phrase, case-insensitive (Latin and Cyrillic). Returns "
+                       "the number of matching notes and, for each hit, its kind, id, how many notes link to it "
+                       "and the first matching line; open an entry with #entry_read, a digest with #digest_read, "
+                       "a page with #page_read. Use it when you need an exact match (a nickname, a place, a "
+                       "quote); for recalling by meaning use #entry_search. To require several words pass them "
+                       "in all_of: only notes containing every one of them match. any_of is the other direction "
+                       "(\"any of these words\") - a good first probe when you only vaguely remember the topic. "
+                       "Hits are ranked like a search engine ranks pages: the more notes link to a note (a "
+                       "digest is also linked by the facts it summarises), the higher it stands; ties go newest "
+                       "first.",
         .parameters =
             {
                 .properties =
                     {
                         {"pattern", {
                                         .type = "string",
-                                        .description = "Exact text to look for (one substring), e.g. a name. At least 2 characters. Pass null if you use any_of.",
+                                        .description = "Exact text to look for (one substring), e.g. a name. At least 2 characters. Pass null if you use all_of or any_of.",
                                         .nullable = true,
                                     }},
+                        {"all_of", {
+                                       .type = "array",
+                                       .description = "Require several words at once: a note matches only when it contains every term (case-insensitive, Latin and Cyrillic). Each term must be at least 2 characters. Pass null to search for a single pattern.",
+                                       .nullable = true,
+                                       .items = OpenAITools::Tool::Parameters::Property::make({.type = "string"}),
+                                   }},
                         {"any_of", {
                                        .type = "array",
-                                       .description = "Search for several words at once: an entry matches if it contains at least one of them, and hits are ranked by the number of distinct terms matched. Each term must be at least 2 characters. Pass null to search for a single pattern.",
+                                       .description = "Search for several words at once: a note matches if it contains at least one of them. Each term must be at least 2 characters. Pass null to search for a single pattern.",
                                        .nullable = true,
                                        .items = OpenAITools::Tool::Parameters::Property::make({.type = "string"}),
                                    }},
                         {"max_results", {.type = "integer", .description = "Max hits to list, default {}, capped at {}. Pass null for default."_format(DEFAULT_MAX_RESULTS, MAX_RESULTS), .nullable = true}},
                     },
-                .required = {"pattern", "any_of", "max_results"},
+                .required = {"pattern", "all_of", "any_of", "max_results"},
             },
         .handler = [&diary](OpenAITools::Ctx ctx) -> AFuture<AString> {
             AString pattern;
             if (!entry_tools::isUnset(ctx.args["pattern"])) {
                 pattern = ctx.args["pattern"].asStringOpt().valueOrException("pattern must be a string");
+            }
+            AVector<AString> allOf;
+            if (auto terms = ctx.args["all_of"].asArrayOpt()) {
+                for (const auto& term : *terms) {
+                    allOf << term.asStringOpt().valueOrException("all_of must be an array of strings");
+                }
             }
             AVector<AString> anyOf;
             if (auto terms = ctx.args["any_of"].asArrayOpt()) {
@@ -105,11 +189,16 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
             }
             const int maxResults = entry_tools::parseLimit(ctx.args["max_results"], DEFAULT_MAX_RESULTS, MAX_RESULTS);
 
-            if (pattern.empty() && anyOf.empty()) {
-                co_return "Pass either a single pattern or a list of any_of terms.";
+            if (pattern.empty() && allOf.empty() && anyOf.empty()) {
+                co_return "Pass either a single pattern or all_of / any_of terms.";
             }
             if (!pattern.empty() && entry_tools::codepointLength(pattern) < MIN_PATTERN_CODEPOINTS) {
                 co_return "Pattern is too short: pass at least {} characters so the search stays meaningful."_format(MIN_PATTERN_CODEPOINTS);
+            }
+            for (const auto& term : allOf) {
+                if (entry_tools::codepointLength(term) < MIN_PATTERN_CODEPOINTS) {
+                    co_return "all_of term \"{}\" is too short: pass at least {} characters so the search stays meaningful."_format(term, MIN_PATTERN_CODEPOINTS);
+                }
             }
             for (const auto& term : anyOf) {
                 if (entry_tools::codepointLength(term) < MIN_PATTERN_CODEPOINTS) {
@@ -117,67 +206,81 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
                 }
             }
 
-            const bool multiTerm = !anyOf.empty();
-            AVector<AString> foldedTerms;
-            for (const auto& term : anyOf) {
-                foldedTerms << entry_tools::foldCase(term);
-            }
             const auto foldedPattern = pattern.empty() ? AString {} : entry_tools::foldCase(pattern);
+            AVector<AString> foldedAllOf;
+            for (const auto& term : allOf) {
+                foldedAllOf << entry_tools::foldCase(term);
+            }
+            AVector<AString> foldedAnyOf;
+            for (const auto& term : anyOf) {
+                foldedAnyOf << entry_tools::foldCase(term);
+            }
+
+            // the search-engine ranking: the index counts, per folded link target, how many distinct notes link
+            // with it; a note's inbound count is the sum over its own names (see entry_tools::inboundLinkCount)
+            const auto& linkCounts = diary.noteLinkCounts();
 
             AVector<Hit> hits;
-            for (const auto& entry : diary.list()) {
-                const auto foldedBody = entry_tools::foldCase(entry.freeformBody);
-
-                // earliest position of the pattern or of any matched term - the first matching line.
-                std::size_t firstPos = AString::NPOS;
-                if (!foldedPattern.empty()) {
-                    firstPos = foldedBody.bytes().find(foldedPattern.bytes());
-                    if (firstPos == std::string_view::npos && multiTerm) {
-                        // pattern does not match; under any_of it is a required additional filter.
-                        continue;
-                    }
+            const auto search = [&](NoteKind kind, AString id, int level, int links, AStringView text) {
+                // the earliest match may sit in the heading line (a digest or a page is searched as its title
+                // plus its body - what the open tool shows)
+                const auto foldedBody = entry_tools::foldCase(text);
+                const auto firstPos = matchPosition(foldedBody, foldedPattern, foldedAllOf, foldedAnyOf);
+                if (firstPos == AString::NPOS) {
+                    return;
                 }
-
-                int rank = 0;
-                if (multiTerm) {
-                    for (const auto& foldedTerm : foldedTerms) {
-                        auto pos = foldedBody.bytes().find(foldedTerm.bytes());
-                        if (pos == std::string_view::npos) {
-                            continue;
-                        }
-                        ++rank;
-                        if (firstPos == std::string_view::npos || pos < firstPos) {
-                            firstPos = pos;
-                        }
-                    }
-                    if (rank == 0) {
-                        continue;
-                    }
-                } else {
-                    rank = countMatches(foldedBody, foldedPattern);
-                    if (rank == 0) {
-                        continue;
-                    }
-                }
-
                 hits.push_back({
-                    .id = entry.id,
-                    .rank = rank,
-                    .firstLine = entry_tools::excerpt(firstMatchingLine(entry.freeformBody, firstPos), LINE_CODEPOINTS),
+                  .kind = kind,
+                  .id = std::move(id),
+                  .level = level,
+                  .links = links,
+                  .firstLine = entry_tools::excerpt(firstMatchingLine(text, firstPos), LINE_CODEPOINTS),
                 });
+            };
+
+            for (const auto& entry : diary.list()) {
+                search(NoteKind::ENTRY,
+                       entry.id,
+                       0,
+                       entry_tools::inboundLinkCount(linkCounts, { entry.fileStemOrId(), entry.id }),
+                       entry.freeformBody);
+            }
+            for (const auto& digest : diary.digests().list()) {
+                search(NoteKind::DIGEST,
+                       digest.id,
+                       digest.level,
+                       entry_tools::inboundLinkCount(linkCounts, { digest.id, digest.fileName }),
+                       digest.title + "\n" + digest.text);
+            }
+            for (const auto& page : diary.pages().list()) {
+                AVector<AStringView> names;
+                names << page.title;
+                names << page.aliases;
+                names << page.fileName;
+                search(NoteKind::PAGE,
+                       page.title,
+                       0,
+                       entry_tools::inboundLinkCount(linkCounts, names),
+                       page.title + "\n" + page.note);
             }
 
             if (hits.empty()) {
-                const AString needleList = multiTerm ? AStringVector(anyOf).join(", ") : pattern;
-                co_return "No diary entries contain \"{}\". If you recall by meaning rather than by exact text, try #entry_search."_format(needleList);
+                AStringVector needles;
+                if (!pattern.empty()) {
+                    needles << pattern;
+                }
+                needles << allOf;
+                needles << anyOf;
+                co_return "No notes contain \"{}\". If you recall by meaning rather than by exact text, try #entry_search."_format(needles.join(", "));
             }
 
             std::sort(hits.begin(), hits.end(), [](const Hit& a, const Hit& b) {
-                if (a.rank != b.rank) {
-                    return a.rank > b.rank;
+                if (a.links != b.links) {
+                    return a.links > b.links;
                 }
-                // tie: newest first. Ids grow with time (unix seconds today), so the larger id is the
-                // newer entry.
+                // tie: newest first. Entry ids grow with time (unix seconds today), so the larger id is the
+                // newer note; digests and pages carry no clock in their ids, the same comparison just keeps
+                // the order deterministic. No level rule for digests: the count alone decides.
                 return a.id > b.id;
             });
 
@@ -185,18 +288,39 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
             if (!pattern.empty()) {
                 out += " pattern=\"{}\""_format(pattern);
             }
-            if (multiTerm) {
+            if (!allOf.empty()) {
+                out += " all_of=\"{}\""_format(AStringVector(allOf).join(", "));
+            }
+            if (!anyOf.empty()) {
                 out += " any_of=\"{}\" terms_total=\"{}\""_format(AStringVector(anyOf).join(", "), anyOf.size());
             }
-            out += " entries_matched=\"{}\" shown=\"{}\">\n"_format(hits.size(), std::min<std::size_t>(hits.size(), static_cast<std::size_t>(maxResults)));
+            out += " notes_matched=\"{}\" shown=\"{}\">\n"_format(hits.size(), std::min<std::size_t>(hits.size(), static_cast<std::size_t>(maxResults)));
             int index = 1;
             for (const auto& hit : hits | ranges::view::take(maxResults)) {
-                out += "[{}] id={} {} | {}\n"_format(
-                    index++,
-                    hit.id,
-                    multiTerm ? "terms={}/{}"_format(hit.rank, anyOf.size()) : "matches={}"_format(hit.rank),
-                    hit.firstLine);
+                out += renderHit(index++, hit);
             }
+
+            // the footer: the tool that opens each kind among the matched notes
+            const bool hasPages = std::any_of(hits.begin(), hits.end(), [](const Hit& hit) {
+                return hit.kind == NoteKind::PAGE;
+            });
+            const bool hasDigests = std::any_of(hits.begin(), hits.end(), [](const Hit& hit) {
+                return hit.kind == NoteKind::DIGEST;
+            });
+            const bool hasEntries = std::any_of(hits.begin(), hits.end(), [](const Hit& hit) {
+                return hit.kind == NoteKind::ENTRY;
+            });
+            AStringVector footer;
+            if (hasPages) {
+                footer << "pages with #page_read";
+            }
+            if (hasDigests) {
+                footer << "digests with #digest_read";
+            }
+            if (hasEntries) {
+                footer << "entries with #entry_read";
+            }
+            out += "open {}"_format(footer.join(", "));
             out += "</diary_grep>";
             co_return out;
         },

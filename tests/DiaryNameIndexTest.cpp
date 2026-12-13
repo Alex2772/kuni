@@ -212,9 +212,9 @@ TEST(SearchRankPerf, IndexBuildAndOrderedSearchOnSyntheticDiary) {
     OpenAITools tools {};
     auto searchTool = tools::entrySearch(diary);
 
-    // the link index over the entries, built in isolation: one pass over the listing's bodies
+    // the link index over the vault's notes, built in isolation: one pass over the listing's bodies
     const auto indexBegin = std::chrono::steady_clock::now();
-    const auto& entryCounts = diary.entryLinkCounts();
+    const auto& entryCounts = diary.noteLinkCounts();
     const auto indexMs =
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - indexBegin).count();
     EXPECT_EQ(entryCounts.at(util::foldCase("Лиса Хитрюга")), PERF_ENTRY_COUNT / 3);
@@ -253,4 +253,73 @@ TEST(SearchRankPerf, IndexBuildAndOrderedSearchOnSyntheticDiary) {
     std::cout << "[perf] search_rank: link index over " << PERF_ENTRY_COUNT << " entries: " << indexMs << " ms; "
               << "inboundLinkCounts (cached index): " << countsMs << " ms; entry_search with ordering: "
               << firstSearchMs << " ms; steady-state entry_search: " << secondSearchMs << " ms" << std::endl;
+}
+
+// The all-notes link index (Diary::noteLinkCounts) extends the entries-only counts the page ranking always
+// answered from with the digests' pre-parsed links and the pages' notes. Its build must stay in the order of
+// what SearchRankPerf has always measured for the entries alone: one pass over the listing, no per-note lookup.
+TEST(SearchRankPerf, AllNotesIndexBuildStaysWithinOrderOfEntryScan) {
+    // the same synthetic diary as SearchRankPerf: 30k entries, 50 digests over them, two pages
+    auto openAI = _new<OpenAIMock>();
+    auto dir = makeIndexedDiaryDir("all_notes_index_perf_diary");
+
+    Diary diary({.diaryDir = dir, .openAI = openAI});
+    for (int i = 0; i < int(PERF_ENTRY_COUNT); ++i) {
+        const bool chat = i % 3 == 0;
+        diary.save(Diary::EntryEx {
+          .id = "{}"_format(1'700'000'000 + i),
+          .freeformBody = "Entry number {}: Anna and Lara walked in Prague. "_format(i) +
+                          (chat ? "[[Лиса Хитрюга]] was there." : "[[Лиса]] said hi.") });
+    }
+    diary.reload();
+
+    AStringVector entryNotes;
+    entryNotes.reserve(PERF_ENTRY_COUNT);
+    for (const auto& entry : diary.list()) {
+        entryNotes << entry.fileStemOrId();
+    }
+    ASSERT_EQ(entryNotes.size(), PERF_ENTRY_COUNT);
+    for (int i = 0; i < PERF_DIGEST_COUNT; ++i) {
+        writePerfDigest(dir, i, entryNotes);
+    }
+    diary.pages().save(Pages::Page { .title = "Лиса", .note = "Соседка сверху." });
+    diary.pages().save(Pages::Page { .title = "Лиса Хитрюга", .note = "Чат, где она шалит." });
+
+    // the baseline: what the entries-only build (the old buildEntryLinkCounts) did - one pass over the bodies
+    const auto baselineBegin = std::chrono::steady_clock::now();
+    AMap<AString, int> baseline;
+    for (const auto& entry : diary.list()) {
+        for (const auto& target : Diary::foldedLinkTargets(entry.freeformBody)) {
+            ++baseline[target];
+        }
+    }
+    const auto baselineMs =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - baselineBegin).count();
+
+    // the full all-notes build, first use (the baseline pass above touches the listing only)
+    const auto indexBegin = std::chrono::steady_clock::now();
+    const auto& allNotes = diary.noteLinkCounts();
+    const auto indexMs =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - indexBegin).count();
+
+    // the entries' counts are the same counts the page ranking answered from before the extension
+    EXPECT_EQ(baseline.at(util::foldCase("Лиса")), PERF_ENTRY_COUNT - PERF_ENTRY_COUNT / 3);
+    EXPECT_EQ(allNotes.at(util::foldCase("Лиса")), PERF_ENTRY_COUNT - PERF_ENTRY_COUNT / 3);
+    EXPECT_EQ(allNotes.at(util::foldCase("Лиса Хитрюга")), PERF_ENTRY_COUNT / 3);
+
+    // the digests came in: every digest of the fixture carries 4 sources (3 entries + 1 digest), and a digest is
+    // linked by each of its sources - the reverse direction of the rule (its forward inbound link lands on the
+    // file name spelling, a different key: [[digest-L1-0049 Slice 49]] targets the full note name)
+    EXPECT_EQ(allNotes.at(util::foldCase("digest-L1-0000")), 4);
+    // the pages came in: their notes carry no links. The digests' entity links stay raw targets - every digest
+    // links [[Prague]] once, so the target carries one distinct source per digest even though no page claims it
+    EXPECT_EQ(allNotes.at(util::foldCase("prague")), PERF_DIGEST_COUNT);
+
+    // the pin: within an order of magnitude of the entries-only scan (10x + slack, both are single passes)
+    EXPECT_LE(indexMs, baselineMs * 10 + 100)
+        << "baseline (entries only) = " << baselineMs << " ms, all-notes build = " << indexMs << " ms";
+
+    std::cout << "[perf] all_notes_index: entries-only scan " << baselineMs << " ms, all-notes build "
+              << indexMs << " ms over " << PERF_ENTRY_COUNT << " entries, " << PERF_DIGEST_COUNT
+              << " digests, 2 pages" << std::endl;
 }

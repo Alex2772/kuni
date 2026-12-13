@@ -1,5 +1,6 @@
 //
-// Tests for the entry_grep tool: case-insensitive substring search over entry bodies.
+// Tests for the entry_grep tool: case-insensitive substring search over every note of the vault (entries, digests,
+// pages), ranked by inbound links.
 //
 
 #include "tools/entry_grep.h"
@@ -8,6 +9,8 @@
 #include "AUI/Thread/AAsyncHolder.h"
 #include "AUI/Thread/AEventLoop.h"
 #include "util/await_synchronously.h"
+
+#include <AUI/IO/AFileOutputStream.h>
 
 #include <gmock/gmock.h>
 
@@ -31,6 +34,12 @@ void saveEntry(Diary& diary, AString id, AString text) {
       .id = std::move(id),
       .text = std::move(text),
     });
+}
+
+void writeDigest(const APath& diaryDir, AStringView fileStem, AStringView text) {
+    auto digestsDir = diaryDir / "digests";
+    digestsDir.makeDirs();
+    AFileOutputStream(digestsDir / "{}.md"_format(AString(fileStem))) << AString(text);
 }
 
 OpenAITools::Ctx ctxFor(OpenAITools& tools, AJson args) {
@@ -59,12 +68,16 @@ TEST(EntryGrepTest, ToolMetadata) {
     EXPECT_EQ(tool.name, "entry_grep");
     EXPECT_FALSE(tool.description.empty());
     EXPECT_TRUE(tool.parameters.required.contains("pattern"));
+    EXPECT_TRUE(tool.parameters.required.contains("all_of"));
     EXPECT_TRUE(tool.parameters.required.contains("any_of"));
     EXPECT_TRUE(tool.parameters.required.contains("max_results"));
     ASSERT_TRUE(tool.parameters.properties.contains("max_results"));
     EXPECT_TRUE(tool.parameters.properties.at("max_results").nullable);
     ASSERT_TRUE(tool.parameters.properties.contains("pattern"));
     EXPECT_TRUE(tool.parameters.properties.at("pattern").nullable);
+    ASSERT_TRUE(tool.parameters.properties.contains("all_of"));
+    EXPECT_TRUE(tool.parameters.properties.at("all_of").nullable);
+    EXPECT_NE(tool.parameters.properties.at("all_of").items, nullptr);
     ASSERT_TRUE(tool.parameters.properties.contains("any_of"));
     EXPECT_TRUE(tool.parameters.properties.at("any_of").nullable);
     EXPECT_NE(tool.parameters.properties.at("any_of").items, nullptr);
@@ -90,8 +103,8 @@ TEST(EntryGrepTest, CaseInsensitiveLatinAndCyrillicWithCountsAndSort) {
                                                                              {"max_results", AJson()},
                                                                            })));
 
-    EXPECT_TRUE(cyrillicResult.contains("entries_matched=\"1\"")) << "result = " << cyrillicResult;
-    EXPECT_TRUE(cyrillicResult.contains("id=1000 matches=3")) << "result = " << cyrillicResult;
+    EXPECT_TRUE(cyrillicResult.contains("notes_matched=\"1\"")) << "result = " << cyrillicResult;
+    EXPECT_TRUE(cyrillicResult.contains("entry id=1000")) << "result = " << cyrillicResult;
     EXPECT_FALSE(cyrillicResult.contains("id=2000")) << "result = " << cyrillicResult;
     EXPECT_FALSE(cyrillicResult.contains("id=3000")) << "result = " << cyrillicResult;
     // first matching line, from the original (not folded) text.
@@ -102,17 +115,23 @@ TEST(EntryGrepTest, CaseInsensitiveLatinAndCyrillicWithCountsAndSort) {
                                                                           {"pattern", "park"},
                                                                           {"max_results", AJson()},
                                                                         })));
-    EXPECT_TRUE(latinResult.contains("entries_matched=\"1\"")) << "result = " << latinResult;
-    EXPECT_TRUE(latinResult.contains("id=2000 matches=2")) << "result = " << latinResult;
+    EXPECT_TRUE(latinResult.contains("notes_matched=\"1\"")) << "result = " << latinResult;
+    EXPECT_TRUE(latinResult.contains("entry id=2000")) << "result = " << latinResult;
     EXPECT_TRUE(latinResult.contains("The park was quiet.")) << "result = " << latinResult;
 }
 
-TEST(EntryGrepTest, SortsByMatchCountDescending) {
+// The search-engine ranking: hits are ordered by inbound links first; the newest-first tie-break stands behind
+// it. (Was SortsByMatchCountDescending: the match count left the ranking in favour of inbound links.)
+TEST(EntryGrepTest, SortsByInboundLinksThenNewest) {
     auto openAI = _new<OpenAIMock>();
     Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
 
     saveEntry(diary, "1000", "Раз про парк.\nДва про парк.\nТри про парк.");
     saveEntry(diary, "2000", "Парк снова.\nИ парк опять.");
+    // three notes link [[1000]], one links [[2000]]: the entry id doubles as the note name
+    saveEntry(diary, "3000", "[[1000]] был там дважды.");
+    saveEntry(diary, "4000", "[[1000]] и [[2000]] вместе.");
+    saveEntry(diary, "5000", "[[1000]] снова.");
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
@@ -121,9 +140,9 @@ TEST(EntryGrepTest, SortsByMatchCountDescending) {
 
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"pattern", "парк"} })));
 
-    EXPECT_TRUE(result.contains("entries_matched=\"2\"")) << "result = " << result;
-    EXPECT_TRUE(result.contains("id=1000 matches=3")) << "result = " << result;
-    EXPECT_TRUE(result.contains("id=2000 matches=2")) << "result = " << result;
+    EXPECT_TRUE(result.contains("notes_matched=\"2\"")) << "result = " << result;
+    EXPECT_TRUE(result.contains("entry id=1000 links=3")) << "result = " << result;
+    EXPECT_TRUE(result.contains("entry id=2000 links=1")) << "result = " << result;
     EXPECT_LT(result.find("id=1000"), result.find("id=2000")) << "result = " << result;
 }
 
@@ -140,8 +159,8 @@ TEST(EntryGrepTest, FoldsYo) {
 
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"pattern", "ЁЛКИ"} })));
 
-    EXPECT_TRUE(result.contains("entries_matched=\"1\"")) << "result = " << result;
-    EXPECT_TRUE(result.contains("id=4000 matches=1")) << "result = " << result;
+    EXPECT_TRUE(result.contains("notes_matched=\"1\"")) << "result = " << result;
+    EXPECT_TRUE(result.contains("entry id=4000")) << "result = " << result;
     EXPECT_TRUE(result.contains("Три ёлки у подъезда.")) << "result = " << result;
 }
 
@@ -163,8 +182,8 @@ TEST(EntryGrepTest, ClampsMaxResults) {
                                                                             {"max_results", 1},
                                                                           })));
 
-    // total counts all matching entries even though only one hit is listed.
-    EXPECT_TRUE(result.contains("entries_matched=\"2\"")) << "result = " << result;
+    // total counts all matching notes even though only one hit is listed.
+    EXPECT_TRUE(result.contains("notes_matched=\"2\"")) << "result = " << result;
     EXPECT_TRUE(result.contains("shown=\"1\"")) << "result = " << result;
     EXPECT_EQ(countOccurrences(result, "id="), 1) << "result = " << result;
 }
@@ -182,7 +201,7 @@ TEST(EntryGrepTest, TrimsLongLine) {
 
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"pattern", "needle"} })));
 
-    EXPECT_TRUE(result.contains("entries_matched=\"1\"")) << "result = " << result;
+    EXPECT_TRUE(result.contains("notes_matched=\"1\"")) << "result = " << result;
     EXPECT_TRUE(result.contains("…")) << "result = " << result;
 }
 
@@ -197,7 +216,7 @@ TEST(EntryGrepTest, RejectsShortPattern) {
     auto tool = tools::entryGrep(diary);
     OpenAITools tools {};
 
-    // neither pattern nor any_of given.
+    // neither pattern nor all_of / any_of given.
     auto emptyCall = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"pattern", ""} })));
     EXPECT_TRUE(emptyCall.contains("Pass either")) << "result = " << emptyCall;
 
@@ -207,7 +226,155 @@ TEST(EntryGrepTest, RejectsShortPattern) {
     }
 }
 
-TEST(EntryGrepTest, AnyOfRanksByDistinctTermsMatched) {
+TEST(EntryGrepTest, AllOfRequiresEveryTerm) {
+    auto openAI = _new<OpenAIMock>();
+    auto diaryDir = makeDiaryDir("entry_grep_diary");
+    Diary diary({.diaryDir = diaryDir, .openAI = openAI});
+
+    saveEntry(diary, "1000", "Белка кормит хорька в парке.");
+    saveEntry(diary, "2000", "Белка спит.");               // one term only
+    saveEntry(diary, "3000", "В парке тихо.");             // the other term only
+    writeDigest(diaryDir, "digest-L1-0001 Неделя в парке", "# Неделя в парке\nБелка гуляла до темноты.\n");
+    diary.pages().save(Pages::Page { .title = "Белка", .note = "Соседка, гуляет в парке с хорьком." });
+
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+
+    auto tool = tools::entryGrep(diary);
+    OpenAITools tools {};
+
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
+                                                                            {"pattern", AJson() /* null */},
+                                                                            {"all_of", AJson::Array { "белк", "парк" }},
+                                                                            {"max_results", AJson()},
+                                                                          })));
+
+    EXPECT_TRUE(result.contains("all_of=\"белк, парк\"")) << "result = " << result;
+    // the entry, the digest and the page contain both terms; the one-term entries do not pass
+    EXPECT_TRUE(result.contains("notes_matched=\"3\"")) << "result = " << result;
+    EXPECT_TRUE(result.contains("entry id=1000")) << "result = " << result;
+    EXPECT_TRUE(result.contains("digest id=digest-L1-0001")) << "result = " << result;
+    EXPECT_TRUE(result.contains("page title=Белка")) << "result = " << result;
+    EXPECT_FALSE(result.contains("id=2000")) << "result = " << result;
+    EXPECT_FALSE(result.contains("id=3000")) << "result = " << result;
+}
+
+// One search over every kind of note: an entry, a digest and a page are found alike, each hit line names its
+// kind, and the footer names the tool that opens each kind.
+TEST(EntryGrepTest, FindsEntriesDigestsAndPages) {
+    auto openAI = _new<OpenAIMock>();
+    auto diaryDir = makeDiaryDir("entry_grep_diary");
+    Diary diary({.diaryDir = diaryDir, .openAI = openAI});
+
+    saveEntry(diary, "1000", "Белка утром вышла в парк.");
+    writeDigest(diaryDir, "digest-L1-0001 Неделя", "# Неделя\nБелка ночью глядела в окно.\n## Sources\n- [[1000]]\n");
+    diary.pages().save(Pages::Page { .title = "Белка", .note = "Соседка сверху." });
+
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+
+    auto tool = tools::entryGrep(diary);
+    OpenAITools tools {};
+
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"pattern", "белка"} })));
+
+    EXPECT_TRUE(result.contains("notes_matched=\"3\"")) << "result = " << result;
+    // the digest stands above the entry it cites: its source counts as an inbound link of the digest
+    EXPECT_TRUE(result.contains("digest id=digest-L1-0001 level=1 links=1 | Белка ночью глядела в окно."))
+        << "result = " << result;
+    EXPECT_TRUE(result.contains("entry id=1000 links=1 | Белка утром вышла в парк.")) << "result = " << result;
+    EXPECT_TRUE(result.contains("page title=Белка links=0 | Белка")) << "result = " << result;
+    // the footer names the tool for every kind among the hits
+    EXPECT_TRUE(result.contains("pages with #page_read")) << "result = " << result;
+    EXPECT_TRUE(result.contains("digests with #digest_read")) << "result = " << result;
+    EXPECT_TRUE(result.contains("entries with #entry_read")) << "result = " << result;
+}
+
+TEST(EntryGrepTest, PageWithMoreInboundLinksRanksAbove) {
+    auto openAI = _new<OpenAIMock>();
+    auto diaryDir = makeDiaryDir("entry_grep_diary");
+    Diary diary({.diaryDir = diaryDir, .openAI = openAI});
+
+    diary.pages().save(Pages::Page { .title = "Белка", .note = "Белка в парке." });
+    diary.pages().save(Pages::Page { .title = "Хорёк", .note = "Хорёк в парке." });
+    saveEntry(diary, "1000", "[[Белка]] опять кормит хорька.");
+    saveEntry(diary, "1100", "[[Белка]] вывесила объявление о ремонте.");
+    saveEntry(diary, "1200", "[[Хорёк]] тихо сопит.");
+
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+
+    auto tool = tools::entryGrep(diary);
+    OpenAITools tools {};
+
+    // only the pages mention the park; the linking entries are not hits themselves
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"pattern", "парк"} })));
+
+    EXPECT_TRUE(result.contains("notes_matched=\"2\"")) << "result = " << result;
+    EXPECT_TRUE(result.contains("page title=Белка links=2")) << "result = " << result;
+    EXPECT_TRUE(result.contains("page title=Хорёк links=1")) << "result = " << result;
+    EXPECT_LT(result.find("page title=Белка"), result.find("page title=Хорёк")) << "result = " << result;
+    // the footer names the tool for the kinds present, no more
+    EXPECT_TRUE(result.contains("pages with #page_read")) << "result = " << result;
+    EXPECT_FALSE(result.contains("#digest_read")) << "result = " << result;
+    EXPECT_FALSE(result.contains("#entry_read")) << "result = " << result;
+}
+
+TEST(EntryGrepTest, DigestRanksAboveTheEntryItCites) {
+    auto openAI = _new<OpenAIMock>();
+    auto diaryDir = makeDiaryDir("entry_grep_diary");
+    Diary diary({.diaryDir = diaryDir, .openAI = openAI});
+
+    saveEntry(diary, "1700000001", "Белка кормит хорька в парке.");
+    // cited, but no hit itself: the sources are links, not search results
+    saveEntry(diary, "1700000002", "Хорёк спит в домике.");
+    writeDigest(diaryDir, "digest-L1-0001 Сводка",
+                "# Сводка недели\nБелка была довольна.\n## Sources\n- [[1700000001]]\n- [[1700000002]]\n");
+
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+
+    auto tool = tools::entryGrep(diary);
+    OpenAITools tools {};
+
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"pattern", "белка"} })));
+
+    EXPECT_TRUE(result.contains("notes_matched=\"2\"")) << "result = " << result;
+    // the digest is linked by both of its sources (2 links), the cited entry only by the digest (1 link)
+    EXPECT_TRUE(result.contains("digest id=digest-L1-0001 level=1 links=2")) << "result = " << result;
+    EXPECT_TRUE(result.contains("entry id=1700000001 links=1")) << "result = " << result;
+    EXPECT_LT(result.find("digest id=digest-L1-0001"), result.find("entry id=1700000001")) << "result = " << result;
+    EXPECT_FALSE(result.contains("1700000002")) << "result = " << result;
+}
+
+TEST(EntryGrepTest, DigestWithMoreSourcesRanksAbove) {
+    auto openAI = _new<OpenAIMock>();
+    auto diaryDir = makeDiaryDir("entry_grep_diary");
+    Diary diary({.diaryDir = diaryDir, .openAI = openAI});
+
+    for (const auto* id : { "1700000001", "1700000002", "1700000003", "1700000004" }) {
+        saveEntry(diary, id, "Про реку и про погоду, ничего про зверей.");
+    }
+    writeDigest(diaryDir, "digest-L1-0001 Большая сводка",
+                "# Большая сводка\nБелка заметена снегом.\n## Sources\n- [[1700000001]]\n- [[1700000002]]\n"
+                "- [[1700000003]]\n");
+    writeDigest(diaryDir, "digest-L1-0002 Малая сводка",
+                "# Малая сводка\nБелка выглянула на минуту.\n## Sources\n- [[1700000004]]\n");
+
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+
+    auto tool = tools::entryGrep(diary);
+    OpenAITools tools {};
+
+    const AJson args = AJson::Object { {"pattern", "белка"} };
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, args)));
+
+    // the digest linked by more notes stands higher; the level carries no special rule
+    EXPECT_TRUE(result.contains("digest id=digest-L1-0001 level=1 links=3")) << "result = " << result;
+    EXPECT_TRUE(result.contains("digest id=digest-L1-0002 level=1 links=1")) << "result = " << result;
+    EXPECT_LT(result.find("digest-L1-0001"), result.find("digest-L1-0002")) << "result = " << result;
+    EXPECT_TRUE(result.contains("notes_matched=\"2\"")) << "result = " << result;
+}
+
+TEST(EntryGrepTest, AnyOfMatchesAnyTerm) {
+    // Was AnyOfRanksByDistinctTermsMatched: the mode's meaning (a note matches when it contains at least one
+    // term) stands, the ranking is inbound links now, so with equal counts the tie-break (newest first) orders.
     auto openAI = _new<OpenAIMock>();
     Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
 
@@ -227,12 +394,12 @@ TEST(EntryGrepTest, AnyOfRanksByDistinctTermsMatched) {
                                                                           })));
 
     EXPECT_TRUE(result.contains("any_of=\"парк, GYM\" terms_total=\"2\"")) << "result = " << result;
-    EXPECT_TRUE(result.contains("entries_matched=\"2\"")) << "result = " << result;
-    // entry 1000 matched both terms, entry 2000 - one.
-    EXPECT_TRUE(result.contains("id=1000 terms=2/2")) << "result = " << result;
-    EXPECT_TRUE(result.contains("id=2000 terms=1/2")) << "result = " << result;
+    EXPECT_TRUE(result.contains("notes_matched=\"2\"")) << "result = " << result;
+    EXPECT_TRUE(result.contains("id=1000")) << "result = " << result;
+    EXPECT_TRUE(result.contains("id=2000")) << "result = " << result;
     EXPECT_FALSE(result.contains("id=3000")) << "result = " << result;
-    EXPECT_LT(result.find("id=1000"), result.find("id=2000")) << "result = " << result;
+    // neither entry is linked by anybody: the tie-break (newest first) orders
+    EXPECT_LT(result.find("id=2000"), result.find("id=1000")) << "result = " << result;
 }
 
 TEST(EntryGrepTest, AnyOfTieBreaksNewestFirst) {
@@ -253,10 +420,8 @@ TEST(EntryGrepTest, AnyOfTieBreaksNewestFirst) {
                                                                             {"max_results", AJson()},
                                                                           })));
 
-    EXPECT_TRUE(result.contains("entries_matched=\"2\"")) << "result = " << result;
+    EXPECT_TRUE(result.contains("notes_matched=\"2\"")) << "result = " << result;
     // both entries matched a single term; the larger id (newer) goes first.
-    EXPECT_TRUE(result.contains("id=2000 terms=1/2")) << "result = " << result;
-    EXPECT_TRUE(result.contains("id=1000 terms=1/2")) << "result = " << result;
     EXPECT_LT(result.find("id=2000"), result.find("id=1000")) << "result = " << result;
 }
 
@@ -280,8 +445,8 @@ TEST(EntryGrepTest, AnyOfCombinedWithPattern) {
                                                                             {"max_results", AJson()},
                                                                           })));
 
-    EXPECT_TRUE(result.contains("entries_matched=\"1\"")) << "result = " << result;
-    EXPECT_TRUE(result.contains("id=1000 terms=1/1")) << "result = " << result;
+    EXPECT_TRUE(result.contains("notes_matched=\"1\"")) << "result = " << result;
+    EXPECT_TRUE(result.contains("entry id=1000")) << "result = " << result;
     EXPECT_FALSE(result.contains("id=2000")) << "result = " << result;
     EXPECT_FALSE(result.contains("id=3000")) << "result = " << result;
 }
@@ -303,11 +468,11 @@ TEST(EntryGrepTest, EmptyAnyOfFallsBackToSinglePattern) {
                                                                             {"max_results", AJson()},
                                                                           })));
 
-    // behaves exactly like the single-pattern mode: matches= counts, no any_of= header.
+    // behaves exactly like the single-pattern mode: no any_of header.
     EXPECT_TRUE(result.contains("pattern=\"ПАРК\"")) << "result = " << result;
     EXPECT_FALSE(result.contains("any_of=")) << "result = " << result;
-    EXPECT_TRUE(result.contains("entries_matched=\"1\"")) << "result = " << result;
-    EXPECT_TRUE(result.contains("id=1000 matches=3")) << "result = " << result;
+    EXPECT_TRUE(result.contains("notes_matched=\"1\"")) << "result = " << result;
+    EXPECT_TRUE(result.contains("entry id=1000")) << "result = " << result;
 }
 
 TEST(EntryGrepTest, RejectsShortAnyOfTerm) {
@@ -329,6 +494,26 @@ TEST(EntryGrepTest, RejectsShortAnyOfTerm) {
     EXPECT_TRUE(result.contains("too short")) << "result = " << result;
 }
 
+TEST(EntryGrepTest, RejectsShortAllOfTerm) {
+    auto openAI = _new<OpenAIMock>();
+    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+
+    saveEntry(diary, "1000", "Мы пошли в парк.");
+
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+
+    auto tool = tools::entryGrep(diary);
+    OpenAITools tools {};
+
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
+                                                                            {"pattern", AJson()},
+                                                                            {"all_of", AJson::Array { "парк", "п" }},
+                                                                            {"max_results", AJson()},
+                                                                          })));
+    EXPECT_TRUE(result.contains("all_of term")) << "result = " << result;
+    EXPECT_TRUE(result.contains("too short")) << "result = " << result;
+}
+
 TEST(EntryGrepTest, EmptyResultMessage) {
     auto openAI = _new<OpenAIMock>();
     Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
@@ -342,5 +527,6 @@ TEST(EntryGrepTest, EmptyResultMessage) {
 
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"pattern", "музей"} })));
 
-    EXPECT_TRUE(result.contains("No diary entries contain")) << "result = " << result;
+    // the search now covers every kind of note, not the diary entries only
+    EXPECT_TRUE(result.contains("No notes contain")) << "result = " << result;
 }

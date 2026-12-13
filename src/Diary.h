@@ -615,19 +615,24 @@ public:
     }
 
     /**
-     * @brief Per folded link target ({@link foldedLinkTargets}), how many distinct entries of the cached listing
-     *        contain a link with this target.
+     * @brief Per folded link target ({@link foldedLinkTargets}), how many distinct notes of the vault link with
+     *        this target. One index over every kind of note: entries, digests and pages.
      * @details
-     * Serves the page ranking of the search tools: a page that more notes link to is the main page about the
-     * thing a query named. The counts are keyed by the folded target, not by the page a target resolves to, so
-     * the index outlives page renames: resolving a target onto a page (a title claim beats an alias claim, the
-     * way {@link page_tools::findPage} resolves) happens at query time against the pages listing as it is then.
-     * Built lazily over the cached listing like {@link NameIndex} and reset wherever that one is: the counts
-     * answer for the listing they were built over.
+     * Serves the search-engine ranking of the tools: the more notes link to a note, the higher it stands in the
+     * results (#entry_grep, and the page ordering of #entry_search / #page_find through {@link
+     * page_tools::inboundLinkCounts}). The counts are keyed by the folded target, not by the note a target
+     * resolves to, so the index outlives renames: resolving a target onto a note (a title claim beats an alias
+     * claim, the way {@link page_tools::findPage} resolves) happens at query time against the listings as they
+     * are then. The sources are the entries of the cached listing, the digests' pre-parsed links ({@link
+     * Digests::Digest::links}) and the pages' notes. A digest is also linked by each of its sources (a link of a
+     * digest that names an entry or another digest counts in both directions), so a digest stands above the
+     * facts it summarises; a page's own note does not count for the page itself. Built lazily over the cached
+     * listings like {@link NameIndex} and reset wherever that one is: the counts answer for the listings they
+     * were built over.
      */
     [[nodiscard]]
-    const AMap<AString, int>& entryLinkCounts() const {
-        return *mEntryLinkCounts;
+    const AMap<AString, int>& noteLinkCounts() const {
+        return *mNoteLinkCounts;
     }
 
     /**
@@ -661,7 +666,7 @@ public:
         mCachedDiary.reset();
         // the indexes hold pointers into, and answer for, the old listing
         mNameIndex.reset();
-        mEntryLinkCounts.reset();
+        mNoteLinkCounts.reset();
     }
 
     /**
@@ -825,10 +830,10 @@ private:
     aui::lazy<NameIndex> mNameIndex = [this] { return buildNameIndex(*mCachedDiary); };
 
     /**
-     * @brief The per-target entry link counts of the cached listing (see {@link entryLinkCounts}), built lazily
-     *       on the first use and reset wherever the listing or the name index is.
+     * @brief The per-target link counts of the vault (see {@link noteLinkCounts}), built lazily on the first use
+     *       and reset wherever the listing or the name index is.
      */
-    aui::lazy<AMap<AString, int>> mEntryLinkCounts = [this] { return buildEntryLinkCounts(*mCachedDiary); };
+    aui::lazy<AMap<AString, int>> mNoteLinkCounts = [this] { return buildNoteLinkCounts(*this, *mCachedDiary); };
 
     /**
      * @brief Builds a name index over the given listing (see {@link NameIndex}).
@@ -836,9 +841,11 @@ private:
     static NameIndex buildNameIndex(const std::list<EntryEx>& listing);
 
     /**
-     * @brief Builds the per-target entry link counts over the given listing (see {@link entryLinkCounts}).
+     * @brief Builds the per-target link counts of the vault over the given entry listing (see {@link
+     *       noteLinkCounts}): the entries of the listing, the digests' pre-parsed links and the pages' notes in
+     *       one pass.
      */
-    static AMap<AString, int> buildEntryLinkCounts(const std::list<EntryEx>& listing);
+    static AMap<AString, int> buildNoteLinkCounts(Diary& diary, const std::list<EntryEx>& listing);
 
     /**
      * @brief Read all markdown files from the diary directory.

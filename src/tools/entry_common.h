@@ -1,7 +1,10 @@
 #pragma once
 
+#include <AUI/Common/AMap.h>
+#include <AUI/Common/ASet.h>
 #include <AUI/Common/AString.h>
 #include <AUI/Common/AUtf8.hpp>
+#include <AUI/Common/AVector.h>
 #include <AUI/Json/AJson.h>
 
 #include <algorithm>
@@ -24,6 +27,31 @@ using util::foldCase;
  */
 inline std::size_t codepointLength(AStringView text) {
     return AUtf8View(text.bytes()).length();
+}
+
+/**
+ * @brief The inbound link count of a note: how many distinct notes link to it, summed over the note's names from
+ *       the all-notes link index ({@link Diary::noteLinkCounts}).
+ * @details
+ * The index counts per folded link target; a note is linked through any of its names (an entry through its note
+ * name and its id, a digest through its id and its file name, a page through its title, its aliases and its file
+ * name), so the names are summed. Two spellings folding onto the same string count once, and a name that nothing
+ * links by costs nothing. That is the search-engine ranking of the whole tool family: the more notes link to a
+ * note, the higher it stands.
+ */
+inline int inboundLinkCount(const AMap<AString, int>& index, AVector<AStringView> names) {
+    int total = 0;
+    ASet<AString> seen;
+    for (const auto& name : names) {
+        const auto folded = util::foldCase(name);
+        if (folded.empty() || !seen.insert(folded).second) {
+            continue;
+        }
+        if (auto it = index.find(folded); it != index.end()) {
+            total += it->second;
+        }
+    }
+    return total;
 }
 
 /**
