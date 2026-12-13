@@ -20,8 +20,9 @@
 // query's words at weight 1, a word in the note's own name at weight 2, and links at 0.1·ln(1 + links); ties go
 // newest first. A hit is a link and the passage that answers the query: the heading `## [[name]]` (the same name
 // the open tool takes), then the note's line that holds the most of the query's terms - a window around every
-// term still not visible, at most three fragments per line, the words of the query in bold at word boundaries,
-// links bolded whole, a line bold as a whole left as is. links= and the kind labels stay out of the model's
+// term still not visible, at most three fragments per line, the words of the query in bold where the match
+// begins at a word boundary (an alphabetic term also as a prefix of a longer word, a term with a digit only as
+// a whole word), links bolded whole, a line bold as a whole left as is. links= and the kind labels stay out of model's
 // sight; the ranking alone uses them.
 //
 
@@ -194,21 +195,50 @@ char32_t nextCodepoint(AStringView bytes, std::size_t bytePos) noexcept {
 }
 
 /**
- * @brief True when the byte range sits at a word boundary: neither neighbour is a letter or a digit. The edges
- *        of the searched text count as boundaries.
+ * @brief A letter of any script; a digit is not a letter. An alphabetic term may be bolded as a prefix of a
+ *        longer word, a term carrying a digit or another non-letter only as a whole word.
  */
-bool atWordBoundary(AStringView bytes, std::size_t bytePos, std::size_t byteLen) noexcept {
-    return !isWordCodepoint(prevCodepoint(bytes, bytePos)) && !isWordCodepoint(nextCodepoint(bytes, bytePos + byteLen));
+constexpr bool isLetterCodepoint(char32_t cp) noexcept {
+    if ((cp >= '0' && cp <= '9') || (cp >= 0x660 && cp <= 0x669) || (cp >= 0x966 && cp <= 0x96F) ||
+        (cp >= 0xFF10 && cp <= 0xFF19)) {
+        return false;   // ASCII, Arabic-Indic, Devanagari and fullwidth digits
+    }
+    return isWordCodepoint(cp);
+}
+
+bool isAlphabeticTerm(const AString& term) noexcept {
+    if (term.empty()) {
+        return false;
+    }
+    for (AChar c : AUtf8View(term.bytes())) {
+        if (!isLetterCodepoint(c.codepoint())) {
+            return false;
+        }
+    }
+    return true;
 }
 
 /**
- * @brief True when the text holds the term at least once at a word boundary; the folded byte offsets of
- *        {@link util::foldCase} match the source, so the boundary is checked on the source itself.
+ * @brief The bolding rule: the match must begin at a word boundary - a suffix or an infix is never bolded - and
+ *        it may end inside a longer word only when the term is letters only: an alphabetic term bolds as a
+ *        prefix (a query word is usually a stem), a term carrying a digit or another non-letter bolds only as a
+ *        whole word. The edges of the searched text count as boundaries.
  */
-bool occursAtWordBoundary(AStringView text, const AString& term) {
+bool boldableOccurrence(AStringView bytes, std::size_t bytePos, std::size_t byteLen, const AString& term) noexcept {
+    if (isWordCodepoint(prevCodepoint(bytes, bytePos))) {
+        return false;
+    }
+    return !isWordCodepoint(nextCodepoint(bytes, bytePos + byteLen)) || isAlphabeticTerm(term);
+}
+
+/**
+ * @brief True when the text holds the term at least once at a boldable position; the folded byte offsets of
+ *        {@link util::foldCase} match the source, so the neighbours are checked on the source itself.
+ */
+bool hasBoldableOccurrence(AStringView text, const AString& term) {
     const auto folded = entry_tools::foldCase(text);
     for (auto pos = folded.find(term); pos != AString::NPOS; pos = folded.find(term, pos + term.size())) {
-        if (atWordBoundary(text.bytes(), pos, term.size())) {
+        if (boldableOccurrence(text.bytes(), pos, term.size(), term)) {
             return true;
         }
     }
@@ -217,8 +247,8 @@ bool occursAtWordBoundary(AStringView text, const AString& term) {
 
 /**
  * @brief Wraps every occurrence of every term in a plain (link-free) text: `**term**` in the spelling the text
- *        uses; at one position the longest term wins. A term matched inside a longer word is passed over: it
- *        makes the note a hit, but only a match at a word boundary gets the emphasis.
+ *        uses; at one position the longest term wins. A match that begins inside a longer word is passed over:
+ *        it makes the note a hit, but the emphasis goes to matches that begin at a word boundary.
  */
 AString boldPlain(AStringView text, const AVector<AString>& terms) {
     AString result;
@@ -233,14 +263,14 @@ AString boldPlain(AStringView text, const AVector<AString>& terms) {
                 continue;
             }
             for (auto pos = folded.find(term); pos != AString::NPOS; pos = folded.find(term, pos + term.size())) {
-                if (!atWordBoundary(bytes, start + pos, term.size())) {
-                    continue;   // inside a longer word: visible as is, not bolded
+                if (!boldableOccurrence(bytes, start + pos, term.size(), term)) {
+                    continue;   // begins inside a longer word: visible as is, not bolded
                 }
                 if (pos < bestPos || (pos == bestPos && term.size() > bestLen)) {
                     bestPos = pos;
                     bestLen = term.size();
                 }
-                break;   // this term's earliest boundary-valid occurrence is its candidate
+                break;   // this term's earliest boldable occurrence is its candidate
             }
         }
         if (bestPos == AString::NPOS) {
@@ -259,28 +289,28 @@ AString boldPlain(AStringView text, const AVector<AString>& terms) {
 /**
  * @brief Bolds a `[[…]]` segment: a term that is the target, or part of it, bolds the whole link
  *        (`**[[target]]**`, `**[[target|alias]]**`); a term inside the visible alias of `[[target|alias]]` bolds
- *        the alias only, `[[target|**alias**]]`. A term matched inside a longer word of a target or an alias is
- *        passed over, like in the plain text: the link's brackets are boundaries, the word characters are not.
+ *        the alias only, `[[target|**alias**]]`. The bolding rule of the plain text applies: the link's brackets
+ *        are boundaries, so a match that begins at the target's or the alias's edge qualifies.
  */
 AString boldLink(AStringView inner, const AVector<AString>& terms) {
     const auto bar = inner.find('|');
     if (bar != std::string_view::npos) {
         const auto target = inner.substr(0, bar);
         for (const auto& term : terms) {
-            if (!term.empty() && occursAtWordBoundary(target, term)) {
+            if (!term.empty() && hasBoldableOccurrence(target, term)) {
                 return "**[[" + AString(inner) + "]]**";
             }
         }
         const auto alias = inner.substr(bar + 1);
         for (const auto& term : terms) {
-            if (!term.empty() && occursAtWordBoundary(alias, term)) {
+            if (!term.empty() && hasBoldableOccurrence(alias, term)) {
                 return "[[" + AString(target) + "|**" + AString(alias) + "**]]";
             }
         }
         return "[[" + AString(inner) + "]]";
     }
     for (const auto& term : terms) {
-        if (!term.empty() && occursAtWordBoundary(inner, term)) {
+        if (!term.empty() && hasBoldableOccurrence(inner, term)) {
             return "**[[" + AString(inner) + "]]**";
         }
     }
