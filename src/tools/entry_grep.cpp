@@ -900,7 +900,9 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
             if (!anyOf.empty()) {
                 out += " any_of=\"{}\" terms_total=\"{}\""_format(AStringVector(anyOf).join(", "), anyOf.size());
             }
-            const auto matchedCount = candidates.size() - (navTitle.empty() || navIsCandidate ? 0 : 1);
+            // the navigational page counts as matched the same way it counts in shown: the two numbers are the
+            // same population
+            const auto matchedCount = candidates.size();
             out += " notes_matched=\"{}\" shown=\"{}\">\n"_format(matchedCount, std::min<std::size_t>(candidates.size(), static_cast<std::size_t>(maxResults)));
             for (const auto& hit : candidates | ranges::view::take(maxResults)) {
                 out += "## [[{}]]\n\n"_format(hit.name);

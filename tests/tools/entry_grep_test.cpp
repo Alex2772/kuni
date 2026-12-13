@@ -967,8 +967,8 @@ TEST(EntryGrepTest, NavigationalPageFirstByAliasAndCompact) {
     ASSERT_NE(byAlias.find("## [[Лиса Хитрюга]]"), AString::NPOS) << "result = " << byAlias;
     ASSERT_NE(byAlias.find("## [[1000]]"), AString::NPOS) << "result = " << byAlias;
     EXPECT_LT(byAlias.find("## [[Лиса Хитрюга]]"), byAlias.find("## [[1000]]")) << "result = " << byAlias;
-    EXPECT_TRUE(byAlias.contains("notes_matched=\"1\"")) << "result = " << byAlias;
-    EXPECT_TRUE(byAlias.contains("shown=\"2\"")) << "result = " << byAlias;
+    // the page is not a content match but it counts as matched, the same way it counts in shown
+    EXPECT_TRUE(byAlias.contains("notes_matched=\"2\" shown=\"2\"")) << "result = " << byAlias;
 
     // by the compact comparison: the run-together spelling names the page; the entry that spells the name with a
     // space matches through the flexible separators, the page still comes first
