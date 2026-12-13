@@ -141,8 +141,7 @@ inline bool pageExists(Diary& diary, const Pages::Page& page) {
 // read, and GCC's frame layout happened to keep the dead temporary intact, so the garbage read stayed invisible
 // until AddressSanitizer on a Clang 22 build reported it.
 inline AFuture<AVector<Diary::EntryEx>>
-diarySaveEntries(Diary& diary, AString llmSummartization, ASet<std::int64_t> contextIds,
-                 page_lifecycle::DumpTail tail = {}) {
+diarySaveEntries(Diary& diary, AString llmSummartization, ASet<std::int64_t> contextIds, page_lifecycle::DumpTail tail = {}) {
     auto id = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
 
     // the dump events sit outside every maintenance run: an empty session, trigger "dump"
@@ -301,9 +300,12 @@ diarySaveEntries(Diary& diary, AString llmSummartization, ASet<std::int64_t> con
  */
 // the tail is owned by the frame as well: this overload forwards it to the coroutine above, which reads it after
 // a suspension — see the comment there (Alex2772, 14 Dec 2026)
-inline AFuture<AVector<Diary::EntryEx>>
-diarySaveEntries(Diary& diary, IOpenAIChat::Session context, IOpenAIChat::Params chatParams,
-                 ASet<std::int64_t> contextIds, page_lifecycle::DumpTail tail = {}) {
+inline AFuture<AVector<Diary::EntryEx>> diarySaveEntries(
+    Diary& diary,
+    IOpenAIChat::Session context,
+    IOpenAIChat::Params chatParams,
+    ASet<std::int64_t> contextIds,
+    page_lifecycle::DumpTail tail = {}) {
     AString prompt = prompts().diarySave;
     if (!tail.prompt.empty()) {
         prompt += "\n\n" + tail.prompt;
@@ -324,8 +326,7 @@ naxyi:
         goto naxyi;
     }
     context << botAnswer.choices.at(0).message;
-    co_return co_await diarySaveEntries(diary, botAnswer.choices.at(0).message.content, std::move(contextIds),
-                                        std::move(tail));
+    co_return co_await diarySaveEntries(diary, botAnswer.choices.at(0).message.content, std::move(contextIds), std::move(tail));
 }
 
 /**

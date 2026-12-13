@@ -154,8 +154,9 @@ struct DeferredEmbeddingGate {
     AOptional<AFuture<std::valarray<double>>::Resolver> mResolver;
 
     DeferredEmbeddingGate() {
-        future = AFuture<std::valarray<double>>::create(
-            [this](AFuture<std::valarray<double>>::Resolver resolver) { mResolver = std::move(resolver); });
+        future = AFuture<std::valarray<double>>::create([this](AFuture<std::valarray<double>>::Resolver resolver) {
+            mResolver = std::move(resolver);
+        });
     }
 
     void complete(std::valarray<double> value) { mResolver->supplyValue(std::move(value)); }
@@ -168,8 +169,8 @@ TEST(DiaryPieceUnit, WrapperReturnsBeforeTheSaveCoroutineResumes) {
 
     auto openAI = _new<OpenAIMock>();
     Diary diary { Diary::Init {
-        .diaryDir = "/tmp/kuni_test_diary_piece_tail",
-        .openAI = openAI,
+      .diaryDir = "/tmp/kuni_test_diary_piece_tail",
+      .openAI = openAI,
     } };
 
     DeferredEmbeddingGate gate;
@@ -181,13 +182,13 @@ TEST(DiaryPieceUnit, WrapperReturnsBeforeTheSaveCoroutineResumes) {
     // suspended inside the deferred embedding call — everything it passed by reference is gone by
     // the time the coroutine resumes
     auto future = util::diarySaveEntries(
-        diary,
-        "Нормальная запись про вечер, когда кот свернулся клубком на подоконнике и уснул под тёплым пледом");
+        diary, "Нормальная запись про вечер, когда кот свернулся клубком на подоконнике и уснул под тёплым пледом");
 
     gate.complete(std::valarray<double>(0.0, 3));
     auto entries = util::await_synchronously(future);
 
     ASSERT_EQ(entries.size(), 1);
-    EXPECT_EQ(entries.front().freeformBody,
-              "Нормальная запись про вечер, когда кот свернулся клубком на подоконнике и уснул под тёплым пледом");
+    EXPECT_EQ(
+        entries.front().freeformBody,
+        "Нормальная запись про вечер, когда кот свернулся клубком на подоконнике и уснул под тёплым пледом");
 }

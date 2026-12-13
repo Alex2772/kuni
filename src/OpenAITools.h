@@ -6,6 +6,14 @@
 #include "IOpenAIChat.h"
 #include "MetricsBreadcumbs.h"
 
+/**
+ * @brief The default tool-call context: an empty conversation.
+ * @note Alex2772 (14 Dec 2026): a named object with static storage, not a `{}` default argument on purpose: a
+ * temporary bound to the reference parameter of a coroutine dies with the caller's full-expression, and a call
+ * that stores the returned future instead of co_awaiting it right away would then read a dead session.
+ */
+inline const IOpenAIChat::Session kEmptyTemporaryContext {};
+
 struct OpenAITools {
     struct Ctx {
         ALogger& logger = ALogger::global();
@@ -65,7 +73,11 @@ struct OpenAITools {
      */
     AVector<std::function<void(const AString& toolName, std::chrono::milliseconds duration)>> onAfterToolCall;
 
-    AFuture<IOpenAIChat::Session> handleToolCalls(const AVector<IOpenAIChat::Message::ToolCall>& toolCalls, const _<MetricsBreadcumbs>& metricsBreadCumbs = nullptr, const IOpenAIChat::Session& temporaryContext = {}, ALogger& logger = ALogger::global());
+    AFuture<IOpenAIChat::Session> handleToolCalls(
+        const AVector<IOpenAIChat::Message::ToolCall>& toolCalls,
+        const _<MetricsBreadcumbs>& metricsBreadCumbs = nullptr,
+        const IOpenAIChat::Session& temporaryContext = kEmptyTemporaryContext,
+        ALogger& logger = ALogger::global());
 
     AJson asJson() const;
 
