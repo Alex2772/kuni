@@ -294,7 +294,11 @@ Diary::EntryEx parseEntry(Diary::Entry&& entry) {
 Diary::Diary(Init init)
   : mInit(std::move(init))
   , mEmbeddingStore(mInit.diaryDir / ".kuni" / "embeddings")
-  , mPages({ .diaryDir = mInit.diaryDir })
+  , mPages({ .diaryDir = mInit.diaryDir,
+             // a page write changes the links of the vault (the pages' notes are part of the all-notes link
+             // index): the index built before the write answers for the pages as they were then. The lambda
+             // dereferences the index on the first save, long after the construction has finished.
+             .onSaved = [this] { invalidateLinkIndex(); } })
   , mDigests({ .diaryDir = mInit.diaryDir }) {
     ALOG_TRACE(LOG_TAG) << "Diary::Diary: " << mInit.diaryDir;
     mInit.diaryDir.makeDirs();

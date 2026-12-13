@@ -201,6 +201,9 @@ void Pages::save(const Page& page) const {
         }
     }
     AFileOutputStream(directory() / "{}.md"_format(fileName)) << serialize(toWrite);
+    if (mOnSaved) {
+        mOnSaved();
+    }
 }
 
 bool Pages::isPagePiece(AStringView piece) {

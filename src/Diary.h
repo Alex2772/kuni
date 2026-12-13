@@ -670,6 +670,16 @@ public:
     }
 
     /**
+     * @brief Drops the all-notes link index: the next ranking rebuilds it over the listings as they are now.
+     * @details
+     * Called where the links of the vault change without the entries listing changing: a page write hooks it
+     * through Pages::Init::onSaved (the pages' notes are part of the index), and the nightly pyramid step calls
+     * it after the digest notes it wrote (their links are part of it too). Entries writes go through
+     * reload()/unload(), which reset the same index along with the listings they invalidate.
+     */
+    void invalidateLinkIndex() { mNoteLinkCounts.reset(); }
+
+    /**
      * @brief At most this many embedding requests the lazy embedding path keeps in flight at once.
      * @details
      * The first query on a fresh instance (no sidecar embeddings yet) fires one embedding request per entry or

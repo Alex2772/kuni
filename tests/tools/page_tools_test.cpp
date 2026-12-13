@@ -4,6 +4,7 @@
 
 #include "tools/page_find.h"
 #include "tools/page_read.h"
+#include "tools/entry_grep.h"
 #include "tools/page_common.h"
 
 #include "OpenAIMock.h"
@@ -485,4 +486,35 @@ TEST(LinkifyPageTitlesTest, ShortTitleSkipped) {
     // a title shorter than 3 codepoints would link half of the dictionary
     auto text = page_tools::linkifyPageTitles("Ян и Январь провели вместе.", pages);
     EXPECT_EQ(text, "Ян и Январь провели вместе.") << text;
+}
+
+// =====================================================================
+// A page write and the link index
+// =====================================================================
+
+// A page the harness writes (a rebuild of refreshPages, kuni pages-rebuild, a Page: piece of a dump) changes the
+// links of the vault: the pages' notes are part of the all-notes link index (Diary::noteLinkCounts), and the
+// index built before the write answers for the pages as they were then. The write drops the index, so the next
+// search ranks by the new links.
+TEST(SearchRank, SeesTheLinksOfARebuiltPage) {
+    Fixture f;
+    f.saveEntry("1776310404", "Anna moved to Prague.");
+    f.savePage({ .title = "Prague Notes", .note = "Everything about the move." });
+
+    // the index is warm: the page does not link the entry yet
+    EXPECT_EQ(page_tools::inboundLinkCounts(f.diary)["Prague Notes"], 0);
+    EXPECT_EQ(entry_tools::inboundLinkCount(f.diary.noteLinkCounts(), AVector<AStringView> { "1776310404" }), 0);
+
+    // the harness rebuilds the page over the pyramid: the new body links the entry's note
+    auto rebuilt = f.diary.pages().list().front();
+    rebuilt.note = "Everything about the move. The day itself: [[1776310404]]";
+    f.savePage(rebuilt);
+
+    // the next search ranks by the new link: the index was dropped with the write and rebuilt over the pages
+    // as they are now
+    EXPECT_EQ(entry_tools::inboundLinkCount(f.diary.noteLinkCounts(), AVector<AStringView> { "1776310404" }), 1);
+
+    auto grepTool = tools::entryGrep(f.diary);
+    auto grep = f.run(grepTool, AJson::Object { { "pattern", "Prague" } });
+    EXPECT_TRUE(grep.contains("entry id=1776310404 links=1")) << "result = " << grep;
 }

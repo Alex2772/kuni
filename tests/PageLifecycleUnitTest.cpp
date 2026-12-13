@@ -16,8 +16,10 @@
 
 #include "OpenAIMock.h"
 #include "common.h"
+#include "tools/page_common.h"
 #include "util/await_synchronously.h"
 #include "util/diary_save_entries.h"
+#include "util/fold_case.h"
 
 #include <AUI/IO/AFileInputStream.h>
 #include <AUI/IO/AFileOutputStream.h>
@@ -676,7 +678,8 @@ TEST(PageLifecycleUnit, DumpCarriesTheListAndJournalsWhatSheDid) {
     // the dump itself: the prompt ends with the rendered tail; she writes the page — list_acted knows
     f.onChat = [](const IOpenAIChat::Params&, const IOpenAIChat::Session&) -> AString {
         return "Page: Незнакомец\nНаписал мне первым, чем-то напоминает одного человека из чата. Пока не знаю, "
-               "кто это, буду ждать следующих сообщений от него, потом решу, кто он такой вообще.";
+               "кто это, буду ждать следующих сообщений от него, потом решу, кто он такой вообще. [Лиса] "
+               "говорила, что видела похожего в нашем подъезде.";
     };
     IOpenAIChat::Session context;
     context << IOpenAIChat::Message {
@@ -691,6 +694,13 @@ TEST(PageLifecycleUnit, DumpCarriesTheListAndJournalsWhatSheDid) {
     }
     ASSERT_EQ(f.diary.pages().list().size(), 2);
     EXPECT_TRUE(wroteStranger);
+
+    // a page she writes herself goes through the same linkify the digest builder uses: her speaker-style
+    // [Лиса] becomes the link whole, no stray bracket is left behind
+    const auto stranger = page_tools::findPage(f.diary.pages(), "Незнакомец");
+    ASSERT_TRUE(stranger.hasValue());
+    EXPECT_NE(stranger->note.find("[[Лиса]] говорила"), AString::NPOS) << "result = " << stranger->note;
+    EXPECT_EQ(stranger->note.find("]]]"), AString::NPOS) << "result = " << stranger->note;
 
     const auto acted = eventsOf(guard.file, "pages.list_acted");
     ASSERT_EQ(acted.size(), 1);
@@ -737,6 +747,15 @@ TEST(PageLifecycleUnit, HarnessPageIsRebuiltWhenDigestsChange) {
     f.pass();
     const auto before = f.pageFileText("Лиса");
 
+    // the refresh runs without a model: the page is built by code, the extraction calls belong to the pass only
+    f.onChat = [](const IOpenAIChat::Params&, const IOpenAIChat::Session&) -> AString {
+        ADD_FAILURE() << "the refresh must not call the model";
+        return "";
+    };
+    const auto requestsBeforeRefresh = f.requests;
+    // the link index is warm before the refresh: the pages' notes are part of it
+    f.diary.noteLinkCounts();
+
     // a digest naming Лиса appears (the pyramid wrote overnight): the refresh rebuilds the page over it
     f.saveDigest("digest-L4-0001 Верх", "# Верх\n- Лиса — соседка сверху\n\n## Sources\n- [[2000000000]]\n");
     const auto result = f.refresh(page_lifecycle::RefreshOptions { .apply = true, .all = true });
@@ -748,6 +767,13 @@ TEST(PageLifecycleUnit, HarnessPageIsRebuiltWhenDigestsChange) {
     EXPECT_EQ(page.title, "Лиса");   // the name is the file name: links pointing here keep resolving
     EXPECT_NE(page.note.find("- Лиса — соседка сверху ([[digest-L4-0001 Верх]])"), AString::NPOS);
     EXPECT_NE(page.note.find("## See also"), AString::NPOS);
+    EXPECT_EQ(f.requests, requestsBeforeRefresh);   // the refresh added no model call
+
+    // the next search sees the links the rebuilt page wrote: the write dropped the index the search ranks by
+    const auto& links = f.diary.noteLinkCounts();
+    const auto link = links.find(util::foldCase("digest-L4-0001 Верх"));
+    ASSERT_NE(link, links.end());
+    EXPECT_EQ(link->second, 1);   // the rebuilt page is the only note linking the digest so far
 
     auto rebuilt = findEvent(guard.file, "page.rebuilt");
     ASSERT_TRUE(rebuilt.hasValue());

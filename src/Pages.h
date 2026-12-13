@@ -7,6 +7,7 @@
 #include <AUI/IO/APath.h>
 
 #include <cstdint>
+#include <functional>
 
 /**
  * @brief Pages ("cards"): Kuni's working notes, one Markdown file per page in the `pages` subfolder of the diary
@@ -48,6 +49,15 @@ public:
          * @brief Directory of the diary vault; the pages live in its `pages` subfolder.
          */
         APath diaryDir;
+
+        /**
+         * @brief Called after a page was written to the vault.
+         * @details
+         * The Diary owns the only Pages and hooks the link index reset here: the pages' notes are part of the
+         * all-notes link index (Diary::noteLinkCounts), so a page write changes the links of the vault, and the
+         * index built before the write answers for the pages as they were then.
+         */
+        std::function<void()> onSaved;
     };
 
     /**
@@ -103,7 +113,7 @@ public:
         [[nodiscard]] AOptional<AString> property(AStringView key) const;
     };
 
-    explicit Pages(Init init) : mDiaryDir(std::move(init.diaryDir)) {}
+    explicit Pages(Init init) : mDiaryDir(std::move(init.diaryDir)), mOnSaved(std::move(init.onSaved)) {}
 
     /**
      * @brief Directory the page files are stored in.
@@ -172,4 +182,5 @@ public:
 
 private:
     APath mDiaryDir;
+    std::function<void()> mOnSaved;
 };

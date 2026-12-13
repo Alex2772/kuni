@@ -311,6 +311,10 @@ public:
         };
         try {
             const auto result = co_await pyramid::buildIncremental(std::move(options), diary());
+            // Alex2772 (13 Dec 2026): the pyramid wrote digest notes overnight: their links are part of the
+            // all-notes link index the search ranks by, and the index built before the sleep answers for the
+            // pyramid as it was then. The page refresh below drops the index again through every page write.
+            diary().invalidateLinkIndex();
             // Alex2772 (13 Dec 2026): the refresh runs after the pyramid, over the digests this night wrote; a
             // refresh that fails does not fail the sleep.
             try {

@@ -4,6 +4,8 @@
 //
 
 #include "tools/entry_grep.h"
+#include <PageView.h>
+
 #include "../OpenAIMock.h"
 #include "../common.h"
 #include "AUI/Thread/AAsyncHolder.h"
@@ -556,4 +558,108 @@ TEST(EntryGrepTest, SnippetIsTheLineWithTheMostTerms) {
     EXPECT_FALSE(result.contains("Мы гуляли в парке до темноты.")) << "result = " << result;
     // a tie (one term per line) keeps the earliest such line
     EXPECT_TRUE(result.contains("Про парк заметка.")) << "result = " << result;
+}
+
+// The snippet survives markup: a matching line may be a [[link]] line, and the query's terms may stand
+// together inside one [[target|alias]].
+TEST(EntryGrepTest, SnippetWithLinksAndTermsInsideOneAliasLink) {
+    auto openAI = _new<OpenAIMock>();
+    Diary diary({.diaryDir = makeDiaryDir("entry_grep_snippet_links_diary"), .openAI = openAI});
+
+    saveEntry(diary, "3000", "Лиса пришла вечером.\nСоседка [[Лиса|рыжая соседка с фотографиями]] болтала без умолку.");
+    saveEntry(diary, "3001", "Белка ждала у подъезда.\n[[Лиса]] позвала Белку гулять в парк.");
+
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+
+    auto tool = tools::entryGrep(diary);
+    OpenAITools tools {};
+
+    // both terms stand inside the alias of one link: the line matches and is shown with its markup
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
+                                                                            {"pattern", AJson()},
+                                                                            {"all_of", AJson::Array { "рыжая", "фотограф" }},
+                                                                            {"any_of", AJson()},
+                                                                            {"max_results", AJson()},
+                                                                          })));
+    EXPECT_TRUE(result.contains("Соседка [[Лиса|рыжая соседка с фотографиями]] болтала без умолку."))
+        << "result = " << result;
+    EXPECT_FALSE(result.contains("Лиса пришла вечером.")) << "result = " << result;
+
+    // the matching line is a [[link]] line: the snippet is that line, not the plain one above it
+    result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
+                                                               {"pattern", AJson()},
+                                                               {"all_of", AJson::Array { "лиса", "парк" }},
+                                                               {"any_of", AJson()},
+                                                               {"max_results", AJson()},
+                                                             })));
+    EXPECT_TRUE(result.contains("entry id=3001")) << "result = " << result;
+    EXPECT_TRUE(result.contains("[[Лиса]] позвала Белку гулять в парк.")) << "result = " << result;
+    EXPECT_FALSE(result.contains("Белка ждала у подъезда.")) << "result = " << result;
+}
+
+// The combination of the two branches: a page built by the harness (page_view::build — the builder the entity
+// pass and the refresh write with) is a note with many links, and entry_grep ranks it by them, above the digest
+// it was drawn from and the entries its See also cites. Fictional cast.
+TEST(EntryGrepTest, HarnessBuiltPageRanksByInboundLinks) {
+    auto openAI = _new<OpenAIMock>();
+    auto diaryDir = makeDiaryDir("entry_grep_harness_page_diary");
+    Diary diary({.diaryDir = diaryDir, .openAI = openAI});
+
+    saveEntry(diary, "1739000000", "Лиса принесла фотографии парка и показывала их всем.");
+    saveEntry(diary, "1739000001", "[[Лиса]] кормила хорька в парке");
+    saveEntry(diary, "1739000002", "[[Лиса]] и Белка пошли в парк");
+    saveEntry(diary, "1739000003", "[[Лиса]] снова в парке");
+
+    // the pyramid: one digest naming the subject, citing the first entry
+    writeDigest(diaryDir, "digest-L4-0001 Верх",
+                "# Верх\n- Лиса гуляла в парке, соседка сверху\n\n## Sources\n- [[1739000000]]\n");
+
+    // the harness-built page: the builder's body over the pyramid, the way the entity pass and the refresh
+    // write it — the units name the subject, each carries its digest link, See also closes the note
+    page_view::Digests sources;
+    sources.digests << page_view::Source { .note = "digest-L4-0001 Верх",
+                                           .level = 4,
+                                           .text = "- Лиса гуляла в парке, соседка сверху" };
+    for (const auto& entry : diary.list()) {
+        sources.entries << page_view::Source { .note = entry.fileStemOrId(), .level = 0, .text = entry.freeformBody };
+    }
+    const auto body = page_view::build(page_view::Subject { .title = "Лиса" }, {}, sources);
+    EXPECT_NE(body.find("## See also"), AString::NPOS);
+    diary.pages().save(Pages::Page { .title = "Лиса", .note = body });
+
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+
+    OpenAITools tools {};
+    auto tool = tools::entryGrep(diary);
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
+                                                                    {"pattern", AJson()},
+                                                                    {"all_of", AJson::Array { "лиса", "парк" }},
+                                                                    {"any_of", AJson()},
+                                                                    {"max_results", AJson()},
+                                                                  })));
+
+    // the page (3 inbound: three entries link it) stands above the digest (2: its source credit plus the
+    // page's unit link), above the entry the digest cites (2: the digest's source link plus the page's
+    // See also) and above the rest (1 each: the page's See also cites them); ties go newest first
+    EXPECT_TRUE(result.contains("page title=Лиса links=3")) << "result = " << result;
+    EXPECT_TRUE(result.contains("digest id=digest-L4-0001 level=4 links=2")) << "result = " << result;
+    EXPECT_TRUE(result.contains("entry id=1739000000 links=2")) << "result = " << result;
+    EXPECT_TRUE(result.contains("entry id=1739000003 links=1")) << "result = " << result;
+    const auto page = result.find("page title=");
+    const auto digest = result.find("digest id=");
+    const auto cited = result.find("entry id=1739000000");
+    const auto newest = result.find("entry id=1739000003");
+    const auto middle = result.find("entry id=1739000002");
+    const auto oldest = result.find("entry id=1739000001");
+    ASSERT_NE(page, AString::NPOS) << "result = " << result;
+    ASSERT_NE(digest, AString::NPOS) << "result = " << result;
+    ASSERT_NE(cited, AString::NPOS) << "result = " << result;
+    ASSERT_NE(newest, AString::NPOS) << "result = " << result;
+    ASSERT_NE(middle, AString::NPOS) << "result = " << result;
+    ASSERT_NE(oldest, AString::NPOS) << "result = " << result;
+    EXPECT_LT(page, digest) << "result = " << result;
+    EXPECT_LT(digest, cited) << "result = " << result;
+    EXPECT_LT(cited, newest) << "result = " << result;
+    EXPECT_LT(newest, middle) << "result = " << result;
+    EXPECT_LT(middle, oldest) << "result = " << result;
 }

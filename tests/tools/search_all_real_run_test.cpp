@@ -6,6 +6,8 @@
 
 #include "tools/entry_grep.h"
 #include "tools/entry_read.h"
+#include <Digests.h>
+
 #include "../OpenAIMock.h"
 #include "../common.h"
 #include "AUI/Thread/AAsyncHolder.h"
@@ -13,6 +15,10 @@
 #include "util/await_synchronously.h"
 
 #include <AUI/IO/AFileOutputStream.h>
+
+#include <chrono>
+#include <cstdlib>
+#include <iostream>
 
 #include <gmock/gmock.h>
 
@@ -116,4 +122,72 @@ TEST(SearchAllRealRun, GrepWithAllOfAndEntryReadOnScratchVault) {
     EXPECT_TRUE(grep.contains("digest id=")) << "result = " << grep;
     EXPECT_TRUE(grep.contains("entry id=1700000001")) << "result = " << grep;
     EXPECT_TRUE(read.contains("часть дайджеста: [[digest-L1-0001 Неделя в парке]]")) << "result = " << read;
+}
+
+// The same harness over a prepared runtime vault: KUNI_REAL_RUN_DIARY names the diary directory of a scratch
+// runtime (a working directory with its own config.toml and data/, none of them in a source checkout); the test
+// skips when the variable is unset. Nothing is written but what the tools themselves write: the usage stats of
+// the entry entry_read opens. Prints the tools' output verbatim; the whole tool call is timed.
+TEST(SearchAllRealRun, OnTheRuntimeVault) {
+    const auto diaryDir = [] -> APath {
+        if (const auto* dir = std::getenv("KUNI_REAL_RUN_DIARY"); dir && *dir) {
+            return APath(dir);
+        }
+        return {};
+    }();
+    if (diaryDir.empty()) {
+        GTEST_SKIP() << "KUNI_REAL_RUN_DIARY is not set";
+    }
+    auto openAI = _new<OpenAIMock>();
+    Diary diary({.diaryDir = diaryDir, .openAI = openAI});
+
+    // the tools' code path never consults the embedding endpoint: the scratch data needs no network
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+
+    OpenAITools tools {};
+    auto grepTool = tools::entryGrep(diary);
+    auto readTool = tools::entryRead(diary);
+
+    // a two-word all_of query over every note of the vault
+    const AJson grepArgs = AJson::Object {
+      {"pattern", AJson()},
+      {"all_of", AJson::Array { "Белка", "хорёк" }},
+      {"max_results", AJson()},
+    };
+    const auto grepBegin = std::chrono::steady_clock::now();
+    const auto grep = util::await_synchronously(grepTool.handler(ctxFor(tools, grepArgs)));
+    const auto grepMs =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - grepBegin).count();
+    std::cout << "===== entry_grep all_of=\"Белка, хорёк\" (" << grepMs << " ms whole tool call) =====\n"
+              << grep.toStdString() << "\n"
+              << std::endl;
+
+    // an entry a digest cites, opened by id
+    AString citedId;
+    {
+        const auto digests = diary.digests().list();
+        for (const auto& digest : digests) {
+            for (const auto& source : Digests::classifySources(diary, digests, digest)) {
+                if (source.kind == Digests::Source::Kind::ENTRY) {
+                    citedId = source.id;
+                    break;
+                }
+            }
+            if (!citedId.empty()) {
+                break;
+            }
+        }
+    }
+    ASSERT_FALSE(citedId.empty()) << "the runtime vault has no digest citing an entry";
+    const AJson readArgs = AJson::Object { {"id", citedId} };
+    const auto readBegin = std::chrono::steady_clock::now();
+    const auto read = util::await_synchronously(readTool.handler(ctxFor(tools, readArgs)));
+    const auto readMs =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - readBegin).count();
+    std::cout << "===== entry_read " << citedId.toStdString() << " (" << readMs << " ms whole tool call) =====\n"
+              << read.toStdString() << "\n"
+              << std::endl;
+
+    EXPECT_TRUE(grep.contains("notes_matched=")) << "result = " << grep;
+    EXPECT_TRUE(read.contains("часть дайджеста:")) << "result = " << read;
 }
