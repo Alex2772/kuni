@@ -215,7 +215,7 @@ TEST(PageLifecycleUnit, ThreeEntriesCreatePageFromTheBuilder) {
     EXPECT_FALSE(page.id().hasValue());   // an entity page carries no key
     // the body: no digest names Лиса yet — an empty body with only the see-also section is a valid page, and it
     // cites the entries naming her (the entries are named by their timestamp prefixes)
-    EXPECT_TRUE(page.note.startsWith("## Подробнее"));
+    EXPECT_TRUE(page.note.startsWith("## See also"));
     EXPECT_NE(page.note.find("[[2033-05-18 03-33-20 Лиса гуляла по парку номер ноль]]"), AString::NPOS);
     EXPECT_NE(page.note.find("[[2033-05-18 03-35-00 Лиса again у неё рыжий хвост и лукавые глаза]]"), AString::NPOS);
     EXPECT_TRUE(page.note.contains("записей: 3"));
@@ -276,7 +276,7 @@ TEST(PageLifecycleUnit, ForeignDigestUnitsAreLeftOut) {
     // a unit that does not name the subject never enters the page
     EXPECT_EQ(page.note.find("Белка"), AString::NPOS);
     EXPECT_EQ(page.note.find("digest-L4-0002"), AString::NPOS);
-    EXPECT_TRUE(page.note.contains("## Подробнее"));
+    EXPECT_TRUE(page.note.contains("## See also"));
 }
 
 TEST(PageLifecycleUnit, ShortSpellingsAreNeverAliases) {
@@ -747,7 +747,7 @@ TEST(PageLifecycleUnit, HarnessPageIsRebuiltWhenDigestsChange) {
     const auto page = f.diary.pages().list().front();
     EXPECT_EQ(page.title, "Лиса");   // the name is the file name: links pointing here keep resolving
     EXPECT_NE(page.note.find("- Лиса — соседка сверху ([[digest-L4-0001 Верх]])"), AString::NPOS);
-    EXPECT_NE(page.note.find("## Подробнее"), AString::NPOS);
+    EXPECT_NE(page.note.find("## See also"), AString::NPOS);
 
     auto rebuilt = findEvent(guard.file, "page.rebuilt");
     ASSERT_TRUE(rebuilt.hasValue());

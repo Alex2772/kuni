@@ -22,7 +22,7 @@
  * entities an entry mentions, and code compares them with the existing pages. A name that {@link PAGE_ENTRIES_MIN}
  * or more entries mention and that has no page gets one — built by code from the digest pyramid
  * ({@link page_view::build}, no model writes a page): verbatim units of the top layers that name the subject, then
- * the `## Подробнее` section. Names with one or two entries are not pages: they are candidates, listed for the
+ * the `## See also` section. Names with one or two entries are not pages: they are candidates, listed for the
  * character in the tail of the next dump so she decides herself. A page with {@link PAGE_GROWN_NEW_ENTRIES} or
  * more linked entries newer than its file is listed as grown and she rewrites it herself.
  *

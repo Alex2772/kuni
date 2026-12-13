@@ -134,7 +134,7 @@ summarisation as the pyramid layers, keyed by a name, and three rules hold. Firs
 top layers of the pyramid: its body is a list of verbatim units — the bullets, or the sentences of a prose digest —
 of the level-4, level-3 and level-2 digests that name the subject (the title or an alias, whole words, folded the
 way the app folds names), level by level within a codepoint budget, each unit citing the digest it came from;
-`## Подробнее` lists the digests of the level below, or the entries naming the subject, then the pages named in the
+`## See also` lists the digests of the level below, or the entries naming the subject, then the pages named in the
 body, and the counts line closes the note. Second, no AI summarisation: the builder (`src/PageView.h`,
 `page_view::build`) is pure code — it reads the digests and the existing pages and returns the body, and no model
 writes a page. Third, only `pages/` is ever rewritten: the digests are read-only to this code — nothing in the
@@ -146,7 +146,7 @@ model lists the named entities worth a page; code compares them with the existin
 case- and whitespace-folded, never merged by similarity or containment («Пётр Смирнов» and «Пётр» stay two names):
 a miss costs a missing page, a false merge would put one person's facts on another's page. A name that three or
 more entries mention and that has no page gets one, built by the builder from the pyramid — the page may end up
-with an empty body and only `## Подробнее` when the top layers never name the subject yet; that is a valid page.
+with an empty body and only `## See also` when the top layers never name the subject yet; that is a valid page.
 The harness owns the bodies it writes: the body's fingerprint and the fingerprint of the digest set that named the
 subject ride in the state, and after the pyramid step of the same sleep the refresh rebuilds every harness-owned
 page whose digest set changed — the file name and the frontmatter stay, only the body changes, so links that point

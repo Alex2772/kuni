@@ -1,7 +1,7 @@
 //
 // Tests for the page view builder (PageView): a page is a list of verbatim units of the top digest
 // layers that name the subject, level by level (4, 3, 2), within a codepoint budget, each unit linked
-// to the digest it came from; `## Подробнее` lists the level below, or the entries; the pages named in
+// to the digest it came from; `## See also` lists the level below, or the entries; the pages named in
 // the body follow; the counts line closes the body. Offline, no model, fictional cast only.
 //
 
@@ -58,12 +58,12 @@ TEST(PageViewUnit, BudgetCutsBetweenUnits) {
     const auto body = page_view::build(subject("Лиса"), {}, digests);
 
     // the budget governs the units part, not the whole returned page (See also rides on top)
-    const auto units_part = AString(AStringView(body).split("\n## Подробнее").first());
+    const auto units_part = AString(AStringView(body).split("\n## See also").first());
     const auto body_cp = page_tools::lengthInCodepoints(units_part);
     EXPECT_LE(body_cp, page_view::PAGE_VIEW_BODY_CODEPOINTS);   // within the budget
     EXPECT_GE(body_cp, std::size_t { 3'900 });                  // and nearly full
     EXPECT_NE(body.find("([[digest-L4-0001 Верх]])"), AString::NPOS);
-    // the L3 unit is out of the body; its note may still stand in `## Подробнее`, without the parens
+    // the L3 unit is out of the body; its note may still stand in `## See also`, without the parens
     EXPECT_EQ(body.find("([[digest-L3-0001 Середина]])"), AString::NPOS);
     EXPECT_EQ(body.find("Лиса рисует акварелью"), AString::NPOS);
 }
@@ -137,7 +137,7 @@ TEST(PageViewUnit, SeeAlsoListsTheLevelBelow) {
     ASSERT_NE(i_three, AString::NPOS);
     EXPECT_LT(i_three, i_one);   // three mentions first
     EXPECT_LT(i_one, i_two);
-    EXPECT_TRUE(body.contains("## Подробнее"));
+    EXPECT_TRUE(body.contains("## See also"));
     EXPECT_TRUE(body.contains("L4 1, L3 3"));   // the counts line: digests naming the subject per level
 }
 

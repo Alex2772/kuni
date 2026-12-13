@@ -20,13 +20,13 @@
  * The builder is pure: it reads the digests and the existing pages and returns the page body; nothing is
  * written and no model is called. // Alex2772 (13 Dec 2026): a page is "та же самая суммаризация" as the
  * pyramid layers, keyed by a name, built on the top layer of digests — details are reached through
- * `## Подробнее` and search, and the digests themselves are never rewritten by this code.
+ * `## See also` and search, and the digests themselves are never rewritten by this code.
  */
 namespace page_view {
 
 /// The body budget: units are taken level by level until the body reaches this many codepoints.
 constexpr std::size_t PAGE_VIEW_BODY_CODEPOINTS = 4'000;
-/// At most this many digests of the level below the body's levels are listed under `## Подробнее`.
+/// At most this many digests of the level below the body's levels are listed under `## See also`.
 constexpr std::size_t PAGE_VIEW_SEE_ALSO_DIGESTS_MAX = 15;
 /// When no digest names the subject at the see-also level: at most this many entries naming it instead.
 constexpr std::size_t PAGE_VIEW_SEE_ALSO_ENTRIES_MAX = 20;
@@ -45,7 +45,7 @@ struct Subject {
  * @brief A digest or a diary entry the page can be drawn from.
  * @details
  * Level 4/3/2/1 — a digest of that pyramid level (the body is built from levels 4, 3 and 2; level 1 and
- * entries serve the `## Подробнее` section); level 0 — a diary entry.
+ * entries serve the `## See also` section); level 0 — a diary entry.
  */
 struct Source {
     AString note;    ///< the note name on disk, as links point at it (e.g. `digest-L4-0001 Тема`).
@@ -177,14 +177,14 @@ AVector<AString> unitsOf(AStringView text) {
 
 /**
  * @brief Builds the page body for the subject: verbatim units of the top digest layers that name the
- *       subject, then `## Подробнее`, then the counts line.
+ *       subject, then `## See also`, then the counts line.
  * @details
  * Units are taken level by level, 4 → 3 → 2, until the body reaches {@link PAGE_VIEW_BODY_CODEPOINTS} or
  * all three levels are used; a unit is a bullet of a digest or, for a prose digest, a sentence, and it
  * belongs to the subject when it names the subject — the title or an alias, whole words, folded. Each unit
  * goes in verbatim as a bullet followed in parentheses by a link to the digest it came from.
  *
- * `## Подробнее` lists the digests of the level below the lowest level the body used, naming the subject,
+ * `## See also` lists the digests of the level below the lowest level the body used, naming the subject,
  * the most mentions first, at most {@link PAGE_VIEW_SEE_ALSO_DIGESTS_MAX}; when no digest names the
  * subject there, the entries naming it instead, at most {@link PAGE_VIEW_SEE_ALSO_ENTRIES_MAX}; then the
  * pages of the people named in the body, each once (a page does not link itself); the last line carries
@@ -237,7 +237,7 @@ inline AString build(const Subject& subject, const AVector<Pages::Page>& pages, 
     if (!body.empty()) {
         out += body + "\n";
     }
-    out += "\n## Подробнее\n";
+    out += "\n## See also\n";
     AVector<std::pair<AString, int>> see_digests;
     for (const auto& digest : digests.digests) {
         if (digest.level != see_level) {

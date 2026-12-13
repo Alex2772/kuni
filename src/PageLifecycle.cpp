@@ -120,7 +120,7 @@ AString fingerprintHex(std::uint64_t hash) {
  * @brief The fingerprint of the set of digests that name the subject: the rebuild trigger of a harness-owned page.
  * @details
  * Every digest whose text names the subject takes part by its note name, sorted — any level, because the body is
- * built from levels 4..2 and `## Подробнее` reads the level below. A digest written, rebuilt or deleted changes the
+ * built from levels 4..2 and `## See also` reads the level below. A digest written, rebuilt or deleted changes the
  * set and triggers a rebuild; a re-read does not.
  */
 AString digestSetFingerprint(const page_view::Subject& subject, const AVector<page_view::Source>& digests) {
@@ -879,7 +879,7 @@ AFuture<PassResult> runPass(PassOptions options, Diary& diary) {
             aliases << spelling;
         }
 
-        // the body: verbatim units of the top digest layers that name the subject, then `## Подробнее` — a subject
+        // the body: verbatim units of the top digest layers that name the subject, then `## See also` — a subject
         // the top layers never name gets an empty body and only the see-also section, which is a valid page. No
         // model is asked, no draft is validated, nothing is linkified: the units go out byte for byte.
         const page_view::Subject subject { .title = title, .aliases = aliases };
