@@ -924,6 +924,34 @@ TEST(EntryGrepTest, NavigationalPatternLiteralVsRegex) {
     EXPECT_TRUE(regex.contains("No notes contain")) << "result = " << regex;
 }
 
+// The navigational hit's passage is the page's first line, byte for byte. The line is longer than the small-string
+// limit on purpose: a view into the split's temporary vector would surface as foreign bytes at the start of the
+// passage (the freed buffer's heap bookkeeping) instead of the text.
+TEST(EntryGrepTest, NavigationalPassageIsExactFirstLine) {
+    auto openAI = _new<OpenAIMock>();
+    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+
+    const AString firstLine = "Лиса улыбнулась, достала блокнот и спросила, где живёт Белка.";
+    diary.pages().save(Pages::Page { .title = "Лиса",
+                                     .aliases = AStringVector { "Лисичка" },
+                                     .note = firstLine + "\nПродолжение страницы." });
+
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+
+    auto tool = tools::entryGrep(diary);
+    OpenAITools tools {};
+
+    // the alias names the page while its text carries none of the terms: the navigational branch shows the first
+    // line as the passage
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
+                                                                            {"pattern", AJson()},
+                                                                            {"any_of", AJson::Array { "лисичка" }},
+                                                                            {"max_results", AJson()},
+                                                                          })));
+    ASSERT_NE(result.find("## [[Лиса]]"), AString::NPOS) << "result = " << result;
+    EXPECT_NE(result.find(firstLine), AString::NPOS) << "result = " << result;
+}
+
 // The snippet is the line the hit was ranked by: the first line that satisfies the query on its own (carries all
 // the all_of terms); when no line does, the line with the most distinct terms.
 TEST(EntryGrepTest, SnippetByCoLineElseMostTerms) {
