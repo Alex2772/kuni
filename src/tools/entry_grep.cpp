@@ -580,8 +580,11 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
                         });
                         if (!navIsCandidate) {
                             // the page's text matched none of the terms: returned anyway, its first line shown
-                            const auto firstLine = AString(page.note).split('\n').first().trim();
-                            navLine = firstLine.empty() ? AString(page.title) : AString(firstLine);
+                            // Alex2772 (13 Dec 2026): trim() yields a view into the split's vector, which is a
+                            // temporary and dies on this very line - the line is copied into an owning AString at
+                            // once, not kept as a view
+                            const auto firstLine = AString(AString(page.note).split('\n').first().trim());
+                            navLine = firstLine.empty() ? AString(page.title) : firstLine;
                         }
                         break;
                     }
