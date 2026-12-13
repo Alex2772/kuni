@@ -985,7 +985,7 @@ TEST(EntryGrepTest, AliasLinkBoldedAlias) {
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"pattern", "лисичка"} })));
 
     EXPECT_EQ(countOccurrences(result, "[[Лиса|**лисичка**]]"), 2) << "result = " << result;
-    EXPECT_FALSE(result.contains("**[[Alex2772")) << "result = " << result;
+    EXPECT_FALSE(result.contains("**[[Лиса")) << "result = " << result;
 
     // the term stands in the target while the alias shows something else: the whole link is bolded
     auto target = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"pattern", "лиса"} })));
