@@ -737,6 +737,56 @@ TEST(PageLifecycleUnit, DiarySaveSeedAsksForSeeAlso) {
 
 // ---------------------------------------------------------------- the refresh (page_view over the pyramid)
 
+// A page whose body names its own title stays harness-owned: the pyramid builder links its digest texts, so a
+// unit of a created page can carry [[<page title>]] — a link to the page itself — or name it in plain words.
+// The fingerprint recorded at creation and at every rebuild is the fingerprint of exactly the bytes the file
+// holds (recorded from the written file, not from the in-memory note), so the refresh treats the page as
+// harness-owned however much it self-references.
+TEST(PageLifecycleUnit, SelfNamingPageStaysHarnessOwned) {
+    MaintenanceJournalGuard guard("pages_lifecycle_self_naming.jsonl");
+    Fixture f("pages_lifecycle_self_naming_diary");
+    f.saveEntry(BASE + 0, "Лиса гуляла по парку номер ноль");
+    f.saveEntry(BASE + 100, "Лиса рисует акварелью");
+    f.saveEntry(BASE + 200, "Вечером снова гуляла Лиса, мы пили чай");
+    f.saveEntry(BASE + 300, "Белка собирала орехи на балконе");
+    f.saveEntry(BASE + 400, "Белка ругалась с голубями");
+    f.saveEntry(BASE + 500, "Голуби убежали, осталась Белка");
+    // the pyramid already stands: a digest naming Лиса whose unit carries [[Лиса]] — the page names itself with
+    // a link — and a digest naming Белка in plain words, without one
+    f.saveDigest("digest-L4-0001 Верх", "# Верх\n- Лиса — соседка сверху, [[Лиса]] шалит\n\n## Sources\n- [[2000000000]]\n");
+    f.saveDigest("digest-L4-0002 Ещё", "# Ещё\n- Белка кормила голубей с балкона\n\n## Sources\n- [[2000000300]]\n");
+    f.onChat = namingByBody({ { "Лиса", "Лиса" }, { "Белка", "Белка" } });
+    f.pass();
+    ASSERT_EQ(f.state().pages.size(), 2);
+    EXPECT_NE(f.pageFileText("Лиса").find("[[Лиса]] шалит"), AString::NPOS);         // names itself with the link
+    EXPECT_NE(f.pageFileText("Белка").find("Белка кормила голубей"), AString::NPOS);   // names itself without one
+    EXPECT_FALSE(f.state().pages.at("лиса").ownedBodyFp.empty());
+    EXPECT_FALSE(f.state().pages.at("белка").ownedBodyFp.empty());
+
+    // the digest set changes for both: the refresh must rebuild both owned pages, not fence them off as
+    // hand-edited or hand-made
+    f.saveDigest("digest-L4-0003 Третий", "# Третий\n- Лиса и Белка снова видны в парке\n\n## Sources\n- [[2000000100]]\n");
+    const auto result = f.refresh(page_lifecycle::RefreshOptions { .apply = true, .all = true });
+    ASSERT_EQ(result.rebuilt, 2) << "both self-naming pages must stay harness-owned";
+
+    // the rebuilt bodies name themselves again: the rebuild's fingerprints are the fingerprints of the files as
+    // written, or the next night would classify the pages hand-edited
+    const auto lisaRebuilt = f.pageFileText("Лиса");
+    const auto belkaRebuilt = f.pageFileText("Белка");
+    f.saveDigest("digest-L4-0004 Четвёртый", "# Четвёртый\n- Лиса и Белка видны снова и снова\n\n## Sources\n- [[2000000200]]\n");
+    const auto result2 = f.refresh(page_lifecycle::RefreshOptions { .apply = true, .all = true });
+    ASSERT_EQ(result2.rebuilt, 2) << "the rebuilt pages must stay harness-owned after another digest set change";
+    EXPECT_NE(f.pageFileText("Лиса"), lisaRebuilt);       // the second rebuild wrote its own units
+    EXPECT_NE(f.pageFileText("Белка"), belkaRebuilt);
+
+    // the same digests again: the trigger does not fire, nothing is hand-edited about it
+    const auto third = f.refresh(page_lifecycle::RefreshOptions { .apply = true, .all = true });
+    EXPECT_EQ(third.rebuilt, 0);
+    auto unchanged = findEvent(guard.file, "page.rebuild");
+    ASSERT_TRUE(unchanged.hasValue());
+    EXPECT_EQ((*unchanged)["reason"].asString(), "digest-set-unchanged");
+}
+
 TEST(PageLifecycleUnit, HarnessPageIsRebuiltWhenDigestsChange) {
     MaintenanceJournalGuard guard("pages_lifecycle_refresh.jsonl");
     Fixture f("pages_lifecycle_refresh_diary");

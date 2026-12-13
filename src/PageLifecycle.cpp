@@ -117,6 +117,22 @@ AString fingerprintHex(std::uint64_t hash) {
 }
 
 /**
+ * @brief The body fingerprint of the page as the file now holds it: the note parsed back from the vault.
+ * @details
+ * Alex2772 (13 Dec 2026): the ownership fingerprint is recorded from the written file, not from the in-memory
+ * note — the two agree only through the serialize/parse round-trip, and a drift between them fences the page off
+ * as hand-edited forever (a real run lost one page this way). A page that names itself — the pyramid builder
+ * links its digest texts, so a created or rebuilt body can carry [[<its own title>]] — stays harness-owned either
+ * way: the fingerprint is the fingerprint of exactly the bytes the file holds.
+ */
+AString ownedBodyFingerprint(const APath& diaryDir, const Pages::Page& page) {
+    const auto file = diaryDir / "pages" / "{}.md"_format(Diary::sanitizeFileName(page.title));
+    const auto onDisk = Pages::parseFile(
+        file.filenameWithoutExtension(), AString::fromUtf8(AByteBuffer::fromStream(AFileInputStream(file))));
+    return fingerprintHex(fnv1a(onDisk.note.bytes()));
+}
+
+/**
  * @brief The fingerprint of the set of digests that name the subject: the rebuild trigger of a harness-owned page.
  * @details
  * Every digest whose text names the subject takes part by its note name, sorted — any level, because the body is
@@ -908,7 +924,7 @@ AFuture<PassResult> runPass(PassOptions options, Diary& diary) {
             .mtime = pageMtime(options.diaryDir, page),
             .newEntries = 0,
             .lastListed = 0,
-            .ownedBodyFp = fingerprintHex(fnv1a(page.note.bytes())),
+            .ownedBodyFp = ownedBodyFingerprint(options.diaryDir, page),
             .ownedDigestsFp = digestSetFingerprint(subject, sources.digests)
         };
         folds.emplace(folded, folded);
@@ -1106,7 +1122,7 @@ AFuture<RefreshResult> refreshPages(RefreshOptions options, Diary& diary) {
         result.rebuiltTitles << rewritten.title;
         record.title = rewritten.title;
         record.mtime = pageMtime(options.diaryDir, rewritten);
-        record.ownedBodyFp = fingerprintHex(fnv1a(rewritten.note.bytes()));
+        record.ownedBodyFp = ownedBodyFingerprint(options.diaryDir, rewritten);
         record.ownedDigestsFp = trigger;
         maintenance_log::log(
             session,
