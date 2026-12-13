@@ -100,28 +100,35 @@ OpenAITools::Tool tools::entryRead(Diary& diary) {
     return {
         .name = "entry_read",
         .description = "Opens one of YOUR diary entries (long-term memory) in full, verbatim. Use it after "
-                       "#entry_search (pass the id from a card) when an excerpt looks relevant. Reading counts "
-                       "towards the entry's usage stats, so read an entry only when you actually need it. "
-                       "If the id is unknown, the closest entries are suggested. The output ends with the "
-                       "digests citing the entry (часть дайджеста, highest level first): go up from a fact to "
-                       "the digest that summarises it with #digest_read.",
+                       "#entry_search (pass the id from a card) or #entry_grep (pass the note name from a "
+                       "heading) when an excerpt looks relevant. Reading counts towards the entry's usage "
+                       "stats, so read an entry only when you actually need it. If nothing matches, the "
+                       "closest entries are suggested. The output ends with the digests citing the entry "
+                       "(часть дайджеста, highest level first): go up from a fact to the digest that "
+                       "summarises it with #digest_read.",
         .parameters =
             {
                 .properties =
                     {
-                        {"id", {.type = "string", .description = "Id of the entry, as given by #entry_search cards (file name without .md also works)."}},
+                        {"id", {.type = "string", .description = "Id of the entry, as given by #entry_search cards. The note name (the file name without .md, as #entry_grep prints it in a heading) also works."}},
                     },
                 .required = {"id"},
             },
         .handler = [&diary](OpenAITools::Ctx ctx) -> AFuture<AString> {
             const auto requestedId = stripMdSuffix(ctx.args["id"].asStringOpt().valueOrException("id string is required"));
 
-            auto it = std::find_if(diary.list().begin(), diary.list().end(), [&](const Diary::EntryEx& entry) {
+            const auto& listing = diary.list();
+            const auto it = std::find_if(listing.begin(), listing.end(), [&](const Diary::EntryEx& entry) {
                 return entry.id == requestedId;
             });
-            if (it == diary.list().end()) {
-                // id and file name are about to diverge (file names become "YYYY-MM-DD HH-MM-SS <title>.md"
-                // while ids stay numeric), so lookup by file stem may miss as well.
+            // Alex2772 (13 Dec 2026): the id is the identity and stays the first lookup; when it misses, the
+            // request resolves as a note name - #entry_grep heads its hits with exactly that name (the file
+            // stem, "YYYY-MM-DD HH-MM-SS <title>" on a migrated diary, where the numeric id rides in the
+            // frontmatter), exact spelling first, then folded, the way Obsidian resolves [[wikilinks]].
+            const Diary::EntryEx* found = it != listing.end() ? &*it : diary.entryByNoteName(requestedId);
+            if (found == nullptr) {
+                // neither the id nor the note name matched: the request is likely a stale or mistyped
+                // identifier, so the nearest entries are suggested.
                 AVector<AString> hints = co_await closestEntryIds(diary, requestedId);
                 if (hints.empty()) {
                     // no usable embeddings - point at whatever the diary has.
@@ -147,7 +154,7 @@ OpenAITools::Tool tools::entryRead(Diary& diary) {
 
             // Diary::list() is const-only, but the underlying cache is mutable (the same trick as in
             // tools/ask.cpp); the entry object itself is not const.
-            auto& entry = const_cast<Diary::EntryEx&>(*it);
+            auto& entry = const_cast<Diary::EntryEx&>(*found);
 
             // the usage counter is bumped by #entry_read only: opening an entry is reading, and it is
             // the character's own reading that should show up in usageCount/lastUsed. Skimming cards

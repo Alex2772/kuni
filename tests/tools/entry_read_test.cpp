@@ -33,6 +33,13 @@ void writeDigest(const APath& diaryDir, AStringView fileStem, AStringView text) 
     AFileOutputStream(digestsDir / "{}.md"_format(AString(fileStem))) << AString(text);
 }
 
+// a migrated-diary entry: the note carries a date-titled name (`YYYY-MM-DD HH-MM-SS <title>`) while the numeric
+// id rides in the frontmatter - exactly the shape #entry_grep heads its hits with
+void writeMigratedEntry(const APath& diaryDir, AStringView fileStem, AStringView id, AStringView body) {
+    AFileOutputStream(diaryDir / "{}.md"_format(AString(fileStem)))
+        << "---\nid: {}\nscore: 0\nlastUsed: \"never\"\nusageCount: 0\n---\n{}\n"_format(AString(id), AString(body));
+}
+
 int countOccurrences(AStringView haystack, AStringView needle) {
     int count = 0;
     for (auto pos = haystack.find(needle); pos != AString::NPOS; pos = haystack.find(needle, pos + needle.length())) {
@@ -130,6 +137,132 @@ TEST(EntryReadTest, FindsByFileStemSuffix) {
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"id", "1739000001.md"} })));
 
     EXPECT_TRUE(result.contains("<diary_entry id=\"1739000001\">")) << "result = " << result;
+}
+
+namespace {
+
+// the migrated-diary fixture shared by the by-name tests: two date-titled notes whose frontmatter keeps the
+// numeric ids
+void writeMigratedFixture(const APath& diaryDir) {
+    writeMigratedEntry(diaryDir, "2026-07-05 14-30-00 Мефодий кормит белку", "1739000100",
+                       "Мефодий принёс орехи и кормил белку в парке.");
+    writeMigratedEntry(diaryDir, "2026-07-06 09-00-00 Прохор и Лара", "1739000101",
+                       "Прохор и Лара гуляли по парку до темноты.");
+}
+
+OpenAITools::Ctx ctxForName(OpenAITools& tools, AStringView name) {
+    return ctxFor(tools, AJson::Object { {"id", AString(name) } });
+}
+
+}   // namespace
+
+TEST(EntryReadTest, OpensByNoteName) {
+    auto openAI = _new<OpenAIMock>();
+    auto diaryDir = makeDiaryDir("entry_read_diary");
+    writeMigratedFixture(diaryDir);
+    Diary diary({.diaryDir = diaryDir, .openAI = openAI});
+
+    // the by-name read resolves from the listing: it must not consult the embedding model.
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+
+    auto tool = tools::entryRead(diary);
+    OpenAITools tools {};
+
+    auto result =
+        util::await_synchronously(tool.handler(ctxForName(tools, "2026-07-05 14-30-00 Мефодий кормит белку")));
+
+    EXPECT_TRUE(result.contains("<diary_entry id=\"1739000100\">")) << "result = " << result;
+    EXPECT_TRUE(result.contains("Мефодий принёс орехи и кормил белку в парке.")) << "result = " << result;
+    EXPECT_FALSE(result.contains("Прохор и Лара")) << "result = " << result;
+
+    // the bump must be persisted, the same way as for a read by id.
+    Diary verify({.diaryDir = diaryDir, .openAI = openAI});
+    const auto* readEntry = findEntry(verify, "1739000100");
+    ASSERT_NE(readEntry, nullptr);
+    EXPECT_EQ(readEntry->metadata.usageCount, 1);
+    EXPECT_NE(readEntry->metadata.lastUsed, "never");
+
+    const auto* untouchedEntry = findEntry(verify, "1739000101");
+    ASSERT_NE(untouchedEntry, nullptr);
+    EXPECT_EQ(untouchedEntry->metadata.usageCount, 0);
+}
+
+TEST(EntryReadTest, OpensByNoteNameWithMdSuffix) {
+    auto openAI = _new<OpenAIMock>();
+    auto diaryDir = makeDiaryDir("entry_read_diary");
+    writeMigratedFixture(diaryDir);
+    Diary diary({.diaryDir = diaryDir, .openAI = openAI});
+
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+
+    auto tool = tools::entryRead(diary);
+    OpenAITools tools {};
+
+    auto result =
+        util::await_synchronously(tool.handler(ctxForName(tools, "2026-07-05 14-30-00 Мефодий кормит белку.md")));
+
+    EXPECT_TRUE(result.contains("<diary_entry id=\"1739000100\">")) << "result = " << result;
+    EXPECT_TRUE(result.contains("Мефодий принёс орехи и кормил белку в парке.")) << "result = " << result;
+}
+
+TEST(EntryReadTest, OpensDateNamedEntryById) {
+    auto openAI = _new<OpenAIMock>();
+    auto diaryDir = makeDiaryDir("entry_read_diary");
+    writeMigratedFixture(diaryDir);
+    Diary diary({.diaryDir = diaryDir, .openAI = openAI});
+
+    // a date-titled note keeps its numeric id in the frontmatter: the id lookup must keep working.
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+
+    auto tool = tools::entryRead(diary);
+    OpenAITools tools {};
+
+    auto result = util::await_synchronously(tool.handler(ctxForName(tools, "1739000100")));
+
+    EXPECT_TRUE(result.contains("<diary_entry id=\"1739000100\">")) << "result = " << result;
+    EXPECT_TRUE(result.contains("Мефодий принёс орехи и кормил белку в парке.")) << "result = " << result;
+}
+
+TEST(EntryReadTest, OpensByFoldedNoteName) {
+    auto openAI = _new<OpenAIMock>();
+    auto diaryDir = makeDiaryDir("entry_read_diary");
+    writeMigratedFixture(diaryDir);
+    Diary diary({.diaryDir = diaryDir, .openAI = openAI});
+
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+
+    auto tool = tools::entryRead(diary);
+    OpenAITools tools {};
+
+    // another letter case: the exact lookup misses, the folded pass resolves the name
+    auto result =
+        util::await_synchronously(tool.handler(ctxForName(tools, "2026-07-05 14-30-00 МЕФОДИЙ КОРМИТ БЕЛКУ")));
+
+    EXPECT_TRUE(result.contains("<diary_entry id=\"1739000100\">")) << "result = " << result;
+    EXPECT_TRUE(result.contains("Мефодий принёс орехи и кормил белку в парке.")) << "result = " << result;
+}
+
+TEST(EntryReadTest, UnknownNameStillSuggestsClosestEntries) {
+    auto openAI = _new<OpenAIMock>();
+    auto diaryDir = makeDiaryDir("entry_read_diary");
+    writeMigratedFixture(diaryDir);
+    Diary diary({.diaryDir = diaryDir, .openAI = openAI});
+
+    // the lookup string is embedded once to rank the nearest entries.
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).WillOnce([](auto&&...) {
+        return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0, 0.0 });
+    });
+
+    auto tool = tools::entryRead(diary);
+    OpenAITools tools {};
+
+    auto result =
+        util::await_synchronously(tool.handler(ctxForName(tools, "2026-07-07 12-00-00 Прохор на крыше")));
+
+    EXPECT_TRUE(result.contains("not found")) << "result = " << result;
+    // hints: both entries are among the closest few.
+    EXPECT_TRUE(result.contains("1739000100")) << "result = " << result;
+    EXPECT_TRUE(result.contains("1739000101")) << "result = " << result;
 }
 
 TEST(EntryReadTest, UnknownIdSuggestsClosestEntries) {
