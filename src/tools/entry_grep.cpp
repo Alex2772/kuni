@@ -16,13 +16,16 @@
 // one search over every note, as in a search engine: the model asks for a name and a hobby in one query (all_of),
 // gets a hit list of pages, digests and entries ranked by inbound links - the more links, the higher a note
 // stands - and opens a hit with the tool its kind names (the footer). Where the digests are poorly linked to, the
-// fix is their sources counting as links, not a special rule in the ranking. The snippet (the shown line) is the
-// line with the most of the query's terms, so a two-word query shows the line that carries the rare word.
+// fix is their sources counting as links, not a special rule in the ranking. A hit is a link and the passage that
+// answers the query: the heading `## [[name]]` (the same name the open tool takes), then the note's line that
+// holds the most of the query's terms - cut to a window around the rarest term, the words of the query in bold,
+// links bolded whole. links= and the kind labels stay out of the model's sight; the ranking alone uses them.
 //
 
 #include "entry_grep.h"
 
 #include <algorithm>
+#include <limits>
 #include <range/v3/view/take.hpp>
 
 #include "entry_common.h"
@@ -30,7 +33,9 @@
 namespace {
 constexpr int DEFAULT_MAX_RESULTS = 20;
 constexpr int MAX_RESULTS = 50;
-constexpr std::size_t LINE_CODEPOINTS = 160;
+constexpr std::size_t SNIPPET_WINDOW = 240;
+constexpr std::size_t SNIPPET_AROUND = 120;
+constexpr std::size_t SNIPPET_SENTENCE_SLACK = 40;
 constexpr std::size_t MIN_PATTERN_CODEPOINTS = 2;
 
 enum class NoteKind {
@@ -43,68 +48,190 @@ struct Hit {
     NoteKind kind;
 
     /**
-     * @brief What the open tool takes: an entry id, a digest id or a page title. Also the tie-break key.
+     * @brief The note name exactly what the open tool takes, so the model opens the link it sees: a page - its
+     *        title, a digest - its full note name, an entry - its file name without .md. Also the tie-break key.
      */
-    AString id;
-
-    /**
-     * @brief Pyramid level of a digest; 0 for the other kinds.
-     */
-    int level = 0;
+    AString name;
 
     /**
      * @brief Inbound links: how many distinct notes link to this one (a digest is also linked by its sources).
-     *        The primary ranking key, descending.
+     *        The primary ranking key, descending. Not shown to the model.
      */
     int links = 0;
 
-    AString firstLine;
+    /**
+     * @brief The line that holds the most of the query's terms (the snippet's source), original spelling, uncut.
+     */
+    AString line;
+
+    /**
+     * @brief The query's folded terms that occur in this note: what the passage bolds.
+     */
+    AVector<AString> terms;
 };
 
-AString renderHit(int index, const Hit& hit) {
-    switch (hit.kind) {
-    case NoteKind::ENTRY:
-        return "[{}] entry id={} links={} | {}\n"_format(index, hit.id, hit.links, hit.firstLine);
-    case NoteKind::DIGEST:
-        return "[{}] digest id={} level={} links={} | {}\n"_format(index, hit.id, hit.level, hit.links, hit.firstLine);
-    case NoteKind::PAGE:
-        return "[{}] page title={} links={} | {}\n"_format(index, hit.id, hit.links, hit.firstLine);
-    }
-    return {};
+AString cpSlice(AStringView text, std::size_t cpStart, std::size_t cpCount) {
+    return AString(AUtf8View(text.bytes()).substr(cpStart, cpCount).bytes());
 }
 
+bool isSentencePunctuation(AStringView cp) { return cp == "." || cp == "!" || cp == "?"; }
+
 /**
- * @brief The earliest position of a term that matches, or npos when a required term is missing.
- * @details
- * The constraints of the modes combine: the pattern (when given) must match, every all_of term must match, at
- * least one any_of term must match.
+ * @brief Cuts a long line to a window of about {@link SNIPPET_WINDOW} codepoints around the first occurrence of
+ *        the rarest term of the query, preferably at sentence bounds, `…` where something was cut away.
  */
-std::size_t matchPosition(AStringView foldedBody, AStringView foldedPattern, const AVector<AString>& foldedAllOf,
-                          const AVector<AString>& foldedAnyOf) {
-    std::size_t firstPos = AString::NPOS;
-    if (!foldedPattern.empty()) {
-        firstPos = foldedBody.find(foldedPattern);
-        if (firstPos == AString::NPOS) {
-            return AString::NPOS;
-        }
+AString snippetWindow(AStringView line, const AString& rarest) {
+    if (rarest.empty()) {
+        return AString(line).trim(" \t");
     }
-    for (const auto& term : foldedAllOf) {
-        const auto pos = foldedBody.find(term);
-        if (pos == AString::NPOS) {
-            return AString::NPOS;
-        }
+    const auto foldedLine = entry_tools::foldCase(line);
+    const auto bytePos = foldedLine.find(rarest);
+    const auto total = entry_tools::codepointLength(line);
+    if (bytePos == std::string_view::npos || total <= SNIPPET_WINDOW) {
+        return AString(line).trim(" \t");
     }
-    bool anyMatched = false;
-    for (const auto& term : foldedAnyOf) {
-        if (foldedBody.contains(term)) {
-            anyMatched = true;
+    const auto rareCp = AUtf8View(line.bytes().substr(0, bytePos)).length();
+    auto cpStart = rareCp > SNIPPET_AROUND ? rareCp - SNIPPET_AROUND : 0;
+    auto cpEnd = std::min(total, cpStart + SNIPPET_WINDOW);
+    if (cpEnd == total && cpEnd - cpStart < SNIPPET_WINDOW) {
+        cpStart = cpEnd - SNIPPET_WINDOW;
+    }
+    // sentence bounds: start after a sentence end near the left edge, end at a sentence end near the right one
+    for (std::size_t i = cpStart; i < std::min(rareCp, cpStart + SNIPPET_SENTENCE_SLACK); ++i) {
+        if (isSentencePunctuation(AUtf8View(line.bytes()).substr(i, 1).bytes())) {
+            cpStart = i + 1;
             break;
         }
     }
-    if (!foldedAnyOf.empty() && !anyMatched) {
-        return AString::NPOS;
+    const auto lastSentenceEnd = rareCp + 1 > cpEnd - SNIPPET_SENTENCE_SLACK ? rareCp + 1 : cpEnd - SNIPPET_SENTENCE_SLACK;
+    for (std::size_t i = cpEnd; i-- > lastSentenceEnd;) {
+        if (isSentencePunctuation(AUtf8View(line.bytes()).substr(i, 1).bytes())) {
+            cpEnd = i + 1;
+            break;
+        }
     }
-    return 0;
+    AString out;
+    if (cpStart > 0) {
+        out += "…";
+    }
+    out += cpSlice(line, cpStart, cpEnd - cpStart).trim(" \t");
+    if (cpEnd < total) {
+        out += "…";
+    }
+    return out;
+}
+
+/**
+ * @brief Wraps every occurrence of every term in a plain (link-free) text: `**term**` in the spelling the text
+ *        uses; at one position the longest term wins.
+ */
+AString boldPlain(AStringView text, const AVector<AString>& terms) {
+    AString result;
+    std::size_t start = 0;
+    const auto bytes = text.bytes();
+    for (;;) {
+        const auto folded = entry_tools::foldCase(AStringView(bytes.substr(start)));
+        std::size_t bestPos = AString::NPOS;
+        std::size_t bestLen = 0;
+        for (const auto& term : terms) {
+            if (term.empty()) {
+                continue;
+            }
+            const auto pos = folded.find(term);
+            if (pos == AString::NPOS || pos > bestPos) {
+                continue;
+            }
+            if (pos < bestPos || term.size() > bestLen) {
+                bestPos = pos;
+                bestLen = term.size();
+            }
+        }
+        if (bestPos == AString::NPOS) {
+            break;
+        }
+        result += AString(bytes.substr(start, bestPos));
+        result += "**";
+        result += AString(bytes.substr(start + bestPos, bestLen));
+        result += "**";
+        start += bestPos + bestLen;
+    }
+    result += AString(bytes.substr(start));
+    return result;
+}
+
+/**
+ * @brief Bolds a `[[…]]` segment: a term that is the target, or part of it, bolds the whole link
+ *        `**[[target]]**`; a term inside the visible alias of `[[target|alias]]` bolds the alias only
+ *        `[[target|**alias**]]`.
+ */
+AString boldLink(AStringView inner, const AVector<AString>& terms) {
+    const auto bar = inner.find('|');
+    if (bar == std::string_view::npos) {
+        const auto foldedTarget = entry_tools::foldCase(inner);
+        for (const auto& term : terms) {
+            if (!term.empty() && foldedTarget.contains(term)) {
+                return "**[[" + AString(inner) + "]]**";
+            }
+        }
+        return "[[" + AString(inner) + "]]";
+    }
+    const auto alias = inner.substr(bar + 1);
+    const auto foldedAlias = entry_tools::foldCase(alias);
+    for (const auto& term : terms) {
+        if (!term.empty() && foldedAlias.contains(term)) {
+            return "[[" + AString(inner.substr(0, bar)) + "|**" + AString(alias) + "**]]";
+        }
+    }
+    return "[[" + AString(inner) + "]]";
+}
+
+/**
+ * @brief Bolds the query's terms in the passage: plain text occurrence by occurrence, `[[…]]` segments by the
+ *        link rules. The heading is never bolded - it never goes through here.
+ */
+AString boldPassage(AStringView passage, const AVector<AString>& terms) {
+    AString result;
+    const auto bytes = passage.bytes();
+    std::size_t start = 0;
+    for (;;) {
+        const auto open = bytes.find("[[", start);
+        if (open == std::string_view::npos) {
+            result += boldPlain(AStringView(bytes.substr(start)), terms);
+            break;
+        }
+        result += boldPlain(AStringView(bytes.substr(start, open - start)), terms);
+        const auto close = bytes.find("]]", open + 2);
+        if (close == std::string_view::npos) {
+            // an unterminated link (the snippet window cut it): the tail stays as it is
+            result += AString(bytes.substr(open));
+            break;
+        }
+        result += boldLink(AStringView(bytes.substr(open + 2, close - open - 2)), terms);
+        start = close + 2;
+    }
+    return result;
+}
+
+/**
+ * @brief True when the note satisfies the query: the pattern (when given) must match, every all_of term must
+ *        match, at least one any_of term must match.
+ */
+bool noteMatches(AStringView foldedBody, AStringView foldedPattern, const AVector<AString>& foldedAllOf,
+                 const AVector<AString>& foldedAnyOf) {
+    if (!foldedPattern.empty() && !foldedBody.contains(foldedPattern)) {
+        return false;
+    }
+    for (const auto& term : foldedAllOf) {
+        if (!foldedBody.contains(term)) {
+            return false;
+        }
+    }
+    for (const auto& term : foldedAnyOf) {
+        if (foldedBody.contains(term)) {
+            return true;
+        }
+    }
+    return foldedAnyOf.empty();
 }
 
 // Alex2772 (13 Dec 2026): the shown line is the reason the note matched. The line of the earliest term position
@@ -142,16 +269,16 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
     return {
         .name = "entry_grep",
         .description = "Finds any of YOUR notes - diary entries (long-term memory), memory digests and pages - "
-                       "containing an exact word, name or phrase, case-insensitive (Latin and Cyrillic). Returns "
-                       "the number of matching notes and, for each hit, its kind, id, how many notes link to it "
-                       "and the first matching line; open an entry with #entry_read, a digest with #digest_read, "
-                       "a page with #page_read. Use it when you need an exact match (a nickname, a place, a "
-                       "quote); for recalling by meaning use #entry_search. To require several words pass them "
-                       "in all_of: only notes containing every one of them match. any_of is the other direction "
-                       "(\"any of these words\") - a good first probe when you only vaguely remember the topic. "
-                       "Hits are ranked like a search engine ranks pages: the more notes link to a note (a "
-                       "digest is also linked by the facts it summarises), the higher it stands; ties go newest "
-                       "first.",
+                       "containing an exact word, name or phrase, case-insensitive (Latin and Cyrillic). Each hit "
+                       "is a link and the passage that answers the query: the heading `## [[name]]` and the note's "
+                       "line with the words of the query in bold - open the name with #entry_read (an entry), "
+                       "#digest_read (the name starts with digest-L) or #page_read (a page). Use it when you need "
+                       "an exact match (a nickname, a place, a quote); for recalling by meaning use #entry_search. "
+                       "To require several words pass them in all_of: only notes containing every one of them "
+                       "match. any_of is the other direction (\"any of these words\") - a good first probe when "
+                       "you only vaguely remember the topic. Hits are ranked like a search engine ranks pages: "
+                       "the more notes link to a note (a digest is also linked by the facts it summarises), the "
+                       "higher it stands; ties go newest first.",
         .parameters =
             {
                 .properties =
@@ -241,33 +368,42 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
             // with it; a note's inbound count is the sum over its own names (see entry_tools::inboundLinkCount)
             const auto& linkCounts = diary.noteLinkCounts();
 
+            // rarity of a query term: how few of the matched notes contain it. The snippet window centres on the
+            // first occurrence of the rarest term - the words the query is about, not the common ones.
+            AMap<AString, int> termNoteCounts;
+
             AVector<Hit> hits;
-            const auto search = [&](NoteKind kind, AString id, int level, int links, AStringView text) {
+            const auto search = [&](NoteKind kind, AString name, int links, AStringView text) {
                 // a digest or a page is searched as its title plus its body - what the open tool shows
                 const auto foldedBody = entry_tools::foldCase(text);
-                if (matchPosition(foldedBody, foldedPattern, foldedAllOf, foldedAnyOf) == AString::NPOS) {
+                if (!noteMatches(foldedBody, foldedPattern, foldedAllOf, foldedAnyOf)) {
                     return;
+                }
+                AVector<AString> present;
+                for (const auto& term : foldedTerms) {
+                    if (!term.empty() && foldedBody.contains(term)) {
+                        present << term;
+                        ++termNoteCounts[term];
+                    }
                 }
                 hits.push_back({
                   .kind = kind,
-                  .id = std::move(id),
-                  .level = level,
+                  .name = std::move(name),
                   .links = links,
-                  .firstLine = entry_tools::excerpt(bestMatchingLine(text, foldedTerms), LINE_CODEPOINTS),
+                  .line = bestMatchingLine(text, foldedTerms),
+                  .terms = std::move(present),
                 });
             };
 
             for (const auto& entry : diary.list()) {
                 search(NoteKind::ENTRY,
-                       entry.id,
-                       0,
+                       entry.fileStemOrId(),
                        entry_tools::inboundLinkCount(linkCounts, { entry.fileStemOrId(), entry.id }),
                        entry.freeformBody);
             }
             for (const auto& digest : diary.digests().list()) {
                 search(NoteKind::DIGEST,
-                       digest.id,
-                       digest.level,
+                       digest.fileName,
                        entry_tools::inboundLinkCount(linkCounts, { digest.id, digest.fileName }),
                        digest.title + "\n" + digest.text);
             }
@@ -278,7 +414,6 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
                 names << page.fileName;
                 search(NoteKind::PAGE,
                        page.title,
-                       0,
                        entry_tools::inboundLinkCount(linkCounts, names),
                        page.title + "\n" + page.note);
             }
@@ -297,10 +432,10 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
                 if (a.links != b.links) {
                     return a.links > b.links;
                 }
-                // tie: newest first. Entry ids grow with time (unix seconds today), so the larger id is the
-                // newer note; digests and pages carry no clock in their ids, the same comparison just keeps
-                // the order deterministic. No level rule for digests: the count alone decides.
-                return a.id > b.id;
+                // tie: newest first. Entry note names start with a timestamp (unix seconds), so the larger name
+                // is the newer note; digests and pages carry no clock in their names, the same comparison just
+                // keeps the order deterministic. No level rule for digests: the count alone decides.
+                return a.name > b.name;
             });
 
             AString out = "<diary_grep";
@@ -314,32 +449,26 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
                 out += " any_of=\"{}\" terms_total=\"{}\""_format(AStringVector(anyOf).join(", "), anyOf.size());
             }
             out += " notes_matched=\"{}\" shown=\"{}\">\n"_format(hits.size(), std::min<std::size_t>(hits.size(), static_cast<std::size_t>(maxResults)));
-            int index = 1;
             for (const auto& hit : hits | ranges::view::take(maxResults)) {
-                out += renderHit(index++, hit);
+                // the rarest term of the query among the ones this note carries: the window centres on it
+                const AString* rarest = nullptr;
+                int rarestCount = std::numeric_limits<int>::max();
+                for (const auto& term : hit.terms) {
+                    const auto it = termNoteCounts.find(term);
+                    const int count = it == termNoteCounts.end() ? std::numeric_limits<int>::max() : it->second;
+                    if (count < rarestCount) {
+                        rarestCount = count;
+                        rarest = &term;
+                    }
+                }
+                out += "## [[{}]]\n\n"_format(hit.name);
+                out += boldPassage(snippetWindow(hit.line, rarest == nullptr ? AString {} : *rarest), hit.terms);
+                out += "\n\n";
             }
 
-            // the footer: the tool that opens each kind among the matched notes
-            const bool hasPages = std::any_of(hits.begin(), hits.end(), [](const Hit& hit) {
-                return hit.kind == NoteKind::PAGE;
-            });
-            const bool hasDigests = std::any_of(hits.begin(), hits.end(), [](const Hit& hit) {
-                return hit.kind == NoteKind::DIGEST;
-            });
-            const bool hasEntries = std::any_of(hits.begin(), hits.end(), [](const Hit& hit) {
-                return hit.kind == NoteKind::ENTRY;
-            });
-            AStringVector footer;
-            if (hasPages) {
-                footer << "pages with #page_read";
-            }
-            if (hasDigests) {
-                footer << "digests with #digest_read";
-            }
-            if (hasEntries) {
-                footer << "entries with #entry_read";
-            }
-            out += "open {}"_format(footer.join(", "));
+            // the footer: one line, the same name that stands in the brackets
+            out += "open the name in [[]] with #page_read (a page), #digest_read (the name starts with digest-L) "
+                   "or #entry_read (the name starts with a date)";
             out += "</diary_grep>";
             co_return out;
         },

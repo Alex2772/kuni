@@ -119,8 +119,8 @@ TEST(SearchAllRealRun, GrepWithAllOfAndEntryReadOnScratchVault) {
     std::cout << "===== entry_read 1700000001 =====\n" << read.toStdString() << "\n" << std::endl;
 
     EXPECT_TRUE(grep.contains("notes_matched=")) << "result = " << grep;
-    EXPECT_TRUE(grep.contains("digest id=")) << "result = " << grep;
-    EXPECT_TRUE(grep.contains("entry id=1700000001")) << "result = " << grep;
+    EXPECT_TRUE(grep.contains("## [[digest-L1-0001 Неделя в парке]]")) << "result = " << grep;
+    EXPECT_TRUE(grep.contains("## [[2023-11-14 22-13-21")) << "result = " << grep;
     EXPECT_TRUE(read.contains("часть дайджеста: [[digest-L1-0001 Неделя в парке]]")) << "result = " << read;
 }
 

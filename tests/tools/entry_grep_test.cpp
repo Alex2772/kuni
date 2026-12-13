@@ -1,6 +1,7 @@
 //
 // Tests for the entry_grep tool: case-insensitive substring search over every note of the vault (entries, digests,
-// pages), ranked by inbound links.
+// pages), ranked by inbound links. A hit is a heading `## [[name]]` and the passage that answers the query, with
+// the words of the query in bold.
 //
 
 #include "tools/entry_grep.h"
@@ -85,7 +86,7 @@ TEST(EntryGrepTest, ToolMetadata) {
     EXPECT_NE(tool.parameters.properties.at("any_of").items, nullptr);
 }
 
-TEST(EntryGrepTest, CaseInsensitiveLatinAndCyrillicWithCountsAndSort) {
+TEST(EntryGrepTest, CaseInsensitiveLatinAndCyrillic) {
     auto openAI = _new<OpenAIMock>();
     Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
 
@@ -99,18 +100,17 @@ TEST(EntryGrepTest, CaseInsensitiveLatinAndCyrillicWithCountsAndSort) {
     auto tool = tools::entryGrep(diary);
     OpenAITools tools {};
 
-    // Cyrillic pattern in upper case folds onto парк/Парк/парк.
+    // Cyrillic pattern in upper case folds onto парк/Парк/парк; every occurrence in the passage is bold.
     auto cyrillicResult = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
                                                                              {"pattern", "ПАРК"},
                                                                              {"max_results", AJson()},
                                                                            })));
 
-    EXPECT_TRUE(cyrillicResult.contains("notes_matched=\"1\"")) << "result = " << cyrillicResult;
-    EXPECT_TRUE(cyrillicResult.contains("entry id=1000")) << "result = " << cyrillicResult;
+    EXPECT_TRUE(cyrillicResult.contains("pattern=\"ПАРК\" notes_matched=\"1\" shown=\"1\"")) << "result = " << cyrillicResult;
+    EXPECT_TRUE(cyrillicResult.contains("## [[1000]]")) << "result = " << cyrillicResult;
+    EXPECT_TRUE(cyrillicResult.contains("Мы пошли в **парк**. **Парк** был пуст.")) << "result = " << cyrillicResult;
     EXPECT_FALSE(cyrillicResult.contains("id=2000")) << "result = " << cyrillicResult;
     EXPECT_FALSE(cyrillicResult.contains("id=3000")) << "result = " << cyrillicResult;
-    // first matching line, from the original (not folded) text.
-    EXPECT_TRUE(cyrillicResult.contains("Мы пошли в парк. Парк был пуст.")) << "result = " << cyrillicResult;
 
     // Latin pattern in lower case folds onto park/PARK.
     auto latinResult = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
@@ -118,12 +118,12 @@ TEST(EntryGrepTest, CaseInsensitiveLatinAndCyrillicWithCountsAndSort) {
                                                                           {"max_results", AJson()},
                                                                         })));
     EXPECT_TRUE(latinResult.contains("notes_matched=\"1\"")) << "result = " << latinResult;
-    EXPECT_TRUE(latinResult.contains("entry id=2000")) << "result = " << latinResult;
-    EXPECT_TRUE(latinResult.contains("The park was quiet.")) << "result = " << latinResult;
+    EXPECT_TRUE(latinResult.contains("## [[2000]]")) << "result = " << latinResult;
+    EXPECT_TRUE(latinResult.contains("The **park** was quiet.")) << "result = " << latinResult;
 }
 
 // The search-engine ranking: hits are ordered by inbound links first; the newest-first tie-break stands behind
-// it. (Was SortsByMatchCountDescending: the match count left the ranking in favour of inbound links.)
+// it. The link counts drive the order and are not shown to the model.
 TEST(EntryGrepTest, SortsByInboundLinksThenNewest) {
     auto openAI = _new<OpenAIMock>();
     Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
@@ -143,9 +143,10 @@ TEST(EntryGrepTest, SortsByInboundLinksThenNewest) {
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"pattern", "парк"} })));
 
     EXPECT_TRUE(result.contains("notes_matched=\"2\"")) << "result = " << result;
-    EXPECT_TRUE(result.contains("entry id=1000 links=3")) << "result = " << result;
-    EXPECT_TRUE(result.contains("entry id=2000 links=1")) << "result = " << result;
-    EXPECT_LT(result.find("id=1000"), result.find("id=2000")) << "result = " << result;
+    ASSERT_NE(result.find("## [[1000]]"), AString::NPOS) << "result = " << result;
+    ASSERT_NE(result.find("## [[2000]]"), AString::NPOS) << "result = " << result;
+    EXPECT_LT(result.find("## [[1000]]"), result.find("## [[2000]]")) << "result = " << result;
+    EXPECT_FALSE(result.contains("links=")) << "result = " << result;
 }
 
 TEST(EntryGrepTest, FoldsYo) {
@@ -162,8 +163,8 @@ TEST(EntryGrepTest, FoldsYo) {
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"pattern", "ЁЛКИ"} })));
 
     EXPECT_TRUE(result.contains("notes_matched=\"1\"")) << "result = " << result;
-    EXPECT_TRUE(result.contains("entry id=4000")) << "result = " << result;
-    EXPECT_TRUE(result.contains("Три ёлки у подъезда.")) << "result = " << result;
+    EXPECT_TRUE(result.contains("## [[4000]]")) << "result = " << result;
+    EXPECT_TRUE(result.contains("Три **ёлки** у подъезда.")) << "result = " << result;
 }
 
 TEST(EntryGrepTest, ClampsMaxResults) {
@@ -187,10 +188,11 @@ TEST(EntryGrepTest, ClampsMaxResults) {
     // total counts all matching notes even though only one hit is listed.
     EXPECT_TRUE(result.contains("notes_matched=\"2\"")) << "result = " << result;
     EXPECT_TRUE(result.contains("shown=\"1\"")) << "result = " << result;
-    EXPECT_EQ(countOccurrences(result, "id="), 1) << "result = " << result;
+    EXPECT_EQ(countOccurrences(result, "## [["), 1) << "result = " << result;
 }
 
-TEST(EntryGrepTest, TrimsLongLine) {
+// A long line is cut to a window around the term, ending in "…", the term in bold.
+TEST(EntryGrepTest, LongLineCutAroundTheTerm) {
     auto openAI = _new<OpenAIMock>();
     Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
 
@@ -204,7 +206,10 @@ TEST(EntryGrepTest, TrimsLongLine) {
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"pattern", "needle"} })));
 
     EXPECT_TRUE(result.contains("notes_matched=\"1\"")) << "result = " << result;
+    EXPECT_TRUE(result.contains("**needle**")) << "result = " << result;
     EXPECT_TRUE(result.contains("…")) << "result = " << result;
+    // the cut keeps the term and hides the far ends of the line
+    EXPECT_FALSE(result.contains(AString(300, 'a'))) << "result = " << result;
 }
 
 TEST(EntryGrepTest, RejectsShortPattern) {
@@ -253,15 +258,16 @@ TEST(EntryGrepTest, AllOfRequiresEveryTerm) {
     EXPECT_TRUE(result.contains("all_of=\"белк, парк\"")) << "result = " << result;
     // the entry, the digest and the page contain both terms; the one-term entries do not pass
     EXPECT_TRUE(result.contains("notes_matched=\"3\"")) << "result = " << result;
-    EXPECT_TRUE(result.contains("entry id=1000")) << "result = " << result;
-    EXPECT_TRUE(result.contains("digest id=digest-L1-0001")) << "result = " << result;
-    EXPECT_TRUE(result.contains("page title=Белка")) << "result = " << result;
+    EXPECT_TRUE(result.contains("## [[1000]]")) << "result = " << result;
+    EXPECT_TRUE(result.contains("## [[digest-L1-0001 Неделя в парке]]")) << "result = " << result;
+    EXPECT_TRUE(result.contains("## [[Белка]]")) << "result = " << result;
+    EXPECT_TRUE(result.contains("**Белк**а кормит хорька в **парк**е.")) << "result = " << result;
     EXPECT_FALSE(result.contains("id=2000")) << "result = " << result;
     EXPECT_FALSE(result.contains("id=3000")) << "result = " << result;
 }
 
-// One search over every kind of note: an entry, a digest and a page are found alike, each hit line names its
-// kind, and the footer names the tool that opens each kind.
+// One search over every kind of note: an entry, a digest and a page are found alike; each hit is a heading with
+// the name the open tool takes and nothing else, plus the passage; the footer names the tool per name shape.
 TEST(EntryGrepTest, FindsEntriesDigestsAndPages) {
     auto openAI = _new<OpenAIMock>();
     auto diaryDir = makeDiaryDir("entry_grep_diary");
@@ -280,14 +286,22 @@ TEST(EntryGrepTest, FindsEntriesDigestsAndPages) {
 
     EXPECT_TRUE(result.contains("notes_matched=\"3\"")) << "result = " << result;
     // the digest stands above the entry it cites: its source counts as an inbound link of the digest
-    EXPECT_TRUE(result.contains("digest id=digest-L1-0001 level=1 links=1 | Белка ночью глядела в окно."))
+    ASSERT_NE(result.find("## [[digest-L1-0001 Неделя]]"), AString::NPOS) << "result = " << result;
+    ASSERT_NE(result.find("## [[1000]]"), AString::NPOS) << "result = " << result;
+    ASSERT_NE(result.find("## [[Белка]]"), AString::NPOS) << "result = " << result;
+    EXPECT_LT(result.find("## [[digest-L1-0001 Неделя]]"), result.find("## [[1000]]")) << "result = " << result;
+    EXPECT_TRUE(result.contains("**Белка** ночью глядела в окно.")) << "result = " << result;
+    EXPECT_TRUE(result.contains("**Белка** утром вышла в парк.")) << "result = " << result;
+    // no numbering, no links=, no kind label, no level in the model's sight
+    EXPECT_FALSE(result.contains("links=")) << "result = " << result;
+    EXPECT_FALSE(result.contains("digest id=")) << "result = " << result;
+    EXPECT_FALSE(result.contains("entry id=")) << "result = " << result;
+    EXPECT_FALSE(result.contains("level=")) << "result = " << result;
+    EXPECT_EQ(countOccurrences(result, "\n["), 0) << "result = " << result;
+    // the footer: one line, the tool per name shape
+    EXPECT_TRUE(result.contains("open the name in [[]] with #page_read (a page), #digest_read (the name starts with "
+                                "digest-L) or #entry_read (the name starts with a date)"))
         << "result = " << result;
-    EXPECT_TRUE(result.contains("entry id=1000 links=1 | Белка утром вышла в парк.")) << "result = " << result;
-    EXPECT_TRUE(result.contains("page title=Белка links=0 | Белка")) << "result = " << result;
-    // the footer names the tool for every kind among the hits
-    EXPECT_TRUE(result.contains("pages with #page_read")) << "result = " << result;
-    EXPECT_TRUE(result.contains("digests with #digest_read")) << "result = " << result;
-    EXPECT_TRUE(result.contains("entries with #entry_read")) << "result = " << result;
 }
 
 TEST(EntryGrepTest, PageWithMoreInboundLinksRanksAbove) {
@@ -310,13 +324,11 @@ TEST(EntryGrepTest, PageWithMoreInboundLinksRanksAbove) {
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"pattern", "парк"} })));
 
     EXPECT_TRUE(result.contains("notes_matched=\"2\"")) << "result = " << result;
-    EXPECT_TRUE(result.contains("page title=Белка links=2")) << "result = " << result;
-    EXPECT_TRUE(result.contains("page title=Хорёк links=1")) << "result = " << result;
-    EXPECT_LT(result.find("page title=Белка"), result.find("page title=Хорёк")) << "result = " << result;
-    // the footer names the tool for the kinds present, no more
-    EXPECT_TRUE(result.contains("pages with #page_read")) << "result = " << result;
-    EXPECT_FALSE(result.contains("#digest_read")) << "result = " << result;
-    EXPECT_FALSE(result.contains("#entry_read")) << "result = " << result;
+    ASSERT_NE(result.find("## [[Белка]]"), AString::NPOS) << "result = " << result;
+    ASSERT_NE(result.find("## [[Хорёк]]"), AString::NPOS) << "result = " << result;
+    EXPECT_LT(result.find("## [[Белка]]"), result.find("## [[Хорёк]]")) << "result = " << result;
+    EXPECT_TRUE(result.contains("Белка в **парк**е.")) << "result = " << result;
+    EXPECT_TRUE(result.contains("Хорёк в **парк**е.")) << "result = " << result;
 }
 
 TEST(EntryGrepTest, DigestRanksAboveTheEntryItCites) {
@@ -335,13 +347,15 @@ TEST(EntryGrepTest, DigestRanksAboveTheEntryItCites) {
     auto tool = tools::entryGrep(diary);
     OpenAITools tools {};
 
-    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"pattern", "белка"} })));
+    const AJson args = AJson::Object { {"pattern", "белка"} };
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, args)));
 
     EXPECT_TRUE(result.contains("notes_matched=\"2\"")) << "result = " << result;
     // the digest is linked by both of its sources (2 links), the cited entry only by the digest (1 link)
-    EXPECT_TRUE(result.contains("digest id=digest-L1-0001 level=1 links=2")) << "result = " << result;
-    EXPECT_TRUE(result.contains("entry id=1700000001 links=1")) << "result = " << result;
-    EXPECT_LT(result.find("digest id=digest-L1-0001"), result.find("entry id=1700000001")) << "result = " << result;
+    ASSERT_NE(result.find("## [[digest-L1-0001 Сводка]]"), AString::NPOS) << "result = " << result;
+    ASSERT_NE(result.find("## [[1700000001]]"), AString::NPOS) << "result = " << result;
+    EXPECT_LT(result.find("## [[digest-L1-0001 Сводка]]"), result.find("## [[1700000001]]")) << "result = " << result;
+    EXPECT_TRUE(result.contains("**Белка** была довольна.")) << "result = " << result;
     EXPECT_FALSE(result.contains("1700000002")) << "result = " << result;
 }
 
@@ -368,15 +382,15 @@ TEST(EntryGrepTest, DigestWithMoreSourcesRanksAbove) {
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, args)));
 
     // the digest linked by more notes stands higher; the level carries no special rule
-    EXPECT_TRUE(result.contains("digest id=digest-L1-0001 level=1 links=3")) << "result = " << result;
-    EXPECT_TRUE(result.contains("digest id=digest-L1-0002 level=1 links=1")) << "result = " << result;
+    ASSERT_NE(result.find("## [[digest-L1-0001 Большая сводка]]"), AString::NPOS) << "result = " << result;
+    ASSERT_NE(result.find("## [[digest-L1-0002 Малая сводка]]"), AString::NPOS) << "result = " << result;
     EXPECT_LT(result.find("digest-L1-0001"), result.find("digest-L1-0002")) << "result = " << result;
+    EXPECT_TRUE(result.contains("**Белка** заметена снегом.")) << "result = " << result;
     EXPECT_TRUE(result.contains("notes_matched=\"2\"")) << "result = " << result;
 }
 
 TEST(EntryGrepTest, AnyOfMatchesAnyTerm) {
-    // Was AnyOfRanksByDistinctTermsMatched: the mode's meaning (a note matches when it contains at least one
-    // term) stands, the ranking is inbound links now, so with equal counts the tie-break (newest first) orders.
+    // any_of: a note matches when it contains at least one term; only the terms the note carries are bolded.
     auto openAI = _new<OpenAIMock>();
     Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
 
@@ -397,11 +411,11 @@ TEST(EntryGrepTest, AnyOfMatchesAnyTerm) {
 
     EXPECT_TRUE(result.contains("any_of=\"парк, GYM\" terms_total=\"2\"")) << "result = " << result;
     EXPECT_TRUE(result.contains("notes_matched=\"2\"")) << "result = " << result;
-    EXPECT_TRUE(result.contains("id=1000")) << "result = " << result;
-    EXPECT_TRUE(result.contains("id=2000")) << "result = " << result;
+    EXPECT_TRUE(result.contains("Были в **парк**е и в **gym** на следующей улице.")) << "result = " << result;
+    EXPECT_TRUE(result.contains("Были в **Парк**е.")) << "result = " << result;
     EXPECT_FALSE(result.contains("id=3000")) << "result = " << result;
     // neither entry is linked by anybody: the tie-break (newest first) orders
-    EXPECT_LT(result.find("id=2000"), result.find("id=1000")) << "result = " << result;
+    EXPECT_LT(result.find("## [[2000]]"), result.find("## [[1000]]")) << "result = " << result;
 }
 
 TEST(EntryGrepTest, AnyOfTieBreaksNewestFirst) {
@@ -424,7 +438,7 @@ TEST(EntryGrepTest, AnyOfTieBreaksNewestFirst) {
 
     EXPECT_TRUE(result.contains("notes_matched=\"2\"")) << "result = " << result;
     // both entries matched a single term; the larger id (newer) goes first.
-    EXPECT_LT(result.find("id=2000"), result.find("id=1000")) << "result = " << result;
+    EXPECT_LT(result.find("## [[2000]]"), result.find("## [[1000]]")) << "result = " << result;
 }
 
 TEST(EntryGrepTest, AnyOfCombinedWithPattern) {
@@ -448,7 +462,7 @@ TEST(EntryGrepTest, AnyOfCombinedWithPattern) {
                                                                           })));
 
     EXPECT_TRUE(result.contains("notes_matched=\"1\"")) << "result = " << result;
-    EXPECT_TRUE(result.contains("entry id=1000")) << "result = " << result;
+    EXPECT_TRUE(result.contains("Были в **парк**е у **рек**и.")) << "result = " << result;
     EXPECT_FALSE(result.contains("id=2000")) << "result = " << result;
     EXPECT_FALSE(result.contains("id=3000")) << "result = " << result;
 }
@@ -474,7 +488,7 @@ TEST(EntryGrepTest, EmptyAnyOfFallsBackToSinglePattern) {
     EXPECT_TRUE(result.contains("pattern=\"ПАРК\"")) << "result = " << result;
     EXPECT_FALSE(result.contains("any_of=")) << "result = " << result;
     EXPECT_TRUE(result.contains("notes_matched=\"1\"")) << "result = " << result;
-    EXPECT_TRUE(result.contains("entry id=1000")) << "result = " << result;
+    EXPECT_TRUE(result.contains("Мы пошли в **парк**. **Парк** был пуст.")) << "result = " << result;
 }
 
 TEST(EntryGrepTest, RejectsShortAnyOfTerm) {
@@ -553,11 +567,118 @@ TEST(EntryGrepTest, SnippetIsTheLineWithTheMostTerms) {
                                                                             {"max_results", AJson()},
                                                                           })));
 
-    // the entry whose second line holds both terms shows that line, not the first one with the common term only
-    EXPECT_TRUE(result.contains("А Белка сидела в том же парке и ждала хозяина.")) << "result = " << result;
+    // the entry whose second line holds both terms shows that line, with both words in bold
+    EXPECT_TRUE(result.contains("А **Белк**а сидела в том же **парк**е и ждала хозяина.")) << "result = " << result;
     EXPECT_FALSE(result.contains("Мы гуляли в парке до темноты.")) << "result = " << result;
     // a tie (one term per line) keeps the earliest such line
-    EXPECT_TRUE(result.contains("Про парк заметка.")) << "result = " << result;
+    EXPECT_TRUE(result.contains("Про **парк** заметка.")) << "result = " << result;
+}
+
+// A term that stands inside `[[target]]` bolds the whole link: the model opens what it sees.
+TEST(EntryGrepTest, LinkWrappedTermBoldedWhole) {
+    auto openAI = _new<OpenAIMock>();
+    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+
+    saveEntry(diary, "1000", "Соседка рассказала мне про [[Лиса]].");
+
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+
+    auto tool = tools::entryGrep(diary);
+    OpenAITools tools {};
+
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"pattern", "лиса"} })));
+
+    EXPECT_TRUE(result.contains("Соседка рассказала мне про **[[Лиса]]**.")) << "result = " << result;
+    EXPECT_FALSE(result.contains("**Лиса**")) << "result = " << result;
+}
+
+// A term inside the visible alias of `[[target|alias]]` bolds the alias only.
+TEST(EntryGrepTest, AliasLinkBoldedAlias) {
+    auto openAI = _new<OpenAIMock>();
+    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+
+    saveEntry(diary, "1000", "Пришёл [[Лиса|лисичка]] с тортом.");
+
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+
+    auto tool = tools::entryGrep(diary);
+    OpenAITools tools {};
+
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"pattern", "лисичка"} })));
+
+    EXPECT_TRUE(result.contains("Пришёл [[Лиса|**лисичка**]] с тортом.")) << "result = " << result;
+    EXPECT_FALSE(result.contains("**[[Alex2772")) << "result = " << result;
+}
+
+// An occurrence inside a longer plain word is bolded in place.
+TEST(EntryGrepTest, TermInsideLongerWordBoldedInPlace) {
+    auto openAI = _new<OpenAIMock>();
+    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+
+    saveEntry(diary, "1000", "Мы ходили на парковку.");
+
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+
+    auto tool = tools::entryGrep(diary);
+    OpenAITools tools {};
+
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"pattern", "парк"} })));
+
+    EXPECT_TRUE(result.contains("Мы ходили на **парк**овку.")) << "result = " << result;
+}
+
+// Every occurrence of the term is bolded, not only the first one.
+TEST(EntryGrepTest, SeveralOccurrencesBolded) {
+    auto openAI = _new<OpenAIMock>();
+    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+
+    saveEntry(diary, "1000", "Парк открыт. В парке пусто.");
+
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+
+    auto tool = tools::entryGrep(diary);
+    OpenAITools tools {};
+
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"pattern", "парк"} })));
+
+    EXPECT_TRUE(result.contains("**Парк** открыт. В **парк**е пусто.")) << "result = " << result;
+}
+
+// A long line in a multi-term query is cut around the rarest term (the one the fewest matched notes carry), and
+// the common term left behind the cut stays out of the passage.
+TEST(EntryGrepTest, LongLineCutAroundRarestTerm) {
+    auto openAI = _new<OpenAIMock>();
+    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+
+    AString filler;
+    for (int i = 0; i < 40; ++i) {
+        filler += "токен{} "_format(i);
+    }
+    saveEntry(diary, "1000", "Парк гудел. " + filler + "Белка сидела на ветке.");
+    saveEntry(diary, "1100", "Парк и хорёк рядом.");
+
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+
+    auto tool = tools::entryGrep(diary);
+    OpenAITools tools {};
+
+    // "парк" is required and carried by both matched notes; "белк" by one, "хорёк" by the other: the rarest term
+    // of the hit is "белк", so the window centres on it and cuts the "парк" head away
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
+                                                                            {"pattern", AJson()},
+                                                                            {"all_of", AJson::Array { "парк" }},
+                                                                            {"any_of", AJson::Array { "белк", "хорёк" }},
+                                                                            {"max_results", AJson()},
+                                                                          })));
+
+    ASSERT_NE(result.find("## [[1000]]"), AString::NPOS) << "result = " << result;
+    EXPECT_TRUE(result.contains("**Белк**а сидела на ветке.")) << "result = " << result;
+    EXPECT_TRUE(result.contains("…")) << "result = " << result;
+    EXPECT_FALSE(result.contains("Парк гудел.")) << "result = " << result;
+    EXPECT_FALSE(result.contains("токен0")) << "result = " << result;
+    // the other hit shows its short line with its own terms bolded
+    EXPECT_TRUE(result.contains("**Парк** и **хорёк** рядом.")) << "result = " << result;
+    EXPECT_TRUE(result.contains("notes_matched=\"2\"")) << "result = " << result;
 }
 
 // The snippet survives markup: a matching line may be a [[link]] line, and the query's terms may stand
