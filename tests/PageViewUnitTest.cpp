@@ -93,6 +93,21 @@ TEST(PageViewUnit, ProseDigestIsSplitIntoSentences) {
     EXPECT_EQ(body.find("Лиса любит кошек. Лиса"), AString::NPOS);   // split, not one blob
 }
 
+// The text after the last sentence-ending punctuation is a unit of its own. The line is longer than the
+// small-string limit on purpose: a view into the temporary AString the sentence was trimmed from would surface
+// as foreign bytes instead of the words.
+TEST(PageViewUnit, ProseTailWithoutFinalDotIsAUnitOfItsOwn) {
+    page_view::Digests digests;
+    digests.digests << digest(
+        4,
+        "digest-L4-0003 Верх",
+        "Лиса рисует акварелью. Лиса по вечерам смотрит на город из окна");
+
+    const auto body = page_view::build(subject("Лиса"), {}, digests);
+
+    EXPECT_NE(body.find("- Лиса по вечерам смотрит на город из окна"), AString::NPOS) << "body = " << body;
+}
+
 TEST(PageViewUnit, AliasNamesTheSubject) {
     // the unit names only the alias FoxRunner: it belongs to the subject all the same
     page_view::Digests digests;
