@@ -928,8 +928,8 @@ AFuture<PassResult> runPass(PassOptions options, Diary& diary) {
         AStringVector aliases;
         for (const auto& spelling : group.spellings) {
             const auto spellingFold = foldSpelling(spelling);
-            const bool claimedByOtherGroup = spellingFold != folded &&
-                                             (folds.contains(spellingFold) || state.names.contains(spellingFold));
+            const bool claimedByOtherGroup =
+                spellingFold != folded && (folds.contains(spellingFold) || state.names.contains(spellingFold));
             if (spellingFold == titleFold || codepointLength(spelling) < MIN_ALIAS_CODEPOINTS || claimedByOtherGroup) {
                 continue;   // the title itself, too short, claimed by another page, or another group's name
             }
@@ -1152,8 +1152,7 @@ AFuture<RefreshResult> refreshPages(RefreshOptions options, Diary& diary) {
         // no record behind (a phantom record a previous refresh minted made the page hand-made forever)
         const auto recordIt = state.pages.find(folded);
         const bool handMade = recordIt == state.pages.end() || recordIt->second.ownedBodyFp.empty();
-        const bool handEdited =
-            !handMade && fingerprintHex(fnv1a(onDisk.note.bytes())) != recordIt->second.ownedBodyFp;
+        const bool handEdited = !handMade && fingerprintHex(fnv1a(onDisk.note.bytes())) != recordIt->second.ownedBodyFp;
         if ((handMade || handEdited) && !(options.force && named)) {
             maintenance_log::log(
                 session, "page.rebuild", { .reason = handMade ? AString("hand-made") : AString("hand-edited"), .title = page.title });
