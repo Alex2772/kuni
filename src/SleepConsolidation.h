@@ -81,7 +81,11 @@ AFuture<AString> sleep(SleepParams params, Consolidator consolidator);
  *
  * Lives here rather than in App: the proxy-only instance (no Telegram) consolidates by itself through the same
  * stages, and App contributes nothing Telegram-specific to them.
+ *
+ * The session is taken by value: this is a coroutine, and a reference parameter outlives no caller — the caller's
+ * temporary (or a caller's own frame that the coroutine reads across suspensions) may be gone by the first resume,
+ * and every later `session` read answers with dead stack bytes.
  */
-AFuture<Outcome> consolidateDiary(Diary& diary, _<IOpenAIChat> openAI, const maintenance_log::Session& session);
+AFuture<Outcome> consolidateDiary(Diary& diary, _<IOpenAIChat> openAI, maintenance_log::Session session);
 
 }   // namespace sleep_consolidation

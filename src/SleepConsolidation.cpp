@@ -76,11 +76,18 @@ AFuture<AString> sleep(SleepParams params, Consolidator consolidator) {
                                                                                               std::chrono::system_clock::now());
 }
 
-AFuture<Outcome> consolidateDiary(Diary& diary, _<IOpenAIChat> openAI, const maintenance_log::Session& session) {
+AFuture<Outcome> consolidateDiary(Diary& diary, _<IOpenAIChat> openAI, maintenance_log::Session session) {
     // Alex2772 (13 Dec 2026): the pyramid's diaryDir used to be the literal "data/diary" in App while the page
     // stages take diary().directory(). AppBase builds the diary at <workingDir>/diary with workingDir "data"
     // (App::App), so the two spellings are one and the same path - the directory comes from the diary now, to
     // keep the single source of the path and to let the tests run the night against a scratch diary.
+    // Alex2772 (14 Dec 2026): the session used to be a `const Session&` parameter. A coroutine parameter that is
+    // a reference dangles the way a reference member of a lambda does: the eager start copies nothing, and the
+    // caller's temporary (the tests passed `maintenance_log::Session { ... }` inline) dies before the first
+    // resume. Every post-suspension read of it - `.session = session` into BuildOptions, into RefreshOptions,
+    // the maintenance.error catch - then answers from dead stack bytes: GCC's frame layout happened to keep the
+    // temporary intact (all 664 tests passed), CI's Clang 22 read garbage that turned into std::bad_alloc, and
+    // the local Clang 22 crashed on the same copy. The session is owned by this frame now.
     const auto diaryDir = diary.directory();
     try {
         co_await page_lifecycle::runPass(
