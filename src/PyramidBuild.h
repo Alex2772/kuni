@@ -138,9 +138,17 @@ struct BuildResult {
 
     /**
      * @brief Entries skipped: no stored embedding in the sidecar store (the app embeds such an entry lazily; the
-     *       builder never embeds entries).
+     *       builder never embeds entries). An embedding could fix every one of them; an empty body could not —
+     *       those are counted in {@link entriesEmpty}.
      */
     int entriesSkipped = 0;
+
+    /**
+     * @brief Entries whose body is empty (a header-only note): the embedding store deliberately holds no record
+     *       for them, and no embedding could fix it — not a miss, counted separately from
+     *       {@link entriesSkipped}.
+     */
+    int entriesEmpty = 0;
 
     /**
      * @brief Digests written by this run.
@@ -285,7 +293,9 @@ AVector<AVector<std::size_t>> seedAndNearestClusters(const pyramid_cluster::Vect
  * The journal goes through {@link BuildOptions::session} (the sleep passes its session, so the pyramid events land
  * in it): `pyramid.plan`, per level `pyramid.level_done`, per digest `pyramid.digest`, and `pyramid.done` with
  * `stopped_by` = `complete` / `limit` / `aborted`. Entries without a stored embedding are counted
- * ({@link BuildResult::entriesSkipped}) and skipped, never embedded.
+ * ({@link BuildResult::entriesSkipped}) and skipped, never embedded; entries whose body is empty are counted in
+ * {@link BuildResult::entriesEmpty} — the store deliberately holds no record for them, and no embedding could
+ * fix that.
  */
 AFuture<BuildResult> buildIncremental(BuildOptions options, Diary& diary);
 

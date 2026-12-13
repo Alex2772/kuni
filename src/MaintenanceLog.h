@@ -28,13 +28,13 @@
  *
  * - `session.begin` {trigger}; `session.end` {seconds, outcome, error?} — `outcome` is one of `done`, `failed`,
  *   `aborted`, `limit`, `budget`;
- * - `pyramid.plan` {entries_used, entries_skipped, clusters} — level 1's plan; `pyramid.level_done` {level, built,
- *   failed, kept, digests}; `pyramid.digest` {level, id, outcome, reason?, attempts, links_retried, links_code,
- *   links_model, links_repaired, title_fallback, seconds} — one line per digest, `outcome` is `built` or `failed`
- *   (then `reason` tells `transport` — the endpoint gave no answer — from `format` — an answer came back and was
- *   rejected); `pyramid.done` {built, failed, failed_transport, failed_format, given_up, kept, levels,
- *   entries_used, entries_skipped, seconds, stopped_by} — `stopped_by` is one of `complete`, `limit`, `budget`,
- *   `aborted`;
+ * - `pyramid.plan` {entries_used, entries_skipped, entries_empty, clusters} — level 1's plan; `pyramid.level_done`
+ *   {level, built, failed, kept, digests}; `pyramid.digest` {level, id, outcome, reason?, attempts, links_retried,
+ *   links_code, links_model, links_repaired, title_fallback, seconds} — one line per digest, `outcome` is `built`
+ *   or `failed` (then `reason` tells `transport` — the endpoint gave no answer — from `format` — an answer came
+ *   back and was rejected); `pyramid.done` {built, failed, failed_transport, failed_format, given_up, kept, levels,
+ *   entries_used, entries_skipped, entries_empty, seconds, stopped_by} — `stopped_by` is one of `complete`,
+ *   `limit`, `budget`, `aborted`;
  * - `linkify.done` {applied, mode, scanned_entries, changed_entries, links_entries, scanned_pages, changed_pages,
  *   links_pages, seconds} — `mode` is `titles` or `titles+aliases`; a dry run is journaled too, with
  *   `applied: false`;
@@ -93,7 +93,16 @@ struct Fields {
     AOptional<int> digests;           ///< pyramid.level_done: digests the level holds after the run.
     AOptional<int> levels;            ///< pyramid.done: the level the run stopped on.
     AOptional<int> entriesUsed;       ///< entries that took part in level 1.
-    AOptional<int> entriesSkipped;    ///< entries without a stored embedding.
+
+    /**
+     * @brief pyramid.plan, pyramid.done: the entries that did not take part in level 1, by reason.
+     * @details
+     * `entries_skipped` — no stored embedding (an embedding could fix it: the app embeds such an entry lazily).
+     * `entries_empty` — an empty body: the store deliberately holds no record for it, and no embedding could fix
+     * that. Counted separately, so that "skipped" means only what an embedding could fix.
+     */
+    AOptional<int> entriesSkipped;    ///< entries without a stored embedding (an embedding could fix it).
+    AOptional<int> entriesEmpty;      ///< entries whose body is empty — no embedding could fix that.
     AOptional<int> clusters;          ///< pyramid.plan: level 1's cluster count.
     AOptional<int> entries;           ///< dump.saved: entries saved by the dump.
     AOptional<AString> title;         ///< page.written: the title of the page.

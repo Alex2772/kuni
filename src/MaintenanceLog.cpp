@@ -148,6 +148,7 @@ AJson Fields::toJson() const {
     put("levels", levels);
     put("entries_used", entriesUsed);
     put("entries_skipped", entriesSkipped);
+    put("entries_empty", entriesEmpty);
     put("clusters", clusters);
     put("entries", entries);
     put("title", title);

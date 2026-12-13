@@ -829,6 +829,31 @@ AVector<AJson> eventsOf(const AVector<AJson>& events, AStringView name) {
     return result;
 }
 
+// Entries whose body is empty (a header-only note: the migration cleaned the leaked tool-call markup away) have
+// no record in the embedding store by design, and no embedding could fix it: they are counted in entries_empty,
+// not in entries_skipped, so that "skipped" means only what an embedding could fix.
+TEST(PyramidBuildTest, EmptyBodiesAreCountedSeparatelyFromSkipped) {
+    MaintenanceJournalGuard guard("maintenance_log/pyramid_empty.jsonl");
+    Fixture f("pyramid_empty_diary");
+    f.saveEntries();
+    // one entry with a body but no sidecar (an embedding could fix it) and one header-only note (no record by
+    // design, Diary::embedMissing never embeds an empty body)
+    f.diary.save(Diary::EntryEx { .id = "1776310500", .freeformBody = "Запись без сайдкара" });
+    f.diary.save(Diary::EntryEx { .id = "1776310600", .freeformBody = "" });
+    f.diary.reload();
+
+    const auto result = f.runIncremental(pyramid::BuildOptions { .dryRun = true });
+
+    EXPECT_EQ(result.entriesSkipped, 1);
+    EXPECT_EQ(result.entriesEmpty, 1);
+    const auto events = journalEvents(guard);
+    ASSERT_FALSE(events.empty());
+    const auto plan = events.first();
+    EXPECT_EQ(plan["event"].asString(), "pyramid.plan");
+    EXPECT_EQ(plan["entries_skipped"].asLongInt(), 1);
+    EXPECT_EQ(plan["entries_empty"].asLongInt(), 1);
+}
+
 // The build journals its run through the session it was given: the level 1 plan, one pyramid.digest per digest,
 // one pyramid.level_done per level, and a pyramid.done whose counts match the BuildResult.
 TEST(PyramidBuildTest, JournalsPlanDigestsAndDone) {

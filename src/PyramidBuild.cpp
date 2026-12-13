@@ -1286,31 +1286,49 @@ struct EntryRow {
 };
 
 /**
- * @brief The entries with a stored sidecar embedding, in id order. The builder never embeds entries: the rest are
- *       counted in `skipped` (the app embeds them lazily).
+ * @brief What {@link loadEmbeddedEntries} found: the entries that can cluster tonight, and the two reasons the
+ *       rest are not among them.
  */
-AVector<EntryRow> loadEmbeddedEntries(Diary& diary, EmbeddingStore& store, int& skipped) {
-    AVector<EntryRow> entries;
+struct LoadedEntries {
+    AVector<EntryRow> entries;   ///< id order, oldest first.
+    int skipped = 0;   ///< no stored embedding, or a stale one: an embedding could fix it (the app embeds lazily).
+    int empty = 0;     ///< a header-only note: the store deliberately holds no record, and no embedding could.
+};
+
+/**
+ * @brief The entries with a stored sidecar embedding, in id order. The builder never embeds entries.
+ * @details
+ * A record that does not describe the note's current text (a hand edit since the vector was computed) is as good
+ * as absent: the builder never embeds entries, so the entry is skipped this run and re-embedded lazily by the
+ * first query. An empty body is not a skip of that kind: the store deliberately holds no record for it
+ * ({@link Diary::embedMissing} and {@link Diary::findEmbeddingsMissing} never embed an empty body), and no
+ * embedding could fix it — counted in `empty`, so that `skipped` means only what an embedding could fix.
+ */
+LoadedEntries loadEmbeddedEntries(Diary& diary, const EmbeddingStore& store) {
+    LoadedEntries result;
     for (const auto& entry : diary.list()) {
+        if (entry.freeformBody.empty()) {
+            ++result.empty;
+            continue;
+        }
         auto stored = store.load(entry.id);
-        // a record that does not describe the note's current text (a hand edit since the vector was computed) is
-        // as good as absent: the builder never embeds entries, so the entry is skipped this run and re-embedded
-        // lazily by the first query
         if (!stored || stored->wholeText.size() == 0 ||
             !EmbeddingStore::isCurrent(*stored,
                                        EmbeddingStore::fingerprint(Diary::embeddingInput(entry.freeformBody)),
                                        stored->inputFingerprint == 0
                                          ? util::modifiedAt(diary.directory() / (entry.fileStemOrId() + ".md"))
                                          : 0)) {
-            ++skipped;
+            ++result.skipped;
             continue;
         }
-        entries << EntryRow { .id = entry.id,
-                              .noteName = entry.fileStemOrId(),
-                              .body = AString(util::trimAscii(AStringView(entry.freeformBody))),
-                              .vector = std::move(stored->wholeText) };
+        result.entries << EntryRow {
+            .id = entry.id,
+            .noteName = entry.fileStemOrId(),
+            .body = AString(util::trimAscii(AStringView(entry.freeformBody))),
+            .vector = std::move(stored->wholeText)
+        };
     }
-    std::sort(entries.begin(), entries.end(), [](const EntryRow& a, const EntryRow& b) {
+    std::sort(result.entries.begin(), result.entries.end(), [](const EntryRow& a, const EntryRow& b) {
         if (Digests::isAllDigits(a.id) && Digests::isAllDigits(b.id)) {
             const auto left = AString(a.id).toLong().valueOr(0);
             const auto right = AString(b.id).toLong().valueOr(0);
@@ -1320,7 +1338,7 @@ AVector<EntryRow> loadEmbeddedEntries(Diary& diary, EmbeddingStore& store, int& 
         }
         return a.id < b.id;
     });
-    return entries;
+    return result;
 }
 
 /**
@@ -1710,9 +1728,10 @@ AFuture<BuildResult> buildIncremental(BuildOptions options, Diary& diary) {
     EmbeddingStore store(options.diaryDir / ".kuni" / "embeddings");
     const auto pages = diary.pages().list();
 
-    int skipped = 0;
-    auto entries = loadEmbeddedEntries(diary, store, skipped);
-    result.entriesSkipped = skipped;
+    const auto loaded = loadEmbeddedEntries(diary, store);
+    result.entriesSkipped = loaded.skipped;
+    result.entriesEmpty = loaded.empty;
+    auto entries = std::move(loaded.entries);
     auto noteNames = entryNoteNames(diary);
 
     auto resumed = scanResumedNotes(digestsDir);
@@ -1742,8 +1761,9 @@ AFuture<BuildResult> buildIncremental(BuildOptions options, Diary& diary) {
                          .failedState = failedState };
 
     ALogger::info(LOG_TAG)
-      << "incremental build: entries {} (skipped {} without a stored embedding); digests kept from previous runs: "
-        "{}; pages {}"_format(entries.size(), result.entriesSkipped, resumed.size(), pages.size());
+        << "incremental build: entries {} (skipped {} without a stored embedding, {} empty); digests kept from "
+           "previous runs: {}; pages {}"_format(
+               entries.size(), result.entriesSkipped, result.entriesEmpty, resumed.size(), pages.size());
 
     // -------- level 1: the entries no level-1 digest names as a source
     const auto coveredEntries = namedIds(diary, resumed, 1);
@@ -1796,10 +1816,14 @@ AFuture<BuildResult> buildIncremental(BuildOptions options, Diary& diary) {
         todo << ClusterTodo { .n = n++, .members = std::move(members), .givenUp = givenUp, .failKey = failKey };
     }
 
-    maintenance_log::log(session, "pyramid.plan", { .givenUp = result.givenUp,
-                                                    .entriesUsed = result.entriesUsed,
-                                                    .entriesSkipped = result.entriesSkipped,
-                                                    .clusters = static_cast<int>(clusters.size()) });
+    maintenance_log::log(
+        session,
+        "pyramid.plan",
+        { .givenUp = result.givenUp,
+          .entriesUsed = result.entriesUsed,
+          .entriesSkipped = result.entriesSkipped,
+          .entriesEmpty = result.entriesEmpty,
+          .clusters = static_cast<int>(clusters.size()) });
     ALogger::info(LOG_TAG) << "level 1: {} uncovered entries -> {} digests ({} given up)"_format(
       result.entriesUsed, clusters.size(), result.givenUp);
 
@@ -1868,20 +1892,21 @@ AFuture<BuildResult> buildIncremental(BuildOptions options, Diary& diary) {
             const auto stoppedBy = stoppedByOf();
             ALogger::info(LOG_TAG) << "STOP at level 1: {} built, {} failed ({})"_format(
               result.built, result.failed, stoppedBy);
-            maintenance_log::log(session, "pyramid.done",
-                                 { .built = result.built,
-                                   .failed = result.failed,
-                                   .failedTransport = result.failedTransport,
-                                   .failedFormat = result.failedFormat,
-                                   .givenUp = result.givenUp,
-                                   .kept = 0,
-                                   .levels = highestBuilt,
-                                   .entriesUsed = result.entriesUsed,
-                                   .entriesSkipped = result.entriesSkipped,
-                                   .stoppedBy = stoppedBy,
-                                   .seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() -
-                                                                            startedAt)
-                                                 .count() });
+            maintenance_log::log(
+                session,
+                "pyramid.done",
+                { .built = result.built,
+                  .failed = result.failed,
+                  .failedTransport = result.failedTransport,
+                  .failedFormat = result.failedFormat,
+                  .givenUp = result.givenUp,
+                  .kept = 0,
+                  .levels = highestBuilt,
+                  .entriesUsed = result.entriesUsed,
+                  .entriesSkipped = result.entriesSkipped,
+                  .entriesEmpty = result.entriesEmpty,
+                  .stoppedBy = stoppedBy,
+                  .seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - startedAt).count() });
             co_return result;
         }
     }
@@ -1995,18 +2020,21 @@ AFuture<BuildResult> buildIncremental(BuildOptions options, Diary& diary) {
     saveGiveUpState(run);
     const auto wallSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - startedAt).count();
     const auto stoppedBy = stoppedByOf();
-    maintenance_log::log(session, "pyramid.done",
-                         { .built = result.built,
-                           .failed = result.failed,
-                           .failedTransport = result.failedTransport,
-                           .failedFormat = result.failedFormat,
-                           .givenUp = result.givenUp,
-                           .kept = 0,
-                           .levels = result.levels,
-                           .entriesUsed = result.entriesUsed,
-                           .entriesSkipped = result.entriesSkipped,
-                           .stoppedBy = stoppedBy,
-                           .seconds = wallSeconds });
+    maintenance_log::log(
+        session,
+        "pyramid.done",
+        { .built = result.built,
+          .failed = result.failed,
+          .failedTransport = result.failedTransport,
+          .failedFormat = result.failedFormat,
+          .givenUp = result.givenUp,
+          .kept = 0,
+          .levels = result.levels,
+          .entriesUsed = result.entriesUsed,
+          .entriesSkipped = result.entriesSkipped,
+          .entriesEmpty = result.entriesEmpty,
+          .stoppedBy = stoppedBy,
+          .seconds = wallSeconds });
     ALogger::info(LOG_TAG) << "incremental build finished in {:.1f}s: {} built, {} failed ({})"_format(
       wallSeconds, result.built, result.failed, stoppedBy);
     co_return result;
@@ -2028,9 +2056,10 @@ AFuture<BuildResult> build(BuildOptions options, Diary& diary) {
     const auto pages = diary.pages().list();
 
     // the entries: only those with a stored embedding take part (the builder never embeds entries)
-    int skipped = 0;
-    auto entries = loadEmbeddedEntries(diary, store, skipped);
-    result.entriesSkipped = skipped;
+    const auto loaded = loadEmbeddedEntries(diary, store);
+    result.entriesSkipped = loaded.skipped;
+    result.entriesEmpty = loaded.empty;
+    auto entries = std::move(loaded.entries);
     result.entriesUsed = static_cast<int>(entries.size());
     // every entry of the vault is a name a digest can cite, not only the ones this run clustered
     auto noteNames = entryNoteNames(diary);
@@ -2056,9 +2085,8 @@ AFuture<BuildResult> build(BuildOptions options, Diary& diary) {
               .noteNames = noteNames,
               .allDigests = allDigests };
 
-    ALogger::info(LOG_TAG)
-      << "entries {} (skipped {} without a stored embedding); digests kept from previous runs: {}; pages {}"_format(
-        result.entriesUsed, result.entriesSkipped, resumed.size(), pages.size());
+    ALogger::info(LOG_TAG) << "entries {} (skipped {} without a stored embedding, {} empty); digests kept from previous runs: {}; pages {}"_format(
+        result.entriesUsed, result.entriesSkipped, result.entriesEmpty, resumed.size(), pages.size());
 
     if (options.dryRun) {
         // clustering only: higher levels need the digests' own embeddings, which only a real run produces
@@ -2070,9 +2098,13 @@ AFuture<BuildResult> build(BuildOptions options, Diary& diary) {
         result.levels = 1;
         ALogger::info(LOG_TAG) << "dry run, level 1: {} entries -> {} clusters | {}"_format(
           entries.size(), clusters.size(), pyramid_cluster::sizeReport(clusters));
-        maintenance_log::log(session, "pyramid.plan", { .entriesUsed = result.entriesUsed,
-                                                        .entriesSkipped = result.entriesSkipped,
-                                                        .clusters = static_cast<int>(clusters.size()) });
+        maintenance_log::log(
+            session,
+            "pyramid.plan",
+            { .entriesUsed = result.entriesUsed,
+              .entriesSkipped = result.entriesSkipped,
+              .entriesEmpty = result.entriesEmpty,
+              .clusters = static_cast<int>(clusters.size()) });
         co_return result;
     }
 
@@ -2106,9 +2138,13 @@ AFuture<BuildResult> build(BuildOptions options, Diary& diary) {
         ALogger::info(LOG_TAG) << "level {}: {} items -> {} clusters | {}"_format(
           level, items.size(), clusters.size(), pyramid_cluster::sizeReport(clusters));
         if (level == 1) {
-            maintenance_log::log(session, "pyramid.plan", { .entriesUsed = result.entriesUsed,
-                                                            .entriesSkipped = result.entriesSkipped,
-                                                            .clusters = static_cast<int>(clusters.size()) });
+            maintenance_log::log(
+                session,
+                "pyramid.plan",
+                { .entriesUsed = result.entriesUsed,
+                  .entriesSkipped = result.entriesSkipped,
+                  .entriesEmpty = result.entriesEmpty,
+                  .clusters = static_cast<int>(clusters.size()) });
         }
         int builtLevel = 0;
         int failedLevel = 0;
@@ -2278,17 +2314,20 @@ AFuture<BuildResult> build(BuildOptions options, Diary& diary) {
         }
         return "complete";
     }();
-    maintenance_log::log(session, "pyramid.done",
-                         { .built = result.built,
-                           .failed = result.failed,
-                           .failedTransport = result.failedTransport,
-                           .failedFormat = result.failedFormat,
-                           .kept = result.kept,
-                           .levels = result.levels,
-                           .entriesUsed = result.entriesUsed,
-                           .entriesSkipped = result.entriesSkipped,
-                           .stoppedBy = AString(stoppedBy),
-                           .seconds = wallSeconds });
+    maintenance_log::log(
+        session,
+        "pyramid.done",
+        { .built = result.built,
+          .failed = result.failed,
+          .failedTransport = result.failedTransport,
+          .failedFormat = result.failedFormat,
+          .kept = result.kept,
+          .levels = result.levels,
+          .entriesUsed = result.entriesUsed,
+          .entriesSkipped = result.entriesSkipped,
+          .entriesEmpty = result.entriesEmpty,
+          .stoppedBy = AString(stoppedBy),
+          .seconds = wallSeconds });
     ALogger::info(LOG_TAG) << "pyramid build finished in {:.1f}s: {} built, {} kept, {} failed"_format(
       wallSeconds, result.built, result.kept, result.failed);
     co_return result;
