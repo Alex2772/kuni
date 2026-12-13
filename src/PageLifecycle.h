@@ -66,6 +66,16 @@ constexpr std::size_t MIN_ALIAS_CODEPOINTS = 3;          ///< a shorter spelling
 constexpr std::size_t EXTRACT_BODY_CODEPOINTS = 4'000;   ///< the body cap of one entry in the extraction prompt.
 
 /**
+ * @brief The token cap of one entity-extraction request.
+ * @details
+ * Alex2772 (13 Dec 2026): 300 cut the real answers every night — eight ended with `finish_reason: length`, the
+ * pretty-printed JSON array torn mid-object after 9-20 entities were already printed, and the same prompt at
+ * temperature 0 returned the same bytes back. The cap is 700 now; whether it holds every real answer, the
+ * nightly run will show.
+ */
+constexpr int EXTRACTION_MAX_TOKENS = 700;
+
+/**
  * @brief One entity item the extraction returned: the name as the entry spells it and the other spellings of the
  *       same entity within this entry (the model's explicit claim, the only cross-spelling link the lifecycle
  *       accepts).
@@ -275,6 +285,13 @@ struct PassResult {
      *       pass before the entry was attempted. The given-up entries are scanned and are not counted here.
      */
     int entriesLeft = 0;
+
+    /**
+     * @brief Entries given up in this pass: {@link ENTRY_GIVE_UP_AFTER} failed passes each. Scanned, never
+     *       retried, their names never reach a page — the summary names the count, so `entriesLeft = 0` is never
+     *       read as "everything extracted" when entries were dropped.
+     */
+    int entriesGivenUp = 0;
 
     /**
      * @brief True when {@link MAX_CONSECUTIVE_FAILURES} (or `PassOptions::abortAfter`) failed requests in a row

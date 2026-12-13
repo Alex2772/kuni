@@ -1,8 +1,9 @@
 //
 // Tests for the page lifecycle (PageLifecycle): the nightly entity pass — three entries naming a person give a
 // page built by code from the digest pyramid, one or two give a candidate; the conservative folding never merges
-// two names; the harness never overwrites a page file; a poison entry is retried and given up without holding the
-// pass hostage; five failed requests stop it; grown pages and candidates are listed once in their windows; the
+// two names; the harness never overwrites a page file; a poison entry is given up without holding the pass
+// hostage (an unparsable answer is not retried; a transport failure is, once); five failed requests stop it;
+// grown pages and candidates are listed once in their windows; the
 // dump carries the list in its tail and journals what she made of it; the refresh rebuilds a harness-owned page
 // when the digests naming its subject change, keeping the file name and the frontmatter, and never touches a
 // hand-made or hand-edited page without --force; the state round-trips and survives a pass that throws; the
@@ -438,7 +439,8 @@ TEST(PageLifecycleUnit, NameMatchingPageAliasCountsForIt) {
     const auto result = f.pass();
 
     EXPECT_EQ(result.pagesCreated, 0);
-    EXPECT_EQ(result.requests, 3);   // extractions only: the name resolves to the page
+    EXPECT_EQ(result.requests, 6);   // extractions only (the unset handler fails them): three entries, a
+                                     // transport failure is retried once — no draft requests either way
     const auto state = f.state();
     EXPECT_TRUE(state.names.empty());
     EXPECT_TRUE(state.pending.empty());
@@ -480,15 +482,15 @@ TEST(PageLifecycleUnit, PoisonEntryIsRetriedAndGivenUp) {
     };
 
     const auto first = f.pass();
-    EXPECT_EQ(first.requests, 3);                   // the good entry + the poison entry's attempt and retry
+    EXPECT_EQ(first.requests, 2);                   // the good entry + the poison entry's single attempt
     ASSERT_EQ(f.state().entryFailures.size(), 1);   // one poison entry with one failed pass
     EXPECT_EQ(f.state().entryFailures.begin()->second, 1);
 
     // NOW is pinned: the same entry fails again on every pass, until the third one gives it up
     const auto second = f.pass();
-    EXPECT_EQ(second.requests, 2);
+    EXPECT_EQ(second.requests, 1);
     const auto third = f.pass();
-    EXPECT_EQ(third.requests, 2);
+    EXPECT_EQ(third.requests, 1);
     EXPECT_EQ(f.state().entryFailures.size(), 0);   // given up after three failed passes
     EXPECT_EQ(f.state().scanned.size(), 2);
 
@@ -501,15 +503,15 @@ TEST(PageLifecycleUnit, PoisonEntryReachesThreePassesBeforeGiveUp) {
     f.saveEntry(BASE + 0, "Незнакомец написал мне первым, странный разговор");
     f.onChat = [](const IOpenAIChat::Params&, const IOpenAIChat::Session&) -> AString { return "не json"; };
 
-    EXPECT_EQ(f.pass().requests, 2);
+    EXPECT_EQ(f.pass().requests, 1);
     ASSERT_EQ(f.state().entryFailures.size(), 1);
     EXPECT_EQ(f.state().entryFailures.begin()->second, 1);
     EXPECT_EQ(f.state().scanned.size(), 0);   // retried on a later pass
 
-    EXPECT_EQ(f.pass().requests, 2);
+    EXPECT_EQ(f.pass().requests, 1);
     EXPECT_EQ(f.state().entryFailures.begin()->second, 2);
 
-    EXPECT_EQ(f.pass().requests, 2);
+    EXPECT_EQ(f.pass().requests, 1);
     EXPECT_EQ(f.state().entryFailures.size(), 0);
     EXPECT_EQ(f.state().scanned.size(), 1);   // given up: the pass ends, the sleep is not held hostage
 }
@@ -527,13 +529,84 @@ TEST(PageLifecycleUnit, FiveFailedRequestsStopThePass) {
     const auto result = f.pass();
 
     EXPECT_TRUE(result.stoppedByFailures);
-    // one stream at a time: two attempts per entry; a transport failure is not retried in-flight, the third
-    // entry dies on its first attempt at the fifth failure in a row
-    EXPECT_EQ(result.requests, 5);
+    // one stream at a time: a gone endpoint costs two requests per entry (a transport failure is retried once),
+    // the guard stops the pass during the third entry
+    EXPECT_EQ(result.requests, 6);
     EXPECT_EQ(f.state().scanned.size(), 0);   // nothing was extracted; the rest waits for the next pass
     auto error = findEvent(guard.file, "maintenance.error");
     ASSERT_TRUE(error.hasValue());
     EXPECT_EQ((*error)["stage"].asString(), "pages.pass");
+}
+
+// The extraction answer must fit under the request cap: a pretty-printed answer of twenty entities does not fit
+// in 300 tokens, and the real entries cut at exactly 300 tokens (`finish_reason: length`) failed every night.
+TEST(PageLifecycleUnit, ExtractionRequestsCarryTheRaisedTokenCap) {
+    Fixture f("pages_lifecycle_token_cap_diary");
+    f.saveEntry(BASE + 0, "Лиса гуляла по парку");
+    AVector<int> caps;
+    f.onChat = [&](const IOpenAIChat::Params& params, const IOpenAIChat::Session&) -> AString {
+        caps << params.maxOutputTokens;
+        return R"([{"name": "Лиса"}])";
+    };
+
+    f.pass();
+
+    ASSERT_FALSE(caps.empty());
+    for (const auto cap : caps) {
+        EXPECT_EQ(cap, 700);
+    }
+}
+
+// A complete answer that does not parse is never asked again within the pass: the retry would send the same
+// prompt at temperature 0 and get the same bytes back.
+TEST(PageLifecycleUnit, UnparsableAnswerIsNotRetried) {
+    Fixture f("pages_lifecycle_no_parse_retry_diary");
+    f.saveEntry(BASE + 0, "Незнакомец написал мне первым, странный разговор");
+    f.onChat = [](const IOpenAIChat::Params&, const IOpenAIChat::Session&) -> AString { return "не json"; };
+
+    const auto result = f.pass();
+
+    EXPECT_EQ(result.requests, 1);
+    EXPECT_EQ(result.extractionFailures, 1);
+    ASSERT_EQ(f.state().entryFailures.size(), 1);   // the entry is remembered for the later passes
+    EXPECT_EQ(f.state().entryFailures.begin()->second, 1);
+}
+
+// A transport failure is the one case a retry can differ: no answer arrived at all, so the request goes out once
+// more before the entry is written off for this pass.
+TEST(PageLifecycleUnit, TransportFailureIsRetriedOnce) {
+    Fixture f("pages_lifecycle_transport_retry_diary");
+    f.saveEntry(BASE + 0, "Незнакомец написал мне первым, странный разговор");
+    f.onChat = [](const IOpenAIChat::Params&, const IOpenAIChat::Session&) -> AString {
+        throw AException("endpoint went away");
+    };
+
+    const auto result = f.pass();
+
+    EXPECT_EQ(result.requests, 2);
+    EXPECT_EQ(result.extractionFailures, 1);
+    EXPECT_EQ(result.entriesLeft, 1);               // the entry waits for the next pass
+    EXPECT_TRUE(f.state().entryFailures.empty());   // a dead endpoint is not the entry's poison
+}
+
+// The pass says how many entries it gave up ({@link ENTRY_GIVE_UP_AFTER} failed passes each): a supervisor must
+// never read `entries_left = 0` as "everything extracted" when entries were dropped.
+TEST(PageLifecycleUnit, GivenUpEntriesAreCountedInThePassSummary) {
+    MaintenanceJournalGuard guard("pages_lifecycle_given_up.jsonl");
+    Fixture f("pages_lifecycle_given_up_diary");
+    f.saveEntry(BASE + 0, "Незнакомец написал мне первым, странный разговор");
+    f.onChat = [](const IOpenAIChat::Params&, const IOpenAIChat::Session&) -> AString { return "не json"; };
+
+    f.pass();
+    f.pass();
+    const auto third = f.pass();   // the third failed pass gives the entry up
+
+    const auto passes = eventsOf(guard.file, "pages.pass");
+    ASSERT_EQ(passes.size(), 3);
+    EXPECT_EQ(passes[2]["entries_left"].asInt(), 0);   // nothing waits: the entry was dropped, not extracted
+    EXPECT_EQ(passes[2]["entries_given_up"].asInt(), 1);
+    EXPECT_EQ(third.entriesLeft, 0);
+    EXPECT_EQ(third.entriesGivenUp, 1);   // the pass summary says so too
 }
 
 // ---------------------------------------------------------------- grown pages
@@ -806,7 +879,7 @@ TEST(PageLifecycleUnit, PassReportsExtractionFailures) {
         return R"([{"name": "Лиса"}])";
     };
     const auto result = f.pass();
-    EXPECT_EQ(result.requests, 3);
+    EXPECT_EQ(result.requests, 4);   // the failed entry costs two requests: a transport failure is retried once
     EXPECT_EQ(result.extractionFailures, 1);
     EXPECT_EQ(result.entriesLeft, 1);   // the failed entry waits for the next pass
     EXPECT_FALSE(result.stoppedByFailures);   // one failure does not stop the pass: the outcome stays done

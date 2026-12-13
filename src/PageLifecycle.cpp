@@ -761,7 +761,9 @@ AFuture<PassResult> runPass(PassOptions options, Diary& diary) {
         while (batch.size() < streams && next < todo.size() && !guardTriggered()) {
             const auto* row = todo[next];
             batch << InFlight {
-                .future = chatOnce(options, prompts().entityExtract, extractPrompt(*row), 300), .row = row, .prompt = extractPrompt(*row)
+                .future = chatOnce(options, prompts().entityExtract, extractPrompt(*row), EXTRACTION_MAX_TOKENS),
+                .row = row,
+                .prompt = extractPrompt(*row)
             };
             ++next;
         }
@@ -770,27 +772,30 @@ AFuture<PassResult> runPass(PassOptions options, Diary& diary) {
             ++result.requests;
             if (answer.failed) {
                 ++consecutiveFailures;
-                failedExtractions << flight.row->noteName;
-                continue;
-            }
-            auto items = parseEntities(answer.content);
-            if (!items) {
-                // one retry of an unparsable answer; a request failure of the retry counts as any other
-                auto retry = co_await chatOnce(options, prompts().entityExtract, flight.prompt, 300);
+                // transport failure: no answer arrived, so the repeated request can differ — the one case a
+                // failed extraction is retried. A complete answer that does not parse is never asked again: the
+                // same prompt at temperature 0 returns the same bytes back (a real night paid two requests per
+                // entry cut at the old 300-token cap, every night, and could never succeed).
+                // Alex2772 (13 Dec 2026): the retry moved here from the unparsable branch, which gave it away
+                // for nothing.
+                auto retry = co_await chatOnce(options, prompts().entityExtract, flight.prompt, EXTRACTION_MAX_TOKENS);
                 ++result.requests;
                 if (retry.failed) {
                     ++consecutiveFailures;
                     failedExtractions << flight.row->noteName;
                     continue;
                 }
-                items = parseEntities(retry.content);
+                answer = std::move(retry);
             }
+            auto items = parseEntities(answer.content);
             if (!items) {
                 // a poison entry: remembered with a failure count and retried on a later pass, given up after
-                // ENTRY_GIVE_UP_AFTER failed passes — it must not keep the sleep from ending
+                // ENTRY_GIVE_UP_AFTER failed passes — it must not keep the sleep from ending. Not asked again
+                // within this pass: temperature 0 reproduces the answer byte for byte.
                 const auto failures = ++state.entryFailures[flight.row->noteName];
                 failedExtractions << flight.row->noteName;
                 if (failures >= ENTRY_GIVE_UP_AFTER) {
+                    ++result.entriesGivenUp;
                     ALogger::warn(LOG_TAG)
                         << "{}: extraction given up after {} failed passes"_format(flight.row->noteName, failures);
                     state.entryFailures.erase(flight.row->noteName);
@@ -1088,6 +1093,7 @@ AFuture<PassResult> runPass(PassOptions options, Diary& diary) {
         { .entriesScanned = result.entriesScanned,
           .extractionFailures = result.extractionFailures,
           .entriesLeft = result.entriesLeft,
+          .entriesGivenUp = result.entriesGivenUp,
           .createdTitles = result.createdTitles,
           .grownTitles = result.grownTitles,
           .candidatesTitles = result.candidatesTitles,

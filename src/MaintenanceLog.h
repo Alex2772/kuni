@@ -186,6 +186,13 @@ struct Fields {
     AOptional<int> entriesLeft;
 
     /**
+     * @brief pages.pass: entries given up in this pass (three failed passes each, `ENTRY_GIVE_UP_AFTER` in
+     *       PageLifecycle.h): scanned, never retried, their names never reach a page. So `entries_left = 0` is
+     *       never read as "everything extracted" when entries were dropped.
+     */
+    AOptional<int> entriesGivenUp;
+
+    /**
      * @brief pages.state_pruned: page records dropped on load because their key is no page's own title fold —
      *       a phantom a previous refresh minted by looking, or a record from an older shape of this code.
      */
