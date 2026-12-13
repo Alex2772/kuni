@@ -195,8 +195,9 @@ the model opens the link it sees, and the passage is the note's line that holds 
 in a long line, to a window around the rarest of them, with every occurrence of a query word in bold (`**так**`, a
 word inside `[[…]]` bolds the link, a word that is an alias bolds the alias) — so the snippet is the reason the note
 matched, as in a search engine; the footer explains by the name's shape which tool opens it. `entry_read`
-ends with a «часть дайджеста» line listing the digests that cite the entry, highest level first — computed from the
-digests listing on every read, never written into the entry. The reason is the same one sentence that governs the
+ends with a «часть дайджеста» line listing the digests that cite the entry, highest level first — answered from the
+digests listing's source map, the sources of every digest resolved once per listing and dropped with it (the same
+map the search ranking builds on), never written into the entry. The reason is the same one sentence that governs the
 page ordering: everything here works like an adult search engine — the more links, the higher a note stands in the
 results.
 
