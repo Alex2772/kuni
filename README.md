@@ -129,42 +129,52 @@ Two more kinds of notes live in the same vault, both written outside the diary e
   additionally gives up on indigestible clusters after three failed nights (`--retry-given-up` retries them
   once, see **Sleeping**).
 
-Pages have a lifecycle of their own, so they also grow while Kuni sleeps. Every night the entity pass reads the
-entries it has not seen yet (one diary-endpoint request per entry) and the model lists the named entities worth a
-page; code compares them with the existing pages by folded spelling — case- and whitespace-folded, never merged by
-similarity or containment («Пётр Смирнов» and «Пётр» stay two names): a miss costs a missing page, a false merge
-would put one person's facts on another's page. A name that three or more entries mention and that has no page gets
-one: the harness asks the diary model for a draft in Kuni's own voice, validates it in code (the title is the name
-the pass decided on, the aliases are only the spellings the entries themselves carried, the note is within length
-bounds and carries no header lines), then checks that the draft really is about its subject. Two checks, in this
-order: a mechanical one — whole-word counts, folded the way the app folds names, of the subject's own title and
-aliases against every other page's titles and aliases (another page's name outnumbering the subject's own, or
-occurring more than three times, rejects the draft; one- and two-letter names never count); and a model one — one
-request to the same diary LLM with `prompts/page_about_check`, the draft and the title in, `{"about": true|false}`
-out: the question is whether, not whom — true means the page is mainly about the subject of the title however the
-draft calls them (a role, a real name, a pronoun), false means mainly about somebody or something else, and an
-unparsable answer counts as a rejection. The judge is allowed to answer with words instead of the boolean: naming
-the subject (by any of its names) accepts, naming a different existing page rejects, and any other word — a role, a
-first name — is the judge describing whom the page is about and accepts. A rejected draft
-is not a page: the name goes to the candidates list of the next dump with its entries, so she writes the page
-herself, and the rejection is journaled (`page.draft_rejected` with the reason). A rejection never counts as a
-transport failure. A draft that passes the checks is linked against the existing pages and written — the harness
-writes a page
-only at creation and never overwrites a page file, so hand-edited pages stay safe without any flag. Names with one
-or two entries are not pages, and a page with ten or more linked entries newer than its file has grown: both are
-listed in the tail of the next dump (`prompts/page_lists.md`) and she decides there herself, by writing `Page:`
-pieces as usual. A name belongs to one page: a piece saved with an alias that folds onto another page's title, or
-onto an alias another page already carries, loses that alias — the first page to claim a name keeps it — and the
-dropped names are journaled (`dropped_aliases` on `page.written`). The whole of it is journaled (`pages.pass`,
-`pages.list_enqueued` / `list_delivered` / `list_acted`, `page.draft_rejected`)
-and held in one rebuildable cache, `data/diary/.kuni/pages_state.json`. The commands: `kuni pages-bootstrap`
-rebuilds the state from the diary without any model call (`--discover` additionally runs the extraction over all
-entries and creates the missing pages), and `kuni pages-pass` runs one nightly pass by hand.
+Pages have a lifecycle of their own, so they also grow while Kuni sleeps. A page the harness writes is the same
+summarisation as the pyramid layers, keyed by a name, and three rules hold. First, a page is a view built on the
+top layers of the pyramid: its body is a list of verbatim units — the bullets, or the sentences of a prose digest —
+of the level-4, level-3 and level-2 digests that name the subject (the title or an alias, whole words, folded the
+way the app folds names), level by level within a codepoint budget, each unit citing the digest it came from;
+`## Подробнее` lists the digests of the level below, or the entries naming the subject, then the pages named in the
+body, and the counts line closes the note. Second, no AI summarisation: the builder (`src/PageView.h`,
+`page_view::build`) is pure code — it reads the digests and the existing pages and returns the body, and no model
+writes a page. Third, only `pages/` is ever rewritten: the digests are read-only to this code — nothing in the
+builder, the nightly refresh or the commands creates, renames or edits a digest note, and the unit links use the
+digest's note name as it lies on disk.
 
-Prompts are data: a runtime where `prompts/page_about_check.md` already exists keeps the old text, and the old
-text asks whom the page is about instead of whether — it strangles page creation (a first-person draft often
-never names its subject, and a role answer was a rejection). Replace that file by hand with the seed from
-`src/prompts.cpp` (`reg(prompts.pageAboutCheck, "page_about_check", …)`); the hot reload picks it up.
+Every night the entity pass reads the entries it has not seen yet (one diary-endpoint request per entry) and the
+model lists the named entities worth a page; code compares them with the existing pages by folded spelling —
+case- and whitespace-folded, never merged by similarity or containment («Пётр Смирнов» and «Пётр» stay two names):
+a miss costs a missing page, a false merge would put one person's facts on another's page. A name that three or
+more entries mention and that has no page gets one, built by the builder from the pyramid — the page may end up
+with an empty body and only `## Подробнее` when the top layers never name the subject yet; that is a valid page.
+The harness owns the bodies it writes: the body's fingerprint and the fingerprint of the digest set that named the
+subject ride in the state, and after the pyramid step of the same sleep the refresh rebuilds every harness-owned
+page whose digest set changed — the file name and the frontmatter stay, only the body changes, so links that point
+at the page keep resolving. A page whose body no longer matches its fingerprint was edited by a hand and is never
+rebuilt automatically; a page without a record counts as hand-made. The refresh journals every decision
+(`page.rebuilt` with the body counts, `page.rebuild` with the skip reason: `hand-made`, `hand-edited`,
+`digest-set-unchanged`, `digest-set-changed`). The same refresh by hand is `kuni pages-rebuild`: a dry run by
+default, `--apply` writes, `--all` covers the harness-owned pages, `--title <t>` names pages (repeatable), and only
+together with `--force` do hand-made and hand-edited ones among them get rebuilt.
+
+Names with one or two entries are not pages, and a page with ten or more linked entries newer than its file has
+grown: both are listed in the tail of the next dump (`prompts/page_lists.md`) and she decides there herself, by
+writing `Page:` pieces as usual — her pieces carry the `## See also` rule of the diary_save prompt (a page she
+writes cites what it was drawn from). A name belongs to one page: a piece saved with an alias that folds onto
+another page's title, or onto an alias another page already carries, loses that alias — the first page to claim a
+name keeps it — and the dropped names are journaled (`dropped_aliases` on `page.written`). The whole of it is
+journaled (`pages.pass`, `pages.list_enqueued` / `list_delivered` / `list_acted`, `page.written`, `page.rebuilt`,
+`page.rebuild`) and held in one rebuildable cache, `data/diary/.kuni/pages_state.json`. The commands:
+`kuni pages-bootstrap` rebuilds the state from the diary without any model call (`--discover` additionally runs the
+extraction over all entries and creates the missing pages), `kuni pages-pass` runs one nightly pass by hand, and
+`kuni pages-rebuild` runs one refresh by hand.
+
+Prompts are data: a runtime keeps whatever text it already has. `prompts/page_draft.md` and
+`prompts/page_about_check.md` are obsolete — the draft path is gone, and nothing reads these files any more; they
+may be deleted from a runtime. The `diary_save` seed gained one rule (a page she writes in a dump ends with
+`## See also` citing what it was drawn from): a runtime where `prompts/diary_save.md` already exists keeps its old
+text — replace that file by hand with the seed from `src/prompts.cpp` (`DIARY_SAVE_SEED`) if the rule is wanted;
+the hot reload picks it up.
 
 The diary is a standalone thing: notes, links, pages. Its code does not know that Telegram exists — no message
 formats, no chat records, no conversations, nothing decided by the sign of a number. Ids are data: Kuni writes
