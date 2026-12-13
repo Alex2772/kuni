@@ -245,8 +245,15 @@ struct ProxyServerImpl : AObject, proxy_server::IProxyServer {
                             ALogger::err(LOG_TAG)
                                 << "open_stream failed: error=" << (int) handle.error << " response="
                                 << (handle.response ? handle.response->status : -1) << " url=" << url.full();
-                            res.status = httplib::BadRequest_400;
-                            return;
+                            // Alex2772 (13 Dec 2026): a refused or broken upstream is reported by an exception,
+                            // never by a normal return. Before the stream has started, the handler's catch
+                            // answers 400; inside the chunked provider (a follow-up tool-call round) the
+                            // provider's catch terminates the stream - where setting res.status is pointless and
+                            // a normal return would leave the provider iterating the exhausted generator of the
+                            // dead stream: the next begin() resumes a finished coroutine and kills the instance
+                            // (measured: SIGSEGV right after this log).
+                            throw AException("{}: upstream refused or dropped the stream (error {})"_format(
+                                url.full(), (int) handle.error));
                         }
 
                         lines = util::openai_streaming::lineByLine([this](char* dst, size_t size) {
