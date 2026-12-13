@@ -712,6 +712,7 @@ AFuture<PassResult> runPass(PassOptions options, Diary& diary) {
     };
     AVector<Extraction> extracted;
     int consecutiveFailures = 0;
+    ASet<AString> failedExtractions;   // note names that ended the pass without an extraction
     const auto abortAfter = options.abortAfter > 0 ? options.abortAfter : MAX_CONSECUTIVE_FAILURES;
     const auto guardTriggered = [&] { return consecutiveFailures >= abortAfter; };
 
@@ -744,6 +745,7 @@ AFuture<PassResult> runPass(PassOptions options, Diary& diary) {
             ++result.requests;
             if (answer.failed) {
                 ++consecutiveFailures;
+                failedExtractions << flight.row->noteName;
                 continue;
             }
             auto items = parseEntities(answer.content);
@@ -753,6 +755,7 @@ AFuture<PassResult> runPass(PassOptions options, Diary& diary) {
                 ++result.requests;
                 if (retry.failed) {
                     ++consecutiveFailures;
+                    failedExtractions << flight.row->noteName;
                     continue;
                 }
                 items = parseEntities(retry.content);
@@ -761,6 +764,7 @@ AFuture<PassResult> runPass(PassOptions options, Diary& diary) {
                 // a poison entry: remembered with a failure count and retried on a later pass, given up after
                 // ENTRY_GIVE_UP_AFTER failed passes — it must not keep the sleep from ending
                 const auto failures = ++state.entryFailures[flight.row->noteName];
+                failedExtractions << flight.row->noteName;
                 if (failures >= ENTRY_GIVE_UP_AFTER) {
                     ALogger::warn(LOG_TAG)
                         << "{}: extraction given up after {} failed passes"_format(flight.row->noteName, failures);
@@ -782,6 +786,11 @@ AFuture<PassResult> runPass(PassOptions options, Diary& diary) {
             { .stage = "pages.pass",
               .what = "{} requests failed in a row (--abort-after {})"_format(consecutiveFailures, abortAfter) });
     }
+
+    // -------- the extraction's bill: what failed this pass, so that a supervisor never reads `done` as
+    // "everything extracted". The entries left for the next pass are counted at the end, where the scanned set
+    // is complete.
+    result.extractionFailures = static_cast<int>(failedExtractions.size());
 
     // -------- resolution and accumulation: a spelling that folds onto a page (its title, an alias or the file
     // name) links the entry to it; otherwise it is an unmatched name, grouped by the folded spelling and nothing
@@ -1029,12 +1038,24 @@ AFuture<PassResult> runPass(PassOptions options, Diary& diary) {
         }
     }
 
+    // the entries left for the next pass: the extraction failed (transport or unparsable) or the failure guard
+    // stopped the pass before the entry was attempted; the given-up ones are scanned and are not left.
+    std::size_t left = 0;
+    for (const auto* row : todo) {
+        if (!state.scanned.contains(row->noteName)) {
+            ++left;
+        }
+    }
+    result.entriesLeft = static_cast<int>(left);
+
     saveState(options.diaryDir, state);
 
     maintenance_log::log(
         session,
         "pages.pass",
         { .entriesScanned = result.entriesScanned,
+          .extractionFailures = result.extractionFailures,
+          .entriesLeft = result.entriesLeft,
           .createdTitles = result.createdTitles,
           .grownTitles = result.grownTitles,
           .candidatesTitles = result.candidatesTitles,

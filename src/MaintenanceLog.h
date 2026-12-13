@@ -173,6 +173,18 @@ struct Fields {
     AOptional<int> waitedMinutes;     ///< sleep.extended (a later task).
     AOptional<int> entriesScanned;    ///< pages.pass (a later task).
 
+    /**
+     * @brief pages.pass: entries whose extraction failed this pass (a dead endpoint's request or an unparsable
+     *       answer). The pass's outcome stays `done`: the failed ones wait for the next pass.
+     */
+    AOptional<int> extractionFailures;
+
+    /**
+     * @brief pages.pass: entries left for the next pass — the extraction failed or the failure guard stopped the
+     *       pass before the entry was attempted; the given-up entries are scanned and are not counted.
+     */
+    AOptional<int> entriesLeft;
+
     // ---- title lists (the later page-list tasks)
     AOptional<AStringVector> createdTitles;
     AOptional<AStringVector> grownTitles;

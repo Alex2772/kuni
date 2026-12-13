@@ -602,6 +602,12 @@ static int pagesPassCmd(AStringVector args) {
             if (!result.createdTitles.empty()) {
                 std::cout << " ({})"_format(result.createdTitles.join(", "));
             }
+            // the outcome stays done: the failed extractions wait for the next pass, the supervisor reads how
+            // many here
+            if (result.extractionFailures > 0) {
+                std::cout << "; {} extraction(s) failed, {} entr{} left for the next pass"_format(
+                  result.extractionFailures, result.entriesLeft, result.entriesLeft == 1 ? "y" : "ies");
+            }
             std::cout << "\n";
             if (!result.grownTitles.empty()) {
                 std::cout << "grown: {}\n"_format(result.grownTitles.join(", "));

@@ -264,6 +264,19 @@ struct PassResult {
     AStringVector candidatesTitles;   ///< names enqueued as candidates (the list, not the whole pool).
 
     /**
+     * @brief Entries whose extraction failed this pass: a dead endpoint's request or an answer that never became
+     *       entities. They carry no extraction; the summary and the `pages.pass` event name the count so that a
+     *       supervisor never reads `done` as "everything extracted".
+     */
+    int extractionFailures = 0;
+
+    /**
+     * @brief Entries the pass leaves for the next one: the extraction failed or the failure guard stopped the
+     *       pass before the entry was attempted. The given-up entries are scanned and are not counted here.
+     */
+    int entriesLeft = 0;
+
+    /**
      * @brief True when {@link MAX_CONSECUTIVE_FAILURES} (or `PassOptions::abortAfter`) failed requests in a row
      *       stopped the pass; journaled as `maintenance.error`, the pyramid stage runs anyway.
      */

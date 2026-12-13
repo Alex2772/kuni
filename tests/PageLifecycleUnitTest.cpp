@@ -787,6 +787,36 @@ TEST(PageLifecycleUnit, SelfNamingPageStaysHarnessOwned) {
     EXPECT_EQ((*unchanged)["reason"].asString(), "digest-set-unchanged");
 }
 
+// The pass says how many extractions failed: a supervisor must not read `done` as "everything extracted" — the
+// failed entries carry no extraction and wait for the next pass (and are given up after three failed passes).
+TEST(PageLifecycleUnit, PassReportsExtractionFailures) {
+    MaintenanceJournalGuard guard("pages_lifecycle_extraction_failures.jsonl");
+    Fixture f("pages_lifecycle_extraction_failures_diary");
+    f.saveEntry(BASE + 0, "Лиса гуляла по парку номер ноль");
+    f.saveEntry(BASE + 100, "Лиса рисует акварелью");
+    f.saveEntry(BASE + 200, "Вечером снова гуляла Лиса, мы пили чай");
+    // the middle entry's extraction request fails; the other two answer. The prompt carries the body, and the
+    // body of this one entry names it (the note name does not: the save assigns the timestamped file name).
+    f.onChat = [&](const IOpenAIChat::Params& params, const IOpenAIChat::Session& messages) -> AString {
+        EXPECT_TRUE(isExtractionPrompt(params)) << "unexpected request: not an extraction";
+        if (messages.last().content.contains("рисует акварелью")) {
+            throw AException("endpoint gone");
+        }
+        return R"([{"name": "Лиса"}])";
+    };
+    const auto result = f.pass();
+    EXPECT_EQ(result.requests, 3);
+    EXPECT_EQ(result.extractionFailures, 1);
+    EXPECT_EQ(result.entriesLeft, 1);   // the failed entry waits for the next pass
+    EXPECT_FALSE(result.stoppedByFailures);   // one failure does not stop the pass: the outcome stays done
+    EXPECT_EQ(result.pagesCreated, 0);   // two extractions name Лиса twice: one entry short of a page
+
+    auto event = findEvent(guard.file, "pages.pass");
+    ASSERT_TRUE(event.hasValue());
+    EXPECT_EQ((*event)["extraction_failures"].asInt(), 1);
+    EXPECT_EQ((*event)["entries_left"].asInt(), 1);
+}
+
 TEST(PageLifecycleUnit, HarnessPageIsRebuiltWhenDigestsChange) {
     MaintenanceJournalGuard guard("pages_lifecycle_refresh.jsonl");
     Fixture f("pages_lifecycle_refresh_diary");
