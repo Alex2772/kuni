@@ -183,6 +183,7 @@ AJson Fields::toJson() const {
     put("entries_scanned", entriesScanned);
     put("extraction_failures", extractionFailures);
     put("entries_left", entriesLeft);
+    put("orphans_dropped", orphansDropped);
     putList("created_titles", createdTitles);
     putList("grown_titles", grownTitles);
     putList("candidates_titles", candidatesTitles);

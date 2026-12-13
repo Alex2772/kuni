@@ -384,6 +384,32 @@ AMap<AString, AString> pageFoldsOf(const AVector<Pages::Page>& pages) {
 }
 
 /**
+ * @brief Drops the page records filed under anything but the fold of a page's own title — the key every path
+ *       looks records up by — and returns how many were dropped.
+ * @details
+ * Alex2772 (13 Dec 2026): the creation filed records under the fold of the model-returned name, and a model name
+ * that folds differently from the most frequent spelling (the title) left the record unreachable — the refresh
+ * then minted an empty phantom by looking, an empty record counts as hand-made, and with `--apply` the phantom
+ * was saved. The state is a rebuildable cache: the orphans are dropped on load, and the journal says how many.
+ */
+int dropOrphanPageRecords(State& state, const AVector<Pages::Page>& pages) {
+    ASet<AString> titleFolds;
+    for (const auto& page : pages) {
+        titleFolds << foldSpelling(page.title);
+    }
+    int dropped = 0;
+    for (auto it = state.pages.begin(); it != state.pages.end();) {
+        if (!titleFolds.contains(it->first)) {
+            it = state.pages.erase(it);
+            ++dropped;
+        } else {
+            ++it;
+        }
+    }
+    return dropped;
+}
+
+/**
  * @brief Every `[[target]]` of a note, as written (without the display part and anchors).
  */
 AStringVector linkTargets(AStringView note) {
@@ -668,12 +694,11 @@ AFuture<PassResult> runPass(PassOptions options, Diary& diary) {
             ++it;
         }
     }
-    for (auto it = state.pages.begin(); it != state.pages.end();) {
-        if (!folds.contains(it->first)) {
-            it = state.pages.erase(it);
-        } else {
-            ++it;
-        }
+    // page records filed under anything but a page's own title fold are orphans: dropped on load, the journal
+    // says how many (the state is a rebuildable cache)
+    const auto orphans = dropOrphanPageRecords(state, pages);
+    if (orphans > 0) {
+        maintenance_log::log(session, "pages.state_pruned", { .orphansDropped = orphans });
     }
 
     // page records: a page the state does not know yet starts with its file mtime and a zero count; a file that
@@ -883,22 +908,29 @@ AFuture<PassResult> runPass(PassOptions options, Diary& diary) {
         if (created >= static_cast<int>(MAX_PAGES_PER_PASS)) {
             break;   // the rest wait for the next sleep
         }
+        // the record is filed under the fold of the page's own title — the key every other path (the growth
+        // counting, the refresh) looks records up by — which may differ from the group key: the model may name
+        // the entity with a spelling whose fold never becomes the title (a real run: a single capital letter
+        // foldCodepoint cannot lowercase, while the entries' most frequent spelling won the title).
+        const auto titleFold = foldSpelling(title);
         if (!state.names.contains(folded)) {
             continue;   // the group dissolved: a page created above claimed one of its spellings
         }
-        if (folds.contains(folded)) {
+        if (folds.contains(folded) || folds.contains(titleFold)) {
             state.names.erase(folded);
             continue;   // resolved while we were working (a page appeared)
         }
         const auto& group = state.names.at(folded);
 
         // aliases: the group's other spellings that are long enough, unclaimed and not contested by another
-        // unmatched group
+        // unmatched group — the model-given spelling among them, so it stays as data (the alias resolves it
+        // to this page from the next pass on)
         AStringVector aliases;
         for (const auto& spelling : group.spellings) {
             const auto spellingFold = foldSpelling(spelling);
-            if (spellingFold == folded || codepointLength(spelling) < MIN_ALIAS_CODEPOINTS ||
-                folds.contains(spellingFold) || state.names.contains(spellingFold)) {
+            const bool claimedByOtherGroup = spellingFold != folded &&
+                                             (folds.contains(spellingFold) || state.names.contains(spellingFold));
+            if (spellingFold == titleFold || codepointLength(spelling) < MIN_ALIAS_CODEPOINTS || claimedByOtherGroup) {
                 continue;   // the title itself, too short, claimed by another page, or another group's name
             }
             aliases << spelling;
@@ -925,10 +957,10 @@ AFuture<PassResult> runPass(PassOptions options, Diary& diary) {
             page.title, group.entries.size(), group.entries.size() == 1 ? "y" : "ies");
 
         // the new page claims its title and aliases: names that fold onto them resolve from now on. The
-        // ownership fingerprints ride along: this body was written by the harness (the nightly refresh may
-        // rebuild it when the digests naming the subject change), and the digest set it was built from is the
-        // rebuild trigger.
-        state.pages[folded] = State::Page {
+        // ownership record rides along, filed under the title's fold. The ownership fingerprints ride along
+        // too: this body was written by the harness (the nightly refresh may rebuild it when the digests
+        // naming the subject change), and the digest set it was built from is the rebuild trigger.
+        state.pages[titleFold] = State::Page {
             .title = page.title,
             .mtime = pageMtime(options.diaryDir, page),
             .newEntries = 0,
@@ -936,9 +968,9 @@ AFuture<PassResult> runPass(PassOptions options, Diary& diary) {
             .ownedBodyFp = ownedBodyFingerprint(options.diaryDir, page),
             .ownedDigestsFp = digestSetFingerprint(subject, sources.digests)
         };
-        folds.emplace(folded, folded);
+        folds.emplace(folded, titleFold);
         for (const auto& alias : page.aliases) {
-            folds.emplace(foldSpelling(alias), folded);
+            folds.emplace(foldSpelling(alias), titleFold);
         }
         state.names.erase(folded);
         dissolveResolvedNames(state, folds, page.title);
@@ -1074,6 +1106,14 @@ AFuture<RefreshResult> refreshPages(RefreshOptions options, Diary& diary) {
     auto state = readState(options.diaryDir);
     const auto pages = diary.pages().list();
 
+    // page records filed under anything but a page's own title fold are orphans (a phantom a previous refresh
+    // minted by looking, or a record from an older shape of this code): dropped on load, the journal says how
+    // many — the state is a rebuildable cache
+    const auto orphans = dropOrphanPageRecords(state, pages);
+    if (orphans > 0) {
+        maintenance_log::log(session, "pages.state_pruned", { .orphansDropped = orphans });
+    }
+
     // what the builder draws from: the whole pyramid and every entry, all read-only — nothing here writes into
     // the digests folder (Alex2772, 13 Dec 2026: the owner ruled digests are never rewritten; a rebuilt page
     // keeps its name, and its links follow the digests' note names as they are on disk)
@@ -1087,7 +1127,6 @@ AFuture<RefreshResult> refreshPages(RefreshOptions options, Diary& diary) {
 
     for (const auto& page : pages) {
         const auto folded = foldSpelling(page.title);
-        auto& record = state.pages[folded];
         const bool named = std::any_of(options.titles.begin(), options.titles.end(), [&](const AString& t) {
             if (foldSpelling(t) == folded) {
                 return true;
@@ -1109,13 +1148,18 @@ AFuture<RefreshResult> refreshPages(RefreshOptions options, Diary& diary) {
         }
         const auto onDisk = Pages::parseFile(
             file.filenameWithoutExtension(), AString::fromUtf8(AByteBuffer::fromStream(AFileInputStream(file))));
-        const bool handMade = record.ownedBodyFp.empty();
-        const bool handEdited = !handMade && fingerprintHex(fnv1a(onDisk.note.bytes())) != record.ownedBodyFp;
+        // the record is looked up, never minted by looking: a page without one counts as hand-made and leaves
+        // no record behind (a phantom record a previous refresh minted made the page hand-made forever)
+        const auto recordIt = state.pages.find(folded);
+        const bool handMade = recordIt == state.pages.end() || recordIt->second.ownedBodyFp.empty();
+        const bool handEdited =
+            !handMade && fingerprintHex(fnv1a(onDisk.note.bytes())) != recordIt->second.ownedBodyFp;
         if ((handMade || handEdited) && !(options.force && named)) {
             maintenance_log::log(
                 session, "page.rebuild", { .reason = handMade ? AString("hand-made") : AString("hand-edited"), .title = page.title });
             continue;
         }
+        auto& record = recordIt == state.pages.end() ? state.pages[folded] : recordIt->second;
 
         // the rebuild trigger: the set of digests naming the subject, as it stands now
         const page_view::Subject subject { .title = onDisk.title, .aliases = onDisk.aliases };

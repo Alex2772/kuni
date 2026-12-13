@@ -151,7 +151,10 @@ The harness owns the bodies it writes: the body's fingerprint and the fingerprin
 subject ride in the state, and after the pyramid step of the same sleep the refresh rebuilds every harness-owned
 page whose digest set changed — the file name and the frontmatter stay, only the body changes, so links that point
 at the page keep resolving. A page whose body no longer matches its fingerprint was edited by a hand and is never
-rebuilt automatically; a page without a record counts as hand-made. The refresh journals every decision
+rebuilt automatically; a page without a record counts as hand-made. Every record is filed under the fold of the
+page's own title — the key the growth counting and the refresh look records up by, however the model spelled the
+name in its answer — and a record under anything else is an orphan dropped on load (`pages.state_pruned` says how
+many); the refresh looks records up with `find` and never mints one. The refresh journals every decision
 (`page.rebuilt` with the body counts, `page.rebuild` with the skip reason: `hand-made`, `hand-edited`,
 `digest-set-unchanged`, `digest-set-changed`). The same refresh by hand is `kuni pages-rebuild`: a dry run by
 default, `--apply` writes, `--all` covers the harness-owned pages, `--title <t>` names pages (repeatable), and only

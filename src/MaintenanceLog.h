@@ -185,6 +185,12 @@ struct Fields {
      */
     AOptional<int> entriesLeft;
 
+    /**
+     * @brief pages.state_pruned: page records dropped on load because their key is no page's own title fold —
+     *       a phantom a previous refresh minted by looking, or a record from an older shape of this code.
+     */
+    AOptional<int> orphansDropped;
+
     // ---- title lists (the later page-list tasks)
     AOptional<AStringVector> createdTitles;
     AOptional<AStringVector> grownTitles;

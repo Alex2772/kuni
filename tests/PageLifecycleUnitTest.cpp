@@ -27,6 +27,7 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <functional>
 
 using namespace std::chrono_literals;
@@ -815,6 +816,123 @@ TEST(PageLifecycleUnit, PassReportsExtractionFailures) {
     ASSERT_TRUE(event.hasValue());
     EXPECT_EQ((*event)["extraction_failures"].asInt(), 1);
     EXPECT_EQ((*event)["entries_left"].asInt(), 1);
+}
+
+// The ownership record is filed under the fold of the page's own title — the key the growth counting and the
+// refresh look records up by — not under the fold of the model-returned name. The model may name the entity
+// with a fold-distinct short form whose more frequent also spelling wins the title; the model-given spelling
+// stays as data (the page's alias), and nothing is lost when the two folds differ.
+TEST(PageLifecycleUnit, RecordFiledUnderTheTitleFold) {
+    MaintenanceJournalGuard guard("pages_lifecycle_title_fold.jsonl");
+    Fixture f("pages_lifecycle_title_fold_diary");
+    f.saveEntry(BASE + 0, "Лиса гуляла по парку номер ноль");
+    f.saveEntry(BASE + 100, "Лиса рисует акварелью");
+    f.saveEntry(BASE + 200, "Вечером снова гуляла Лиса, мы пили чай");
+    // the model names the entity «Киса» every time and offers «Лиса» twice per answer: the most frequent
+    // spelling — the title — folds differently from the model-given name
+    f.onChat = [](const IOpenAIChat::Params&, const IOpenAIChat::Session&) -> AString {
+        return R"([{"name": "Киса", "also": ["Лиса", "Лиса"]}])";
+    };
+    f.pass();
+
+    // the page is the winning spelling, and the record is filed under the title's fold
+    const auto pages = f.state().pages;
+    ASSERT_EQ(pages.size(), 1);
+    EXPECT_TRUE(pages.contains("лиса")) << "the record must sit under the title's fold";
+    EXPECT_FALSE(pages.contains("киса")) << "not under the model-given name's fold";
+    EXPECT_EQ(pages.at("лиса").title, "Лиса");
+    EXPECT_FALSE(pages.at("лиса").ownedBodyFp.empty());
+    // the model-given spelling stays as data: the page's alias
+    EXPECT_TRUE(f.diary.pages().list().front().aliases.contains("Киса"));
+
+    // growth counting finds the record under the title's fold: a newer entry that names her counts
+    f.saveEntry(BASE + 300, "Лиса снова гуляла, теперь с Белкой");
+    f.pass();
+    EXPECT_GT(f.state().pages.at("лиса").newEntries, 0);
+
+    // a refresh reports the page owned: the digest set changed, so the dry run would rebuild it
+    f.saveDigest("digest-L4-0001 Верх", "# Верх\n- Лиса — соседка сверху\n\n## Sources\n- [[2000000000]]\n");
+    const auto dry = f.refresh(page_lifecycle::RefreshOptions { .all = true });
+    EXPECT_EQ(dry.wouldRebuild, 1);
+    EXPECT_EQ(dry.rebuilt, 0);
+
+    // and the rebuild follows
+    const auto applied = f.refresh(page_lifecycle::RefreshOptions { .apply = true, .all = true });
+    EXPECT_EQ(applied.rebuilt, 1);
+}
+
+// A page without a record counts as hand-made — and the refresh never mints a record by looking: a refresh
+// with --apply over a hand-made page skips it and leaves no record behind (a phantom record a minted lookup
+// produced made a real page hand-made forever).
+TEST(PageLifecycleUnit, RefreshMintsNoRecordForHandMadePage) {
+    MaintenanceJournalGuard guard("pages_lifecycle_no_mint.jsonl");
+    Fixture f("pages_lifecycle_no_mint_diary");
+    f.saveEntry(BASE + 0, "Лиса гуляла по парку номер ноль");
+    f.saveEntry(BASE + 100, "Лиса рисует акварелью");
+    f.saveEntry(BASE + 200, "Вечером снова гуляла Лиса, мы пили чай");
+    f.onChat = namingByBody({ { "Лиса", "Лиса" } });
+    f.pass();
+    // a page the harness has not written: no record in the state
+    f.diary.pages().save(Pages::Page { .title = "Белка", .note = "Воровала корм с балкона." });
+    ASSERT_FALSE(f.state().pages.contains("белка"));
+
+    const auto result = f.refresh(page_lifecycle::RefreshOptions { .apply = true, .all = true });
+    EXPECT_EQ(result.rebuilt, 0);
+    // the hand-made skip is journaled for Белка (the digest-set-unchanged one is Лиса's)
+    const auto rebuilds = eventsOf(guard.file, "page.rebuild");
+    ASSERT_EQ(rebuilds.size(), 2);
+    const auto handMade = std::find_if(rebuilds.begin(), rebuilds.end(), [](const AJson& e) {
+        return e["reason"].asString() == "hand-made";
+    });
+    ASSERT_TRUE(handMade != rebuilds.end());
+    EXPECT_EQ((*handMade)["title"].asString(), "Белка");
+    // no record was minted by looking, in memory or in the state file on disk
+    EXPECT_FALSE(f.state().pages.contains("белка"));
+    EXPECT_FALSE(page_lifecycle::readState(f.diaryDir).pages.contains("белка"));
+}
+
+// Records whose key is no page's own title fold are orphans (the rehearsal vault carried one): dropped on
+// load, the journal says how many once.
+TEST(PageLifecycleUnit, OrphanRecordDroppedOnLoad) {
+    MaintenanceJournalGuard guard("pages_lifecycle_orphans.jsonl");
+    Fixture f("pages_lifecycle_orphans_diary");
+    f.saveEntry(BASE + 0, "Лиса гуляла по парку номер ноль");
+    f.saveEntry(BASE + 100, "Лиса рисует акварелью");
+    f.saveEntry(BASE + 200, "Вечером снова гуляла Лиса, мы пили чай");
+    f.onChat = namingByBody({ { "Лиса", "Лиса" } });
+    f.pass();
+    // the orphan: a record under a key that is no page's own title fold
+    auto state = f.state();
+    state.pages["сирота"] = page_lifecycle::State::Page { .title = "Сирота", .mtime = 1 };
+    page_lifecycle::saveState(f.diaryDir, state);
+    ASSERT_TRUE(f.state().pages.contains("сирота"));
+
+    const auto result = f.refresh(page_lifecycle::RefreshOptions { .apply = true, .all = true });
+    EXPECT_FALSE(f.state().pages.contains("сирота")) << "the orphan must be dropped on load";
+    auto pruned = findEvent(guard.file, "pages.state_pruned");
+    ASSERT_TRUE(pruned.hasValue());
+    EXPECT_EQ((*pruned)["orphans_dropped"].asInt(), 1);
+}
+
+// The real shape: the model named the entity with a single capital letter that foldCodepoint cannot lowercase
+// (outside A-Z and А-Я/Ё), and the entries' most frequent spelling — a handle — won the title. The record
+// still lands under the title's fold.
+TEST(PageLifecycleUnit, OneLetterNameOutsideTheFoldableRanges) {
+    Fixture f("pages_lifecycle_one_letter_diary");
+    f.saveEntry(BASE + 0, "FoxRunner гуляла по парку номер ноль");
+    f.saveEntry(BASE + 100, "FoxRunner рисует акварелью");
+    f.saveEntry(BASE + 200, "Вечером снова гуляла FoxRunner, мы пили чай");
+    f.onChat = [](const IOpenAIChat::Params&, const IOpenAIChat::Session&) -> AString {
+        return R"([{"name": "Ā", "also": ["FoxRunner", "FoxRunner"]}])";
+    };
+    f.pass();
+
+    const auto pages = f.state().pages;
+    ASSERT_EQ(pages.size(), 1);
+    EXPECT_TRUE(pages.contains("foxrunner")) << "the record must sit under the title's fold";
+    EXPECT_FALSE(pages.contains("Ā")) << "not under the model-given name's fold";
+    EXPECT_EQ(pages.at("foxrunner").title, "FoxRunner");
+    EXPECT_FALSE(pages.at("foxrunner").ownedBodyFp.empty());
 }
 
 TEST(PageLifecycleUnit, HarnessPageIsRebuiltWhenDigestsChange) {
