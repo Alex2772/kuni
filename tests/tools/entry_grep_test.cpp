@@ -191,7 +191,7 @@ TEST(EntryGrepTest, TermsOnOneLineAboveApart) {
     ASSERT_NE(result.find("## [[1100]]"), AString::NPOS) << "result = " << result;
     EXPECT_LT(result.find("## [[1000]]"), result.find("## [[1100]]")) << "result = " << result;
     // the snippet is the line the hit was ranked by: the co-line, not the note's first line
-    EXPECT_TRUE(result.contains("**Парк** и Белка встретились.")) << "result = " << result;
+    EXPECT_TRUE(result.contains("**Парк** и **Белк**а встретились.")) << "result = " << result;
 }
 
 // Authority helps only inside equal relevance: a note with far more links but plainly lower relevance stays below.
@@ -356,7 +356,7 @@ TEST(EntryGrepTest, AllOfRequiresEveryTerm) {
     EXPECT_TRUE(result.contains("## [[1000]]")) << "result = " << result;
     EXPECT_TRUE(result.contains("## [[digest-L1-0001 Неделя в парке]]")) << "result = " << result;
     EXPECT_TRUE(result.contains("## [[Белка]]")) << "result = " << result;
-    EXPECT_TRUE(result.contains("Белка кормит хорька в парке.")) << "result = " << result;
+    EXPECT_TRUE(result.contains("**Белк**а кормит хорька в **парк**е.")) << "result = " << result;
     EXPECT_FALSE(result.contains("id=2000")) << "result = " << result;
     EXPECT_FALSE(result.contains("id=3000")) << "result = " << result;
 }
@@ -423,8 +423,8 @@ TEST(EntryGrepTest, PageWithMoreInboundLinksRanksAbove) {
     ASSERT_NE(result.find("## [[Белка]]"), AString::NPOS) << "result = " << result;
     ASSERT_NE(result.find("## [[Хорёк]]"), AString::NPOS) << "result = " << result;
     EXPECT_LT(result.find("## [[Белка]]"), result.find("## [[Хорёк]]")) << "result = " << result;
-    EXPECT_TRUE(result.contains("Белка в парке.")) << "result = " << result;
-    EXPECT_TRUE(result.contains("Хорёк в парке.")) << "result = " << result;
+    EXPECT_TRUE(result.contains("Белка в **парк**е.")) << "result = " << result;
+    EXPECT_TRUE(result.contains("Хорёк в **парк**е.")) << "result = " << result;
 }
 
 // Relevance beats authority: the entry that carries the term twice stands above the digest that cites it, even
@@ -511,8 +511,8 @@ TEST(EntryGrepTest, AnyOfRanksByMatchedTerms) {
 
     EXPECT_TRUE(result.contains("any_of=\"парк, GYM\" terms_total=\"2\"")) << "result = " << result;
     EXPECT_TRUE(result.contains("notes_matched=\"2\"")) << "result = " << result;
-    EXPECT_TRUE(result.contains("Были в парке и в **gym** на следующей улице.")) << "result = " << result;
-    EXPECT_TRUE(result.contains("Были в Парке.")) << "result = " << result;
+    EXPECT_TRUE(result.contains("Были в **парк**е и в **gym** на следующей улице.")) << "result = " << result;
+    EXPECT_TRUE(result.contains("Были в **Парк**е.")) << "result = " << result;
     EXPECT_FALSE(result.contains("id=3000")) << "result = " << result;
     // the entry that matched both terms carries the higher relevance and stands above the one-term note
     EXPECT_LT(result.find("## [[1000]]"), result.find("## [[2000]]")) << "result = " << result;
@@ -562,7 +562,7 @@ TEST(EntryGrepTest, AnyOfCombinedWithPattern) {
                                                                           })));
 
     EXPECT_TRUE(result.contains("notes_matched=\"1\"")) << "result = " << result;
-    EXPECT_TRUE(result.contains("Были в парке у реки.")) << "result = " << result;
+    EXPECT_TRUE(result.contains("Были в **парк**е у **рек**и.")) << "result = " << result;
     EXPECT_FALSE(result.contains("id=2000")) << "result = " << result;
     EXPECT_FALSE(result.contains("id=3000")) << "result = " << result;
 }
@@ -657,7 +657,7 @@ TEST(EntryGrepTest, LongLineTwoTermsFarApartPrintedBoth) {
                                                                           })));
 
     ASSERT_NE(result.find("## [[1000]]"), AString::NPOS) << "result = " << result;
-    EXPECT_TRUE(result.contains("Белка у пруда.")) << "result = " << result;
+    EXPECT_TRUE(result.contains("**Белк**а у пруда.")) << "result = " << result;
     EXPECT_TRUE(result.contains("**Парк**")) << "result = " << result;
     EXPECT_TRUE(result.contains(" … ")) << "result = " << result;
 }
@@ -695,14 +695,14 @@ TEST(EntryGrepTest, FragmentBudgetCapsAtThreePerLine) {
     const auto section = AStringView(result).substr(start, end - start);
     // уса anchors the first fragment (the rarest), белка and парк take the two remaining ones, ежи stays out
     EXPECT_TRUE(section.contains("**Уса**")) << "result = " << result;
-    EXPECT_TRUE(section.contains("Белка ")) << "result = " << result;
+    EXPECT_TRUE(section.contains("**Белк**а")) << "result = " << result;
     EXPECT_TRUE(section.contains("**Парк**")) << "result = " << result;
     EXPECT_FALSE(section.contains("Ежи")) << "result = " << result;
 }
 
-// A term matched inside a longer word still makes the note a hit and stays visible, but is not bolded: only a
-// match at a word boundary gets the emphasis (letters and digits of any script are word characters).
-TEST(EntryGrepTest, MidWordMatchIsNotBolded) {
+// A query word is usually a stem: an alphabetic term that begins a longer word is bolded as a prefix, the way
+// a search engine highlights the matched part of a word form.
+TEST(EntryGrepTest, AlphabeticTermBoldedAsAPrefixOfALongerWord) {
     auto openAI = _new<OpenAIMock>();
     Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
 
@@ -719,10 +719,34 @@ TEST(EntryGrepTest, MidWordMatchIsNotBolded) {
                                                                           })));
 
     ASSERT_NE(result.find("## [[1000]]"), AString::NPOS) << "result = " << result;
-    // the mid-word occurrence stays one unbroken word, the boundary occurrence gets the emphasis
-    EXPECT_TRUE(result.contains("хоббиманов")) << "result = " << result;
-    EXPECT_FALSE(result.contains("**хобби**ман")) << "result = " << result;
+    EXPECT_TRUE(result.contains("**хобби**манов")) << "result = " << result;
     EXPECT_TRUE(result.contains("**хобби** есть")) << "result = " << result;
+}
+
+// A match that begins inside a word (a suffix or an infix) is never bolded, whatever the term consists of; the
+// note is still a hit and the word stays visible. The alphabetic prefix next to it gets its emphasis.
+TEST(EntryGrepTest, SuffixMatchIsAHitButNeverBolded) {
+    auto openAI = _new<OpenAIMock>();
+    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+
+    saveEntry(diary, "1000", "Парковка охраняется. Белка живёт тут.");
+
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+
+    auto tool = tools::entryGrep(diary);
+    OpenAITools tools {};
+
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
+                                                                            {"pattern", AJson()},
+                                                                            {"all_of", AJson::Array { "ковка", "белк" }},
+                                                                            {"max_results", AJson()},
+                                                                          })));
+
+    ASSERT_NE(result.find("## [[1000]]"), AString::NPOS) << "result = " << result;
+    EXPECT_TRUE(result.contains("Парковка охраняется.")) << "result = " << result;
+    EXPECT_FALSE(result.contains("**ковка**")) << "result = " << result;
+    EXPECT_FALSE(result.contains("Пар**ковка**")) << "result = " << result;
+    EXPECT_TRUE(result.contains("**Белк**а живёт")) << "result = " << result;
 }
 
 // A line that is bold as a whole in the source already starts and ends with `**`: bolding inside would nest the
@@ -767,7 +791,7 @@ TEST(EntryGrepTest, TwoLinesApartPrintedBoth) {
                                                                             {"max_results", AJson()},
                                                                           })));
 
-    EXPECT_TRUE(result.contains("**Парк** и **хорёк** у дома.\nБелка на скамейке.")) << "result = " << result;
+    EXPECT_TRUE(result.contains("**Парк** и **хорёк** у дома.\n**Белк**а на скамейке.")) << "result = " << result;
 }
 
 // The terms need three lines: three lines are printed, no more, rarest uncovered term first after the head line.
@@ -789,7 +813,7 @@ TEST(EntryGrepTest, ThreeLinesCoverThreeTerms) {
                                                                             {"max_results", AJson()},
                                                                           })));
 
-    EXPECT_TRUE(result.contains("**Парк** у дома.\nБелка на скамейке.\n**Хорёк** у подъезда."))
+    EXPECT_TRUE(result.contains("**Парк** у дома.\n**Белк**а на скамейке.\n**Хорёк** у подъезда."))
         << "result = " << result;
 }
 
@@ -817,8 +841,7 @@ TEST(EntryGrepTest, CommonTermOnlyLineWindowedOnIt) {
                                                                           })));
 
     ASSERT_NE(result.find("## [[1000]]"), AString::NPOS) << "result = " << result;
-    EXPECT_TRUE(result.contains("упомянул хорёка вскользь.")) << "result = " << result;
-    EXPECT_FALSE(result.contains("**хорёк**а")) << "result = " << result;
+    EXPECT_TRUE(result.contains("упомянул **хорёк**а вскользь.")) << "result = " << result;
     EXPECT_TRUE(result.contains("…")) << "result = " << result;
     EXPECT_FALSE(result.contains("токен0")) << "result = " << result;
 }
@@ -845,7 +868,7 @@ TEST(EntryGrepTest, TermNearLineEndKept) {
                                                                             {"max_results", AJson()},
                                                                           })));
 
-    EXPECT_TRUE(result.contains("Белка.")) << "result = " << result;
+    EXPECT_TRUE(result.contains("**Белк**а.")) << "result = " << result;
     EXPECT_TRUE(result.contains("…")) << "result = " << result;
     EXPECT_EQ(countOccurrences(result, "…"), 1) << "result = " << result;
 }
@@ -1064,10 +1087,10 @@ TEST(EntryGrepTest, SnippetByCoLineElseMostTerms) {
                                                                           })));
 
     // the entry whose second line holds both terms shows that line, with both words in bold
-    EXPECT_TRUE(result.contains("А Белка сидела в том же парке и ждала хозяина.")) << "result = " << result;
+    EXPECT_TRUE(result.contains("А **Белк**а сидела в том же **парк**е и ждала хозяина.")) << "result = " << result;
     EXPECT_FALSE(result.contains("Мы гуляли в парке до темноты.")) << "result = " << result;
     // no line carries both terms: the passage covers them with two lines, the one with a term first
-    EXPECT_TRUE(result.contains("Про **парк** заметка.\nА ещё про белку.")) << "result = " << result;
+    EXPECT_TRUE(result.contains("Про **парк** заметка.\nА ещё про **белк**у.")) << "result = " << result;
 }
 
 // A term that stands inside `[[target]]` bolds the whole link: the model opens what it sees.
@@ -1112,24 +1135,23 @@ TEST(EntryGrepTest, AliasLinkBoldedAlias) {
     EXPECT_FALSE(target.contains("[[Лиса|**лисичка**]]")) << "result = " << target;
 }
 
-// An occurrence inside a longer plain word is bolded in place.
-// A term matched inside a longer word - a handle, as the demo showed - still makes the note a hit, but the
-// word stays whole: only a match at a word boundary gets the emphasis.
-TEST(EntryGrepTest, TermInsideLongerWordIsAHitButNotBolded) {
+// A term that carries a digit (a handle, as the demo showed) is bolded only as a whole word: inside the longer
+// handle the match keeps the word whole, and the note is still a hit.
+TEST(EntryGrepTest, ATermWithADigitBoldedOnlyAsAWholeWord) {
     auto openAI = _new<OpenAIMock>();
     Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
 
-    saveEntry(diary, "1000", "Писал мне @МефодийПрохоров всю ночь.");
+    saveEntry(diary, "1000", "Писал мне @Мефодий77Прохоров всю ночь.");
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
     auto tool = tools::entryGrep(diary);
     OpenAITools tools {};
 
-    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"pattern", "мефодий"} })));
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"pattern", "мефодий77"} })));
 
-    EXPECT_TRUE(result.contains("@МефодийПрохоров")) << "result = " << result;
-    EXPECT_FALSE(result.contains("**Мефодий**")) << "result = " << result;
+    EXPECT_TRUE(result.contains("@Мефодий77Прохоров")) << "result = " << result;
+    EXPECT_FALSE(result.contains("**Мефодий77**")) << "result = " << result;
 }
 
 // Every occurrence of the term is bolded, not only the first one.
@@ -1146,7 +1168,7 @@ TEST(EntryGrepTest, SeveralOccurrencesBolded) {
 
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"pattern", "парк"} })));
 
-    EXPECT_TRUE(result.contains("**Парк** открыт. В парке пусто.")) << "result = " << result;
+    EXPECT_TRUE(result.contains("**Парк** открыт. В **парк**е пусто.")) << "result = " << result;
 }
 
 // A long line in a multi-term query: the rarest term anchors the first fragment, and the common term the cut
@@ -1177,7 +1199,7 @@ TEST(EntryGrepTest, LongLineCutAroundRarestTerm) {
                                                                           })));
 
     ASSERT_NE(result.find("## [[1000]]"), AString::NPOS) << "result = " << result;
-    EXPECT_TRUE(result.contains("Белка сидела на ветке.")) << "result = " << result;
+    EXPECT_TRUE(result.contains("**Белк**а сидела на ветке.")) << "result = " << result;
     EXPECT_TRUE(result.contains("…")) << "result = " << result;
     // the common term the first window cut away takes a fragment of its own
     EXPECT_TRUE(result.contains("**Парк** гудел.")) << "result = " << result;
