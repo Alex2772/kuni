@@ -1,7 +1,9 @@
 //
-// Tests for the entry_search tool: semantic search over the diary returning compact cards.
+// Tests for the entry_search tool: semantic search over the diary returning search-engine hit cards - a
+// `## [[name]]` heading, the attribute line and the passage of the entry that matches the query's words.
 //
 
+#include "tools/entry_common.h"
 #include "tools/entry_search.h"
 #include <Pages.h>
 #include "../OpenAIMock.h"
@@ -84,6 +86,26 @@ AString lineAround(AStringView haystack, AStringView needle) {
     auto end = haystack.find('\n', pos);
     return AString(haystack.substr(pos, end - pos));
 }
+
+/**
+ * @brief The passage of the card whose attribute line carries `id`: the lines between the attribute line and
+ *        the blank line that closes the card.
+ */
+AString passageAfterAttrLine(AStringView result, AStringView id) {
+    const auto needle = "id={}"_format(AString(id));
+    const auto attrStart = result.find(needle);
+    EXPECT_NE(attrStart, AStringView::NPOS) << "no card with " << needle << " in:\n" << result;
+    if (attrStart == AStringView::NPOS) {
+        return {};
+    }
+    const auto attrEnd = result.find('\n', attrStart);
+    const auto passageEnd = result.find("\n\n", attrEnd);
+    EXPECT_NE(passageEnd, AStringView::NPOS) << "no passage after " << needle << " in:\n" << result;
+    if (passageEnd == AStringView::NPOS) {
+        return {};
+    }
+    return AString(result.substr(attrEnd + 1, passageEnd - attrEnd - 1));
+}
 }   // namespace
 
 TEST(EntrySearchTest, ToolMetadata) {
@@ -128,8 +150,8 @@ TEST(EntrySearchTest, ReturnsCardsWithIdRelatednessAndReadStats) {
     EXPECT_TRUE(result.contains("id=1738000003")) << "result = " << result;
     EXPECT_TRUE(result.contains("relatedness=")) << "result = " << result;
     EXPECT_TRUE(result.contains("never read")) << "result = " << result;
-    // excerpt of the body start.
-    EXPECT_TRUE(result.contains("Anna went to the gym")) << "result = " << result;
+    // the passage around the query's words, the words in bold.
+    EXPECT_TRUE(result.contains("**Anna** went to the **gym** with Lara")) << "result = " << result;
     // the closest entry (embedding {1,0,0} + all query keywords) goes first.
     EXPECT_LT(result.find("id=1738000001"), result.find("id=1738000002")) << "result = " << result;
 
@@ -659,7 +681,7 @@ TEST(EntrySearchTest, PageWithNothingBeyondTheMainListPrintsNoBlock) {
     EXPECT_TRUE(result.contains("<diary_search shown=\"2\">")) << "result = " << result;
 }
 
-TEST(EntrySearchTest, NoPageMatchedKeepsTheOldShape) {
+TEST(EntrySearchTest, NoPageMatchedLeavesTheCardsUnannotated) {
     auto openAI = _new<OpenAIMock>();
     auto diaryDir = makeDiaryDir("entry_search_no_page_diary");
     Diary diary({.diaryDir = diaryDir, .openAI = openAI});
@@ -682,7 +704,7 @@ TEST(EntrySearchTest, NoPageMatchedKeepsTheOldShape) {
                                                                             {"max_results", AJson()},
                                                                           })));
 
-    // no page, no annotation, no per-page sections: the cards read exactly as before the change
+    // no page matched: no page head, no page attribute, no per-page sections
     EXPECT_FALSE(result.contains("<page")) << "result = " << result;
     EXPECT_FALSE(result.contains("page=\"")) << "result = " << result;
     EXPECT_TRUE(result.contains("<diary_search shown=\"2\">")) << "result = " << result;
@@ -746,4 +768,186 @@ TEST(EntrySearchTest, CompactQueryFindsThePage) {
                                                                           })));
 
     EXPECT_TRUE(result.startsWith("<page title=\"Лиса Хитрюга\"")) << "result = " << result;
+}
+
+// =====================================================================
+// Cards as search-engine hits: the heading carries the note name that
+// #entry_read accepts, the attribute line keeps id=, relatedness= and
+// page=, the passage is the place of the entry that matches the query's
+// words - budgets on top, the beginning as the purely semantic fallback.
+// =====================================================================
+
+// A card of the main list: the heading is the note name (what #entry_read accepts), the attribute line under
+// it keeps id=, relatedness= and the read stats on one line, and the passage is the content line that carries
+// the query's words - not the beginning of the entry. A query word of one codepoint ("у") is no term, the way
+// #entry_grep rejects a pattern that short.
+TEST(EntrySearchTest, CardIsASearchEngineHitWithThePassageAroundTheQueryWords) {
+    auto openAI = _new<OpenAIMock>();
+    Diary diary({ .diaryDir = makeDiaryDir("entry_search_cards_diary"), .openAI = openAI });
+
+    // a migrated note: the dated note name (the file name) is what #entry_read accepts, the body opens with
+    // its bold title line, the fact stands in the middle
+    saveEntry(
+        diary,
+        "1739000100",
+        "**Мефодий и Прохор**\nМефодий и Прохор чинили забор у Лары.\nУтром Прохор уехал в город.",
+        std::valarray<double> { 1.0, 0.0, 0.0 });
+
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).WillRepeatedly([](auto&&...) {
+        return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0, 0.0 });
+    });
+
+    auto tool = tools::entrySearch(diary);
+    OpenAITools tools {};
+
+    auto result = util::await_synchronously(tool.handler(ctxFor(
+        tools,
+        AJson::Object {
+          { "query", "забор у Лары" },
+          { "max_results", AJson() },
+        })));
+
+    EXPECT_TRUE(result.contains("<diary_search shown=\"1\">")) << "result = " << result;
+
+    // the heading: the note name, exactly what #entry_read accepts
+    const auto noteName = noteNameOf(diary, "1739000100");
+    EXPECT_FALSE(noteName.empty());
+    EXPECT_TRUE(result.contains("## [[{}]]"_format(noteName))) << "result = " << result;
+
+    // the attribute line: id=, relatedness= and the read stats, one line, under the heading
+    const auto attrLine = lineAround(result, "id=1739000100");
+    EXPECT_NE(attrLine.find("relatedness="), AString::NPOS) << "result = " << result;
+    EXPECT_NE(attrLine.find("never read"), AString::NPOS) << "result = " << result;
+    EXPECT_LT(result.find("## [["), result.find("id=1739000100")) << "result = " << result;
+
+    // the passage: the content line that carries the query's words, bolded - not the beginning of the entry
+    EXPECT_EQ(passageAfterAttrLine(result, "1739000100"), "Мефодий и Прохор чинили **забор** у **Лары**.");
+    // the purely semantic fallback would print the raw beginning; the words matched, so it did not fire
+    EXPECT_FALSE(result.contains("**Мефодий и Прохор** Мефодий")) << "result = " << result;
+}
+
+// A purely semantic hit: none of the query's words occurs in the entry, so the passage falls back to the
+// beginning of the entry - without saying anything about the fallback. No word matched, so nothing is bolded.
+TEST(EntrySearchTest, PurelySemanticHitFallsBackToTheBeginning) {
+    auto openAI = _new<OpenAIMock>();
+    Diary diary({ .diaryDir = makeDiaryDir("entry_search_fallback_diary"), .openAI = openAI });
+
+    saveEntry(diary, "1738000001", "Anna went to the gym with Lara", std::valarray<double> { 1.0, 0.0, 0.0 });
+
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).WillRepeatedly([](auto&&...) {
+        return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0, 0.0 });
+    });
+
+    auto tool = tools::entrySearch(diary);
+    OpenAITools tools {};
+
+    auto result = util::await_synchronously(tool.handler(ctxFor(
+        tools,
+        AJson::Object {
+          { "query", "салатик" },
+          { "max_results", AJson() },
+        })));
+
+    EXPECT_TRUE(result.contains("<diary_search shown=\"1\">")) << "result = " << result;
+    EXPECT_EQ(passageAfterAttrLine(result, "1738000001"), "Anna went to the gym with Lara") << "result = " << result;
+    EXPECT_FALSE(result.contains("**")) << "result = " << result;
+}
+
+// The budget of a main-list card: one line carrying three far-apart query words prints three windows of ~240
+// codepoints each; the passage is cut to about 400 codepoints before the bolding, `…` where something was cut
+// away, and what stands beyond the budget stays out of sight.
+TEST(EntrySearchTest, MainCardPassageRespectsItsBudget) {
+    auto openAI = _new<OpenAIMock>();
+    Diary diary({ .diaryDir = makeDiaryDir("entry_search_budget_diary"), .openAI = openAI });
+
+    AString filler;
+    for (int i = 0; i < 62; ++i) {
+        filler += "токен{} "_format(i);
+    }
+    saveEntry(
+        diary,
+        "1738000001",
+        "Уса " + filler + "Белка " + filler + "Парк " + filler + "конец записи.",
+        std::valarray<double> { 1.0, 0.0, 0.0 });
+
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).WillRepeatedly([](auto&&...) {
+        return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0, 0.0 });
+    });
+
+    auto tool = tools::entrySearch(diary);
+    OpenAITools tools {};
+
+    auto result = util::await_synchronously(tool.handler(ctxFor(
+        tools,
+        AJson::Object {
+          { "query", "уса белка парк" },
+          { "max_results", AJson() },
+        })));
+
+    const auto passage = passageAfterAttrLine(result, "1738000001");
+    // the first window anchors on the rarest term; the second term made it into the budget, the third did not
+    EXPECT_NE(passage.find("**Уса**"), AString::NPOS) << "passage = " << passage;
+    EXPECT_NE(passage.find("**Белка**"), AString::NPOS) << "passage = " << passage;
+    EXPECT_EQ(passage.find("**Парк**"), AString::NPOS) << "passage = " << passage;
+    EXPECT_EQ(passage.find("конец записи"), AString::NPOS) << "passage = " << passage;
+    // about 400 codepoints: the markup of the bolding sits on top of the budget
+    const auto stripped = passage.replacedAll("**", "");
+    EXPECT_LE(entry_tools::codepointLength(stripped), std::size_t(402)) << "passage = " << passage;
+    EXPECT_GE(entry_tools::codepointLength(stripped), std::size_t(350)) << "passage = " << passage;
+}
+
+// A page's tail card: the same heading and attribute line as a card of the main list, but the passage is one
+// line within about 200 codepoints.
+TEST(EntrySearchTest, TailCardPassageIsOneLineWithinItsBudget) {
+    auto openAI = _new<OpenAIMock>();
+    auto diaryDir = makeDiaryDir("entry_search_tail_diary");
+    Diary diary({ .diaryDir = diaryDir, .openAI = openAI });
+
+    diary.pages().save(Pages::Page {
+      .title = "Лиса", .properties = { Pages::Property { .key = "id", .value = "123456789" } }, .note = "Соседка сверху." });
+
+    // the one card of the main list
+    saveEntry(diary, "1739000001", "Лиса в главной списке.", std::valarray<double> { 1.0, 0.0, 0.0 }, { 123456789 });
+    // two lines carry the query's word: the tail card shows one line of the passage, not both
+    saveEntry(
+        diary, "1739000002", "Лиса постучала вечером.\nЛиса утром ушла по магазинам.", std::valarray<double> { 1.0, 0.1, 0.0 }, { 123456789 });
+    // one long line: windowed around the word, then cut to the tail budget
+    AString filler;
+    for (int i = 0; i < 40; ++i) {
+        filler += "токен{} "_format(i);
+    }
+    saveEntry(diary, "1739000003", "Лиса " + filler + "длинный хвост.", std::valarray<double> { 1.0, 0.2, 0.0 }, { 123456789 });
+
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).WillRepeatedly([](auto&&...) {
+        return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0, 0.0 });
+    });
+
+    auto tool = tools::entrySearch(diary);
+    OpenAITools tools {};
+
+    auto result = util::await_synchronously(tool.handler(ctxFor(
+        tools,
+        AJson::Object {
+          { "query", "Лиса" },
+          { "max_results", 1 },
+        })));
+
+    EXPECT_TRUE(result.contains("<page_entries page=\"Лиса\" attached=\"3\" shown=\"2\">")) << "result = " << result;
+
+    // the tail cards carry the same heading and attribute line as the main list, no page attribute
+    EXPECT_TRUE(result.contains("## [[{}]]"_format(noteNameOf(diary, "1739000002")))) << "result = " << result;
+    const auto attr = lineAround(result, "id=1739000002");
+    EXPECT_NE(attr.find("relatedness="), AString::NPOS) << "result = " << result;
+    EXPECT_EQ(attr.find("page="), AString::NPOS) << "result = " << result;
+
+    // one line of passage: the entry's other line stays out
+    EXPECT_EQ(passageAfterAttrLine(result, "1739000002"), "**Лиса** утром ушла по магазинам.");
+
+    // about 200 codepoints: the windowed line is cut, the tail of the line stays out of sight
+    const auto longLine = passageAfterAttrLine(result, "1739000003");
+    EXPECT_NE(longLine.find("**Лиса**"), AString::NPOS) << "result = " << result;
+    EXPECT_EQ(longLine.find("хвост"), AString::NPOS) << "result = " << result;
+    const auto stripped = longLine.replacedAll("**", "");
+    EXPECT_LE(entry_tools::codepointLength(stripped), std::size_t(202)) << "passage = " << longLine;
+    EXPECT_GE(entry_tools::codepointLength(stripped), std::size_t(150)) << "passage = " << longLine;
 }

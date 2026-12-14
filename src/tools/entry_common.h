@@ -131,6 +131,46 @@ inline AString readStats(const Diary::EntryEx& entry) {
 }
 
 /**
+ * @brief The title part of a note name: the name without its leading date and time ("2026-07-08 05-30-38
+ *        Анастасия …" loses the stamp, "1000" loses everything). Empty when the name is a stamp or an id only.
+ */
+inline AString titlePartOfName(AStringView name) {
+    auto isStampByte = [](char c) {
+        return (c >= '0' && c <= '9') || c == '-' || c == ':' || c == ' ' || c == '.' || c == 'T' || c == '\t';
+    };
+    std::size_t i = 0;
+    while (i < name.size()) {
+        const auto byte = static_cast<unsigned char>(name[i]);
+        if (isStampByte(static_cast<char>(byte))) {
+            ++i;
+        } else if (byte == 0xE2 && i + 2 < name.size()) {
+            i += 3;   // the en or em dash of a time range, three UTF-8 bytes
+        } else {
+            break;
+        }
+    }
+    return AString(AStringView(name).substr(i)).trim(" \t");
+}
+
+/**
+ * @brief The line stripped of the markup an opening title line carries: a leading heading marker, `**` pairs and
+ *        escaped characters, trimmed - what remains is comparable with the note's title, folded.
+ */
+inline AString stripTitleMarkup(AStringView line) {
+    // owned AString, not a view: trim() yields a view into the temporary
+    const AString text = AString(line).trim(" \t");
+    std::size_t begin = 0;
+    while (begin < text.size() && (text[begin] == '#' || text[begin] == '*' || text[begin] == '\\' || text[begin] == ' ')) {
+        ++begin;
+    }
+    std::size_t end = text.size();
+    while (end > begin && (text[end - 1] == '#' || text[end - 1] == '*' || text[end - 1] == '\\' || text[end - 1] == ' ')) {
+        --end;
+    }
+    return AString(AStringView(text).substr(begin, end - begin)).replacedAll("\\", "");
+}
+
+/**
  * @brief True when an optional tool argument carries no value.
  * @details
  * An omitted argument reads back as an empty AJson (std::nullopt), a passed JSON null as nullptr;

@@ -1,6 +1,8 @@
 //
 // entry_search: semantic (embedding + lexical) search over diary entries. Unlike #ask, it hands the
-// raw matching entries to the model as compact skimming cards, not as a sub-agent's summary.
+// raw matching entries to the model as skimming cards shaped like #entry_grep's hits - a `## [[name]]`
+// heading, the attribute line (id, relatedness, the page attributes, the read stats) and the passage of
+// the entry that matches the query's words - not as a sub-agent's summary.
 //
 // The query decides what is shown, in this order: the page named by the query (the note and its links
 // only — the newest-first attached list is #page_read's answer to "what is new about this person"),
@@ -23,13 +25,21 @@
 #include "digest_common.h"
 #include "entry_common.h"
 #include "page_common.h"
+#include "search_passage.h"
 
 namespace {
 constexpr int DEFAULT_MAX_RESULTS = 10;
 constexpr int MAX_RESULTS = 30;
 constexpr std::size_t MAX_PAGES_SHOWN = 2;
 constexpr std::size_t MAX_DIGESTS_SHOWN = 3;
-constexpr std::size_t EXCERPT_CODEPOINTS = 200;
+
+// Alex2772 (14 Dec 2026): the passage budgets of a card, so the listing does not balloon: a card of the main
+// list may show three lines of about 400 codepoints, a page's attached-entries tail one line of about 200.
+// The cut happens before the bolding, so `**` never dangles.
+constexpr std::size_t CARD_PASSAGE_LINES = 3;
+constexpr std::size_t CARD_PASSAGE_CODEPOINTS = 400;
+constexpr std::size_t TAIL_PASSAGE_LINES = 1;
+constexpr std::size_t TAIL_PASSAGE_CODEPOINTS = 200;
 
 // Alex2772 (12 Dec 2026): the diary is asked for a pool larger than the visible list — the per-page
 // sections below draw the attached entries the main list did not show from it. Diary::query is a full
@@ -110,10 +120,47 @@ AFuture<AString> relatedDigests(Diary& diary, const std::valarray<double>& query
 }
 
 /**
- * @brief One skimming card: index, id, relatedness, a `page="…"` attribute per page of `pages` the entry is
- *        attached to, read stats and an excerpt.
+ * @brief The passage of one card: the place of the entry that matches the query's words, in the shape of an
+ *        #entry_grep hit - the line or window carrying the most of the words, the words in bold at their
+ *        boundaries, at most `maxLines` lines within `maxCodepoints` codepoints. An entry none of the words
+ *        occurs in (a purely semantic hit) falls back to the beginning of the entry.
  */
-AString renderCard(int index, const Diary::EntryExAndRelatedness& hit, const AVector<Pages::Page>& pages) {
+AString cardPassage(
+    const Diary::EntryEx& entry,
+    const AVector<search_passage::TermVariants>& terms,
+    const AMap<AString, int>& termDf,
+    std::size_t maxLines,
+    std::size_t maxCodepoints) {
+    const auto foldedBody = entry_tools::foldCase(entry.freeformBody);
+    AVector<search_passage::TermVariants> matchedVariants;
+    for (const auto& term : terms) {
+        if (search_passage::containsVariant(foldedBody, term)) {
+            matchedVariants << term;
+        }
+    }
+    if (matchedVariants.empty()) {
+        return entry_tools::excerpt(entry_tools::singleLine(entry.freeformBody), maxCodepoints);
+    }
+    AVector<AString> matchedTerms;
+    for (const auto& term : matchedVariants) {
+        matchedTerms << term.term;
+    }
+    auto lines = search_passage::termLines(entry.freeformBody, matchedVariants);
+    // the entry's own title line (the first line repeating the dated note name's title) never makes the
+    // passage while a content line carries a term - the same preference #entry_grep applies
+    const bool titled = !entry_tools::titlePartOfName(entry.fileStemOrId()).empty();
+    for (auto& line : lines) {
+        line.titleLine = titled && line.start == 0;
+    }
+    return search_passage::hitPassage(lines, matchedTerms, matchedVariants, termDf, maxLines, maxCodepoints);
+}
+
+/**
+ * @brief One search-engine hit of a card: the heading `## [[name]]` (the name #entry_read accepts), the
+ *        attribute line - id, relatedness, a `page="…"` attribute per page of `pages` the entry is attached
+ *        to, the read stats, one line so a reader that parses `id=` keeps working - and the passage below it.
+ */
+AString renderCard(const Diary::EntryExAndRelatedness& hit, const AVector<Pages::Page>& pages, AStringView passage) {
     const auto& entry = *hit.entry;
     AString pageAttributes;
     for (const auto& page : pages) {
@@ -121,27 +168,24 @@ AString renderCard(int index, const Diary::EntryExAndRelatedness& hit, const AVe
             pageAttributes += "page=\"{}\" "_format(page.title);
         }
     }
-    return "[{}] id={} relatedness={:.2f} {}{}| {}\n"_format(
-        index,
-        entry.id,
-        hit.relatedness,
-        std::move(pageAttributes),
-        entry_tools::readStats(entry),
-        entry_tools::excerpt(entry_tools::singleLine(entry.freeformBody), EXCERPT_CODEPOINTS));
+    return "## [[{}]]\n\nid={} relatedness={:.2f} {}{}\n{}\n\n"_format(
+        entry.fileStemOrId(), entry.id, hit.relatedness, std::move(pageAttributes), entry_tools::readStats(entry), passage);
 }
 }   // namespace
 
 OpenAITools::Tool tools::entrySearch(Diary& diary) {
     return {
         .name = "entry_search",
-        .description = "Searches YOUR diary (long-term memory) by meaning and returns compact cards: id, "
-                       "relatedness, read stats and a short excerpt. Use it when you want to recall whether "
-                       "you know something about a person, event or topic. Follow up with #entry_read on a "
-                       "promising id to open the full entry. For an exact word, name or quote use #entry_grep "
-                       "instead. When the query names a person or a chat you have a page about, the page's note "
-                       "comes first (its links included) - the page that the most notes link to wins, so the main "
-                       "page of a person outranks a page that merely shares a spelling - and a card that belongs "
-                       "to such a page carries "
+        .description = "Searches YOUR diary (long-term memory) by meaning and returns search-engine hits: a "
+                       "`## [[name]]` heading - the name #entry_read accepts - id, relatedness, read stats and "
+                       "the passage of the entry that matches the query's words (the beginning of the entry "
+                       "when none of the words occurs in it). Use it when you want to recall whether you know "
+                       "something about a person, event or topic. Follow up with #entry_read on a promising id "
+                       "to open the full entry. For an exact word, name or quote use #entry_grep instead. When "
+                       "the query names a person or a chat you have a page about, the page's note comes first "
+                       "(its links included) - the page that the most notes link to wins, so the main page of a "
+                       "person outranks a page that merely shares a spelling - and a card that belongs to such "
+                       "a page carries "
                        "page=\"...\" naming it; after the card list every matched page adds its remaining "
                        "entries, best-matching first - the newest-first list of a page's entries is #page_read. "
                        "The memory_digests block lists digest summaries of whole areas of your "
@@ -185,6 +229,19 @@ OpenAITools::Tool tools::entrySearch(Diary& diary) {
             const auto visible =
               pool | ranges::view::take(maxResults) | ranges::to<AVector<Diary::EntryExAndRelatedness>>;
 
+            // the query's words drive the card passages: df over the searched entries picks the windows and
+            // covers the uncovered lines, the way #entry_grep orders them over the notes it searched
+            const auto terms = search_passage::queryTerms(query);
+            AMap<AString, int> termDf;
+            for (const auto& hit : pool) {
+                const auto foldedBody = entry_tools::foldCase(hit.entry->freeformBody);
+                for (const auto& term : terms) {
+                    if (search_passage::containsVariant(foldedBody, term)) {
+                        ++termDf[term.term];
+                    }
+                }
+            }
+
             out += co_await relatedDigests(diary, queryEmbedding, visible);
 
             if (pool.empty()) {
@@ -195,10 +252,11 @@ OpenAITools::Tool tools::entrySearch(Diary& diary) {
             }
 
             out += "<diary_search shown=\"{}\">\n"_format(visible.size());
-            int index = 1;
             ASet<AString> shownIds;
             for (const auto& hit : visible) {
-                out += renderCard(index++, hit, pages);
+                out += renderCard(hit,
+                                  pages,
+                                  cardPassage(*hit.entry, terms, termDf, CARD_PASSAGE_LINES, CARD_PASSAGE_CODEPOINTS));
                 shownIds << hit.entry->id;
             }
             out += "</diary_search>";
@@ -229,9 +287,14 @@ OpenAITools::Tool tools::entrySearch(Diary& diary) {
                 out += "\n<page_entries page=\"{}\" attached=\"{}\" shown=\"{}\">\n"_format(
                   page.title, attachedTotal, rest.size());
                 out += "the newest ones with #page_read; the rest by relatedness:\n";
-                int pageIndex = 1;
                 for (const auto* hit : rest) {
-                    out += renderCard(pageIndex++, *hit, {});
+                    out += renderCard(*hit,
+                                      {},
+                                      cardPassage(*hit->entry,
+                                                  terms,
+                                                  termDf,
+                                                  TAIL_PASSAGE_LINES,
+                                                  TAIL_PASSAGE_CODEPOINTS));
                 }
                 out += "</page_entries>";
             }

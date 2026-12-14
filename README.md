@@ -200,7 +200,13 @@ links: the hits are ranked by how strongly the query's words occur (saturated, t
 account), lines that carry all the words counting extra and a word in the note's own name lifting it, with only a
 small bonus for inbound links (a digest is also linked by each of its sources); ties go newest first. A page the
 query names by its exact title or alias — compared compactly, as `page_find` compares names — is the first hit even
-when its text matches none of the words. `entry_read`
+when its text matches none of the words. `entry_search` is the semantic first call on most questions, and its cards
+are hits of the same shape: the heading `## [[name]]` is exactly the name `entry_read` accepts, one attribute line
+under it keeps `id=`, `relatedness=`, a `page="…"` attribute per shown page the entry is attached to and the read
+stats (one line, so a reader that parses `id=` keeps working), and the passage below is the place of the entry that
+matches the query's words — the same windows and word-boundary bolding as `entry_grep`, at most three lines and
+about 400 codepoints per card (a page's attached-entries tail: one line, about 200); an entry none of the words
+occurs in falls back to the beginning of the entry — what a purely semantic hit has to offer. `entry_read`
 ends with a «часть дайджеста» line listing the digests that cite the entry, highest level first — answered from the
 digests listing's source map, the sources of every digest resolved once per listing and dropped with it (the same
 map the link bonus builds on), never written into the entry. The reason is the same one sentence that governs the
