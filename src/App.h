@@ -83,18 +83,25 @@
 extern "C" AStringView project_version_info();
 extern std::default_random_engine gRandomEngine;
 
+struct AppOptions {
+    bool skipSyntheticSleep = false;
+};
+
 class App : public AppBase {
 private:
     static constexpr auto LOG_TAG = "App";
 
 public:
+    using Options = AppOptions;
+
     AVector<AArc<IChatHistoryMessageProcessor>> chatHistoryMessageProcessors;
     AVector<AArc<IPlugin>> plugins;
 
-    App(_<ITelegramClient> telegram, _<IOpenAIChat> openAI)
-      : AppBase({ .workingDir = "data", .openAI = std::move(openAI) }), mTelegram(std::move(telegram)),
-        mChatDatabase(mTelegram)
-    {
+    App(_<ITelegramClient> telegram, _<IOpenAIChat> openAI, Options options = {})
+      : AppBase({ .workingDir = "data", .openAI = std::move(openAI) })
+      , mTelegram(std::move(telegram))
+      , mOptions(options)
+      , mChatDatabase(mTelegram) {
         ALOG_TRACE(LOG_TAG) << "App::App";
         connect(mTelegram->onEvent, [this](AArc<const td::td_api::Object> event) {
             td::td_api::downcast_call(const_cast<td::td_api::Object&>(*event), [&](const auto& u) {
@@ -242,11 +249,12 @@ public:
         }
 
         actions.insertIfNotContains(tools::sleep(
-          [this] { onOffline(); },
-          [this](const maintenance_log::Session& session) -> AFuture<sleep_consolidation::Outcome> {
-              co_return co_await this->consolidateWhileAsleep(session);
-          }));
-
+            [this] { onOffline(); },
+            [this](const maintenance_log::Session& session) -> AFuture<sleep_consolidation::Outcome> {
+                co_return co_await this->consolidateWhileAsleep(session);
+            },
+            &sleep_consolidation::asyncSleeper,
+            { .skipSyntheticSleep = mOptions.skipSyntheticSleep }));
     }
 
     AFuture<> sendNotificationsOnInit() {
@@ -308,6 +316,7 @@ private:
     };
 
     _<ITelegramClient> mTelegram;
+    Options mOptions;
     std::list<MetricsBreadcumbs::Point> mLastOpenedChatLastMetrics;
     AOptional<CurrentlyOpenedChat> mCurrentlyOpenedChat;
     ChatDatabase mChatDatabase;

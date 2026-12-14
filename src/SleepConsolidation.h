@@ -38,7 +38,8 @@ using Sleeper = std::function<AFuture<>(std::chrono::minutes)>;
 
 struct SleepParams {
     /**
-     * @brief The minutes the tool drew; the sleep is never shortened below them.
+     * @brief The planned minutes (drawn by the tool, or zero with `--skip-synthetic-sleep`); the sleep is never
+     *       shortened below them.
      */
     std::chrono::minutes duration;
 
@@ -50,7 +51,7 @@ struct SleepParams {
 };
 
 /**
- * @brief The production sleeper: `AThread::asyncSleep` over the drawn minutes.
+ * @brief The production sleeper: `AThread::asyncSleep` over the planned minutes.
  */
 AFuture<> asyncSleeper(std::chrono::minutes time);
 

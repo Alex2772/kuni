@@ -18,15 +18,24 @@ namespace {
 constexpr auto LOG_TAG = "sleep";
 }
 
-OpenAITools::Tool tools::sleep(std::function<void()> onOffline, sleep_consolidation::Consolidator consolidator,
-                               sleep_consolidation::Sleeper sleeper) {
+OpenAITools::Tool tools::sleep(
+    std::function<void()> onOffline, sleep_consolidation::Consolidator consolidator, sleep_consolidation::Sleeper sleeper, SleepOptions opts) {
+    using namespace std::chrono_literals;
     return {
         .name = "sleep",
         .description = "Use this if you want to sleep. Use after you have wished a good night.",
-        .handler = [onOffline = std::move(onOffline), consolidator = std::move(consolidator),
-                    sleeper = std::move(sleeper)](OpenAITools::Ctx) -> AFuture<AString> {
+        .handler =
+            [onOffline = std::move(onOffline),
+             consolidator = std::move(consolidator),
+             skipSyntheticSleep = opts.skipSyntheticSleep,
+             sleeper = std::move(sleeper)](OpenAITools::Ctx) -> AFuture<AString> {
             onOffline();
-            const auto duration = std::chrono::minutes(std::uniform_int_distribution(120, 360)(gRandomEngine));
+            // Alex2772 (14 Dec 2026): with --skip-synthetic-sleep no minutes are drawn: the planned duration is
+            // zero, so the existing machinery tells the truth - sleep.begin carries sleep_minutes=0,
+            // sleep.extended comes when the work outlasts the planned time, sleep.end reports the minutes
+            // actually slept. The switch stays a start-up option: not a tool parameter, not a config key.
+            const auto duration =
+                skipSyntheticSleep ? 0min : std::chrono::minutes(std::uniform_int_distribution(120, 360)(gRandomEngine));
             ALogger::info(LOG_TAG) << "Deepsleep: " << "{:%R}"_format(duration);
             co_return co_await sleep_consolidation::sleep(
               sleep_consolidation::SleepParams {

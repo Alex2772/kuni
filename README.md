@@ -277,7 +277,10 @@ and the rest waits for the next sleep — an answer that came back but was rejec
 cluster (a handful of one-line near-identical entries no honest digest can be built from) is given up after
 three failed nights in `data/diary/.kuni/pyramid_failed.json`: skipped, journaled, and reported by
 `--dry-run`, until `--retry-given-up` retries it once or the file is deleted. The same run can be made by hand:
-`kuni pyramid-build --incremental [--dry-run]` prints what is due and builds it without sleeping.
+`kuni pyramid-build --incremental [--dry-run]` prints what is due and builds it without sleeping. For rehearsals of
+the `sleep` tool itself, start the binary with `kuni --skip-synthetic-sleep` (applies to both the Telegram app and
+the proxy-only instance): no hours are drawn, the planned duration is zero, and the sleep lasts only as long as the
+consolidator runs (`sleep.begin` records `sleep_minutes=0`, `sleep.extended` and `sleep.end` report the actual time).
 ### Working memory
 
 **Def. by cognitive psychology** Working memory is a limited-capacity system that temporarily holds and manipulates

@@ -846,6 +846,16 @@ AUI_ENTRY {
         return 0;
     }
 
+    // Alex2772 (14 Dec 2026): start-up switch for experiment harnesses: skips the drawn hours of `sleep` so the
+    // tool waits only for the consolidator. Parsed once here and passed explicitly to both App and the proxy-only
+    // instance - never a tool parameter and never a config key.
+    const bool skipSyntheticSleep = args.contains("--skip-synthetic-sleep");
+    if (skipSyntheticSleep) {
+        ALogger::info(LOG_TAG)
+            << "--skip-synthetic-sleep enabled: sleep draws no minutes and lasts as long as "
+               "consolidation runs";
+    }
+
     using namespace std::chrono_literals;
 
     AAsyncHolder async;
@@ -870,7 +880,7 @@ AUI_ENTRY {
 
         AObject::connect(telegram->loggedIn, telegram, [&] {
             auto openAI = _new<OpenAIChatMeasurable>(std::make_unique<OpenAIChatImpl>());
-            app = _new<App>(telegram, openAI);
+            app = _new<App>(telegram, openAI, App::Options { .skipSyntheticSleep = skipSyntheticSleep });
             if (auto plugin = kuni_private_plugin_init(*app)) {
                 app->plugins << std::move(plugin);
             }
@@ -912,17 +922,22 @@ AUI_ENTRY {
               .upstreamEndpoint = config().llm.endpoint,
               .port = config().proxyPort,
               .host = config().proxyHost,
-              .toolsFactory = [openAI, diary](IOpenAIChat::Session ctx) {
-                  // the autonomous instance: no Telegram, no account on the line - it may sleep, and it is
-                  // supposed to consolidate its diary by itself. onOffline is a no-op: there is no account.
-                  return tools::proxyToolSet(
-                    *diary, openAI, std::move(ctx),
-                    tools::sleep([] {},
-                                 [diary, openAI](const maintenance_log::Session& session)
-                                   -> AFuture<sleep_consolidation::Outcome> {
-                                     co_return co_await sleep_consolidation::consolidateDiary(*diary, openAI, session);
-                                 }));
-              },
+              .toolsFactory =
+                  [openAI, diary, skipSyntheticSleep](IOpenAIChat::Session ctx) {
+                      // the autonomous instance: no Telegram, no account on the line - it may sleep, and it is
+                      // supposed to consolidate its diary by itself. onOffline is a no-op: there is no account.
+                      return tools::proxyToolSet(
+                          *diary,
+                          openAI,
+                          std::move(ctx),
+                          tools::sleep(
+                              [] {},
+                              [diary, openAI](const maintenance_log::Session& session) -> AFuture<sleep_consolidation::Outcome> {
+                                  co_return co_await sleep_consolidation::consolidateDiary(*diary, openAI, session);
+                              },
+                              &sleep_consolidation::asyncSleeper,
+                              { .skipSyntheticSleep = skipSyntheticSleep }));
+                  },
               .diary = diary,
               .openAI = openAI,
             });
