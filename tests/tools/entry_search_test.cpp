@@ -984,7 +984,10 @@ TEST(EntrySearchTest, CardPassageLinesKnob) {
     auto openAI = _new<OpenAIMock>();
     Diary diary({ .diaryDir = makeDiaryDir("entry_search_card_lines_diary"), .openAI = openAI });
 
-    saveEntry(diary, "1738000101", "Парк у дома.\nБелка на скамейке.\nХорёк у подъезда.", std::valarray<double> { 1.0, 0.0, 0.0 });
+    // the first line is the note's title and carries no query term, so the three content lines stay in the
+    // passage pool (a content line wins over the title line)
+    saveEntry(
+        diary, "1738000101", "**Дневник**\nПарк у дома.\nБелка на скамейке.\nХорёк у подъезда.", std::valarray<double> { 1.0, 0.0, 0.0 });
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).WillRepeatedly([](auto&&...) {
         return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0, 0.0 });
@@ -1058,7 +1061,9 @@ TEST(EntrySearchTest, CardBudgetZeroFallsBackToTheDefaults) {
     auto openAI = _new<OpenAIMock>();
     Diary diary({ .diaryDir = makeDiaryDir("entry_search_card_budget_zero_diary"), .openAI = openAI });
 
-    saveEntry(diary, "1738000103", "Уса у пруда.\nБелка на ветке.\nПарк за рекой.", std::valarray<double> { 1.0, 0.0, 0.0 });
+    // a title line without a query term again, so all three content lines stay in the passage pool
+    saveEntry(
+        diary, "1738000103", "**Дневник**\nУса у пруда.\nБелка на ветке.\nПарк за рекой.", std::valarray<double> { 1.0, 0.0, 0.0 });
     AString filler;
     for (int i = 0; i < 62; ++i) {
         filler += "токен{} "_format(i);
