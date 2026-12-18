@@ -226,7 +226,7 @@ TEST(EntryGrepTest, TermsOnOneLineAboveApart) {
 // and name hits, the one that spreads the term over more lines outranks the one that packs it into fewer.
 TEST(EntryGrepTest, CoLinesBonusCountsEveryLineAtCapZero) {
     auto openAI = _new<OpenAIMock>();
-    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+    Diary diary({ .diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI });
     saveColinesFixture(diary);
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
@@ -235,7 +235,7 @@ TEST(EntryGrepTest, CoLinesBonusCountsEveryLineAtCapZero) {
     OpenAITools tools {};
 
     ColinesCapGuard cap(0);
-    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"pattern", "парк"} })));
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { { "pattern", "парк" } })));
 
     EXPECT_TRUE(result.contains("notes_matched=\"2\"")) << "result = " << result;
     ASSERT_NE(result.find("## [[1000]]"), AString::NPOS) << "result = " << result;
@@ -246,7 +246,7 @@ TEST(EntryGrepTest, CoLinesBonusCountsEveryLineAtCapZero) {
 // A negative cap is treated as zero: every line counts, the order is today's.
 TEST(EntryGrepTest, NegativeCapIsTreatedAsZero) {
     auto openAI = _new<OpenAIMock>();
-    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+    Diary diary({ .diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI });
     saveColinesFixture(diary);
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
@@ -255,7 +255,7 @@ TEST(EntryGrepTest, NegativeCapIsTreatedAsZero) {
     OpenAITools tools {};
 
     ColinesCapGuard cap(-3);
-    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"pattern", "парк"} })));
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { { "pattern", "парк" } })));
 
     ASSERT_NE(result.find("## [[1000]]"), AString::NPOS) << "result = " << result;
     ASSERT_NE(result.find("## [[2000]]"), AString::NPOS) << "result = " << result;
@@ -267,7 +267,7 @@ TEST(EntryGrepTest, NegativeCapIsTreatedAsZero) {
 // name (the newer note) goes first.
 TEST(EntryGrepTest, CoLinesBonusSaturatesAtCap) {
     auto openAI = _new<OpenAIMock>();
-    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+    Diary diary({ .diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI });
     saveColinesFixture(diary);
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
@@ -276,7 +276,7 @@ TEST(EntryGrepTest, CoLinesBonusSaturatesAtCap) {
     OpenAITools tools {};
 
     ColinesCapGuard cap(2);
-    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"pattern", "парк"} })));
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { { "pattern", "парк" } })));
 
     EXPECT_TRUE(result.contains("notes_matched=\"2\"")) << "result = " << result;
     ASSERT_NE(result.find("## [[1000]]"), AString::NPOS) << "result = " << result;

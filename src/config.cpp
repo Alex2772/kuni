@@ -298,6 +298,14 @@ static const std::unordered_map<AStringView, AStringView> CONFIG_COMMENTS = {
       "mentions a name on fifty lines stops outranking the entry that states a fact once.",
     },
     {
+      "misc.search_inflection",
+      "Exact-text search matches a term as it is spelled. True also matches inflected forms in entry_grep and\n"
+      "in the passages of entry_search: a letters-only term of at least 5 codepoints (in any script) also\n"
+      "matches its stems - the term without its last 1 or 2 codepoints, at least 4 remaining - as the\n"
+      "beginning of a longer word (\"картотека\" finds \"картотеку\"). Terms shorter than 5 codepoints and terms\n"
+      "carrying a digit or a separator never get stems; the exact spelling keeps matching either way.",
+    },
+    {
       "misc.chat_max_history_length",
       "Maximum number of characters loaded per chat loaded.\n"
       "Older messages beyond this limit are omitted.",
@@ -505,8 +513,7 @@ static const std::unordered_map<AStringView, AStringView> CONFIG_COMMENTS = {
       "- \"off\" - reasoning completely disabled (replaced by \"none\")\n"
       "- \"low\" - low reasoning effort\n"
       "- \"medium\" - medium reasoning effort\n"
-      "- \"high\" - high reasoning effort\n"
-        ,
+      "- \"high\" - high reasoning effort\n",
     },
 };
 

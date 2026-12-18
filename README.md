@@ -208,7 +208,11 @@ under it keeps `id=`, `relatedness=`, a `page="…"` attribute per shown page th
 stats (one line, so a reader that parses `id=` keeps working), and the passage below is the place of the entry that
 matches the query's words — the same windows and word-boundary bolding as `entry_grep`, at most three lines and
 about 400 codepoints per card (a page's attached-entries tail: one line, about 200); an entry none of the words
-occurs in falls back to the beginning of the entry — what a purely semantic hit has to offer. `entry_read`
+occurs in falls back to the beginning of the entry — what a purely semantic hit has to offer. Both tools match a
+term as it is spelled; `misc.search_inflection` lets them also match inflected forms: a letters-only term of at
+least five codepoints (in any script) also matches its stems — the term without its last one or two codepoints,
+at least four remaining — as the beginning of a longer word («картотека» finds «картотеку»), and a stem the note
+uses is bolded the way a prefix match is. `entry_read`
 ends with a «часть дайджеста» line listing the digests that cite the entry, highest level first — answered from the
 digests listing's source map, the sources of every digest resolved once per listing and dropped with it (the same
 map the link bonus builds on), never written into the entry. The reason is the same one sentence that governs the

@@ -156,10 +156,11 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
                 pushTerm(term);
             }
             // each term carries the spellings it may match in a note (a separator run of the term matches any
-            // separator or nothing): presence, the snippets, tf and the bolding all work per spelling
+            // separator or nothing): presence, the snippets, tf and the bolding all work per spelling.
+            // misc.search_inflection adds the inflection stems, the beginning of a longer word only
             AVector<search_passage::TermVariants> queryVariants;
             for (const auto& term : foldedTerms) {
-                queryVariants << search_passage::makeTermVariants(term);
+                queryVariants << search_passage::makeTermVariants(term, config().searchInflection);
             }
 
             // the search-engine ranking: the index counts, per folded link target, how many distinct notes link

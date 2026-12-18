@@ -230,8 +230,9 @@ OpenAITools::Tool tools::entrySearch(Diary& diary) {
               pool | ranges::view::take(maxResults) | ranges::to<AVector<Diary::EntryExAndRelatedness>>;
 
             // the query's words drive the card passages: df over the searched entries picks the windows and
-            // covers the uncovered lines, the way #entry_grep orders them over the notes it searched
-            const auto terms = search_passage::queryTerms(query);
+            // covers the uncovered lines, the way #entry_grep orders them over the notes it searched;
+            // misc.search_inflection adds the inflection stems, the beginning of a longer word only
+            const auto terms = search_passage::queryTerms(query, config().searchInflection);
             AMap<AString, int> termDf;
             for (const auto& hit : pool) {
                 const auto foldedBody = entry_tools::foldCase(hit.entry->freeformBody);
