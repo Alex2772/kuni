@@ -201,3 +201,29 @@ TEST(DiaryQueryLexicalTest, StemDoesNotMatchATruncatedWholeWord) {
     StemFixture fixture("завела ветк у окна.");
     EXPECT_EQ(fixture.firstIdOf("ветка"), "1738000001");
 }
+
+// Two notes with bit-identical embeddings and the same lexical overlap tie on relatedness exactly; the order
+// used to be whatever the unstable sort left, and is now the entry_grep order - the newer note (the larger
+// name) first, whichever way the directory is read.
+TEST(DiaryQueryLexicalTest, ExactTiesListNewerFirst) {
+    LexicalKnobs knobs;
+    auto dir = APath("test_data") / "diary_query_lexical_ties";
+    if (dir.isDirectoryExists()) {
+        dir.removeDirContentsRecursive();
+    } else {
+        dir.makeDirs();
+    }
+    _<OpenAIMock> openAI = _new<OpenAIMock>();
+    Diary diary { Diary::Init { .diaryDir = dir, .openAI = openAI } };
+    const std::valarray<double> same { 1.0, 0.0, 0.0 };
+    diary.save(Diary::EntryEx { .id = "1738000001", .metadata = { .embedding = same }, .freeformBody = "ветка у окна." });
+    diary.save(Diary::EntryEx { .id = "1738000002", .metadata = { .embedding = same }, .freeformBody = "ветка у забора." });
+    ON_CALL(*openAI, embedding(testing::_, testing::_)).WillByDefault([same](auto&&...) {
+        return AFuture<std::valarray<double>>(same);
+    });
+
+    const auto found = util::await_synchronously(diary.query("ветка", {}));
+    ASSERT_EQ(found.size(), 2);
+    EXPECT_EQ(found[0].entry->id, "1738000002");
+    EXPECT_EQ(found[1].entry->id, "1738000001");
+}

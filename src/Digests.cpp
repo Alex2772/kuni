@@ -349,10 +349,14 @@ AFuture<AVector<Digests::DigestAndRelatedness>> Digests::related(Diary& diary, c
         result << DigestAndRelatedness { .digest = std::move(s.digest), .relatedness = *s.relatedness };
     }
     auto maxCountCappedIt = result.begin() + std::min(maxCount, result.size());
-    std::partial_sort(result.begin(), maxCountCappedIt, result.end(),
-                      [](const DigestAndRelatedness& a, const DigestAndRelatedness& b) {
-                          return a.relatedness > b.relatedness;
-                      });
+    std::partial_sort(result.begin(), maxCountCappedIt, result.end(), [](const DigestAndRelatedness& a, const DigestAndRelatedness& b) {
+        if (a.relatedness != b.relatedness) {
+            return a.relatedness > b.relatedness;
+        }
+        // exact ties fall to the digest id, deterministically, instead of whichever way the
+        // directory happened to be read
+        return a.digest.id > b.digest.id;
+    });
     result.erase(maxCountCappedIt, result.end());
     co_return result;
 }

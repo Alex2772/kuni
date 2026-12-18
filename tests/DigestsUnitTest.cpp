@@ -534,3 +534,26 @@ TEST(DigestsUnit, LazyEmbeddingsAreBounded) {
             << "digest-L1-" << i;
     }
 }
+
+// Exact ties in the digest ranking fall to the digest id, larger first - deterministically, instead of
+// whatever the unstable partial_sort left: three digests embedded to the same vector come out newest id first.
+TEST(DigestsUnit, ExactTiesFallToTheDigestId) {
+    auto diaryDir = makeDigestsDiaryDir("digests_tie_diary");
+    writeDigest(diaryDir, "digest-L1-0003 Gamma summary", "# Gamma\ngamma text");
+    writeDigest(diaryDir, "digest-L1-0001 Alpha summary", "# Alpha\nalpha text");
+    writeDigest(diaryDir, "digest-L1-0002 Beta summary", "# Beta\nbeta text");
+
+    auto openAI = _new<OpenAIMock>();
+    Diary diary({ .diaryDir = diaryDir, .openAI = openAI });
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(3).WillRepeatedly(Invoke([](auto&&...) {
+        return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0, 0.0 });
+    }));
+
+    Digests digests({ .diaryDir = diaryDir });
+    const std::valarray<double> queryVector { 1.0, 0.0, 0.0 };
+    const auto found = util::await_synchronously(digests.related(diary, queryVector, 10));
+    ASSERT_EQ(found.size(), 3);
+    EXPECT_EQ(found[0].digest.id, "digest-L1-0003");
+    EXPECT_EQ(found[1].digest.id, "digest-L1-0002");
+    EXPECT_EQ(found[2].digest.id, "digest-L1-0001");
+}

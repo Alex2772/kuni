@@ -66,6 +66,18 @@ double lexicalOverlap(const ASet<AString>& queryTokens, const ASet<AString>& ent
 }
 
 /**
+ * @brief The ranking order of a query's results: relatedness first; exact ties fall to the entry_grep order -
+ *        the note with the larger name (entries are named by their timestamp, so that is the newer note) first
+ *        - deterministically, instead of whichever way the directory happened to be read.
+ */
+constexpr auto queryRanking = [](const Diary::EntryExAndRelatedness& a, const Diary::EntryExAndRelatedness& b) {
+    if (a.relatedness != b.relatedness) {
+        return a.relatedness > b.relatedness;
+    }
+    return a.entry->fileStemOrId() > b.entry->fileStemOrId();
+};
+
+/**
  * @brief The words of a query that name something: its tokens without the stop words ({@link util::STOP_WORDS},
  *       the list shared with the page lifecycle's entity pass).
  */
@@ -421,7 +433,7 @@ AFuture<AVector<Diary::EntryExAndRelatedness>> Diary::query(const std::valarray<
         };
     }) | ranges::to<AVector<EntryExAndRelatedness>>;
     auto maxEntryCountCappedIt = result.begin() + std::min(opts.maxEntryCount, result.size());
-    ranges::partial_sort(result, maxEntryCountCappedIt, [](const auto& a, const auto& b) { return a.relatedness > b.relatedness; });
+    ranges::partial_sort(result, maxEntryCountCappedIt, queryRanking);
     result.erase(maxEntryCountCappedIt, result.end());
     AUI_ASSERT(result.size() <= opts.maxEntryCount);
     // avoid returning results that equal to the query.
@@ -465,7 +477,7 @@ AFuture<AVector<Diary::EntryExAndRelatedness>> Diary::query(const AString& query
         candidate.relatedness += overlap * config().diaryLexicalWeight;
     }
 
-    ranges::sort(candidates, [](const auto& a, const auto& b) { return a.relatedness > b.relatedness; });
+    ranges::sort(candidates, queryRanking);
     if (candidates.size() > opts.maxEntryCount) {
         candidates.resize(opts.maxEntryCount);
     }
