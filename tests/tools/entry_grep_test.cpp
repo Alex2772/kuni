@@ -9,6 +9,7 @@
 
 #include "../OpenAIMock.h"
 #include "../common.h"
+#include "config.h"
 #include "AUI/Thread/AAsyncHolder.h"
 #include "AUI/Thread/AEventLoop.h"
 #include "util/await_synchronously.h"
@@ -60,6 +61,28 @@ int countOccurrences(AStringView haystack, AStringView needle) {
         ++count;
     }
     return count;
+}
+
+/**
+ * @brief Sets misc.grep_colines_cap for the scope of the object: config() is a process-wide singleton shared by
+ *        all suites, so the previous value is restored when the guard dies.
+ */
+struct ColinesCapGuard {
+    explicit ColinesCapGuard(int cap) : saved(config().grepColinesCap) {
+        const_cast<Config&>(config()).grepColinesCap = cap;
+    }
+    ~ColinesCapGuard() { const_cast<Config&>(config()).grepColinesCap = saved; }
+    int saved;
+};
+
+/**
+ * @brief Two notes of the same byte length carrying the same term the same number of times: the first spreads it
+ *        over five mentioning lines, the second packs it into two. The third note keeps idf positive.
+ */
+void saveColinesFixture(Diary& diary) {
+    saveEntry(diary, "1000", "парк\nпарк\nпарк\nпарк\nпарк");
+    saveEntry(diary, "2000", "парк парк парк\nпарк парк");
+    saveEntry(diary, "3000", "Ничего примечательного.");
 }
 }   // namespace
 
@@ -192,6 +215,73 @@ TEST(EntryGrepTest, TermsOnOneLineAboveApart) {
     EXPECT_LT(result.find("## [[1000]]"), result.find("## [[1100]]")) << "result = " << result;
     // the snippet is the line the hit was ranked by: the co-line, not the note's first line
     EXPECT_TRUE(result.contains("**Парк** и **Белк**а встретились.")) << "result = " << result;
+}
+
+// =====================================================================
+// misc.grep_colines_cap: the co-occurrence bonus counts the lines that carry every matched term; a positive
+// cap saturates it the way BM25 saturates the term frequency - relevance over the volume of mentions.
+// =====================================================================
+
+// The cap at 0 (the default) counts every mentioning line: of two notes equal in length, occurrences, links
+// and name hits, the one that spreads the term over more lines outranks the one that packs it into fewer.
+TEST(EntryGrepTest, CoLinesBonusCountsEveryLineAtCapZero) {
+    auto openAI = _new<OpenAIMock>();
+    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+    saveColinesFixture(diary);
+
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+
+    auto tool = tools::entryGrep(diary);
+    OpenAITools tools {};
+
+    ColinesCapGuard cap(0);
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"pattern", "парк"} })));
+
+    EXPECT_TRUE(result.contains("notes_matched=\"2\"")) << "result = " << result;
+    ASSERT_NE(result.find("## [[1000]]"), AString::NPOS) << "result = " << result;
+    ASSERT_NE(result.find("## [[2000]]"), AString::NPOS) << "result = " << result;
+    EXPECT_LT(result.find("## [[1000]]"), result.find("## [[2000]]")) << "result = " << result;
+}
+
+// A negative cap is treated as zero: every line counts, the order is today's.
+TEST(EntryGrepTest, NegativeCapIsTreatedAsZero) {
+    auto openAI = _new<OpenAIMock>();
+    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+    saveColinesFixture(diary);
+
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+
+    auto tool = tools::entryGrep(diary);
+    OpenAITools tools {};
+
+    ColinesCapGuard cap(-3);
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"pattern", "парк"} })));
+
+    ASSERT_NE(result.find("## [[1000]]"), AString::NPOS) << "result = " << result;
+    ASSERT_NE(result.find("## [[2000]]"), AString::NPOS) << "result = " << result;
+    EXPECT_LT(result.find("## [[1000]]"), result.find("## [[2000]]")) << "result = " << result;
+}
+
+// With the cap at 2 both notes saturate on the same bonus and their BM25 parts are equal (same length, same
+// occurrence count), so the scores tie and the order falls to the tie-breaks: links are equal, the larger
+// name (the newer note) goes first.
+TEST(EntryGrepTest, CoLinesBonusSaturatesAtCap) {
+    auto openAI = _new<OpenAIMock>();
+    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+    saveColinesFixture(diary);
+
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+
+    auto tool = tools::entryGrep(diary);
+    OpenAITools tools {};
+
+    ColinesCapGuard cap(2);
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"pattern", "парк"} })));
+
+    EXPECT_TRUE(result.contains("notes_matched=\"2\"")) << "result = " << result;
+    ASSERT_NE(result.find("## [[1000]]"), AString::NPOS) << "result = " << result;
+    ASSERT_NE(result.find("## [[2000]]"), AString::NPOS) << "result = " << result;
+    EXPECT_LT(result.find("## [[2000]]"), result.find("## [[1000]]")) << "result = " << result;
 }
 
 // Authority helps only inside equal relevance: a note with far more links but plainly lower relevance stays below.

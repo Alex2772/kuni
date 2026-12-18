@@ -31,6 +31,7 @@
   X(float, diaryPlagiarismThreshold, 0.97, "misc.diary_plagiarism_threshold") \
   X(float, diaryMinRelatedness, 0.80, "misc.diary_min_relatedness") \
   X(float, diaryLexicalWeight, 0.5f, "misc.diary_lexical_weight") \
+  X(int, grepColinesCap, 0, "misc.grep_colines_cap") \
   X(size_t, chatMaxHistoryLength, 2000, "misc.chat_max_history_length") \
   X(AOptional<float>, llmTemperature, 0.2, "misc.llm_temperature") \
   X(AOptional<float>, llmTopP, std::nullopt, "misc.llm_top_p") \

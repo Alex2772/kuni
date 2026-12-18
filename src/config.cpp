@@ -291,6 +291,13 @@ static const std::unordered_map<AStringView, AStringView> CONFIG_COMMENTS = {
       "results that happen to have a close embedding.",
     },
     {
+      "misc.grep_colines_cap",
+      "Cap on the co-occurrence bonus of entry_grep: at most this many lines per note count as lines that\n"
+      "carry every matched term of the query. 0 (or a negative value) counts every such line, as before -\n"
+      "a positive value saturates the bonus the way BM25 saturates the term frequency, so a digest that\n"
+      "mentions a name on fifty lines stops outranking the entry that states a fact once.",
+    },
+    {
       "misc.chat_max_history_length",
       "Maximum number of characters loaded per chat loaded.\n"
       "Older messages beyond this limit are omitted.",

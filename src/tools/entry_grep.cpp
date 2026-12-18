@@ -18,7 +18,9 @@
 // opens a hit with the tool its kind names (the footer). Relevance has more weight than the number of links: the
 // score is idf-saturated term occurrences (BM25's saturation and length normalisation), lines that carry all the
 // query's words at weight 1, a word in the note's own name at weight 2, and links at 0.1·ln(1 + links); ties go
-// newest first. A hit is a link and the passage that answers the query: the heading `## [[name]]` (the same name
+// newest first. The co-occurrence part is capped per note by misc.grep_colines_cap (0 counts every such line):
+// relevance over the volume of mentions. A hit is a link and the passage that answers the query: the heading
+// `## [[name]]` (the same name
 // the open tool takes), then the note's line that holds the most of the query's terms - a window around every
 // term still not visible, at most three fragments per line, the words of the query in bold where the match
 // begins at a word boundary (an alphabetic term also as a prefix of a longer word, a term with a digit only as
@@ -35,6 +37,7 @@
 #include <numeric>
 #include <range/v3/view/take.hpp>
 
+#include "config.h"
 #include "entry_common.h"
 #include "page_common.h"
 #include "search_passage.h"
@@ -298,6 +301,11 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
             // that carry all the words at weight 1, the note's own name at weight 2, links at 0.1·ln(1 + links).
             constexpr double BM25_K = 1.2;
             constexpr double BM25_B = 0.75;
+            // Alex2772 (18 Dec 2026): relevance over the volume of mentions. With the cap at 0 every line
+            // carrying all the query's words counts, so a digest that mentions a name on fifty lines always
+            // outranks the entry that states a fact once; a positive cap saturates the co-occurrence bonus
+            // the way BM25 saturates the term frequency. A negative value is treated as zero (no cap).
+            const int coLinesCap = std::max(config().grepColinesCap, 0);
             const double avgLen = double(std::accumulate(candidates.begin(), candidates.end(), std::int64_t {},
                                                          [](std::int64_t sum, const Candidate& c) { return sum + c.len; })) /
                                   double(candidates.size());
@@ -323,7 +331,8 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
                         nameBonus += idfT;
                     }
                 }
-                score += 1.0 * idfMass * candidate.coLines;
+                const double coLines = coLinesCap > 0 ? std::min(candidate.coLines, coLinesCap) : candidate.coLines;
+                score += 1.0 * idfMass * coLines;
                 score += 2.0 * nameBonus;
                 score += 0.1 * std::log1p(double(candidate.links));
                 candidate.score = score;

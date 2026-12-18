@@ -197,7 +197,9 @@ around the rarest of them, with every occurrence of a query word in bold (`**т�
 link, a word that is an alias bolds the alias) — so the snippet is the reason the note matched, as in a search
 engine; the footer explains by the name's shape which tool opens it. Relevance has more weight than the number of
 links: the hits are ranked by how strongly the query's words occur (saturated, the note's length taken into
-account), lines that carry all the words counting extra and a word in the note's own name lifting it, with only a
+account), lines that carry all the words counting extra — `misc.grep_colines_cap` caps how many of those lines
+count per note (0, the default, counts every one of them: relevance over the volume of mentions) — and a word in
+the note's own name lifting it, with only a
 small bonus for inbound links (a digest is also linked by each of its sources); ties go newest first. A page the
 query names by its exact title or alias — compared compactly, as `page_find` compares names — is the first hit even
 when its text matches none of the words. `entry_search` is the semantic first call on most questions, and its cards
