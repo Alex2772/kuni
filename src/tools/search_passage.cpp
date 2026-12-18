@@ -485,10 +485,17 @@ int countVariantOccurrences(AStringView folded, const TermVariants& term) {
         }
     }
     // the positions are deduplicated: an exact spelling and its stem matching at the same position count as
-    // one occurrence
-    for (const auto& stem : term.stems) {
-        for (auto pos = folded.find(stem); pos != AString::NPOS; pos = folded.find(stem, pos + stem.size())) {
-            if (util::stemContinuesWithALetter(folded, pos, stem.size())) {
+    // one occurrence. One scan of the shortest stem covers the whole stem contribution: the stems are prefixes
+    // of the term and of each other, so every valid occurrence of a longer stem is a valid occurrence of the
+    // shortest one at the same position (the letter that follows the shorter stem there is the longer stem's
+    // last letter). The bolding is untouched - boldPlain checks every stem per position and keeps the longest
+    // match.
+    if (!term.stems.empty()) {
+        const auto& shortest = *std::min_element(term.stems.begin(), term.stems.end(), [](const AString& a, const AString& b) {
+            return a.size() < b.size();
+        });
+        for (auto pos = folded.find(shortest); pos != AString::NPOS; pos = folded.find(shortest, pos + shortest.size())) {
+            if (util::stemContinuesWithALetter(folded, pos, shortest.size())) {
                 positions << pos;
             }
         }

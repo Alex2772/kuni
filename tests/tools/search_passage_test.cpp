@@ -214,3 +214,12 @@ TEST(SearchPassageTest, SearchCardPassageBoldsWithStemsWhenTheKeyIsOn) {
         EXPECT_FALSE(result.contains("**")) << "result = " << result;
     }
 }
+
+// The stem count honours both stem lengths: a position valid for the longer stem and one valid only for the
+// shorter both count, a truncated whole word where no letter follows the stem does not.
+TEST(SearchPassageTest, StemCountCoversBothStemLengths) {
+    const auto term = variantsOf("картотека", true);
+    const auto folded = entry_tools::foldCase("картотеки и картотекой и картотек у окна");
+    // картотеки: «картотек» + «и»; картотекой: «картотек» + «о»; «картотек» alone: no letter follows
+    EXPECT_EQ(search_passage::countVariantOccurrences(folded, term), 2);
+}
