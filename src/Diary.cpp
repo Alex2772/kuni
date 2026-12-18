@@ -21,6 +21,7 @@
 #include "util/stop_words.h"
 #include "util/tokenize.h"
 #include "util/visible_text.h"
+#include "util/word_stems.h"
 
 #include <range/v3/all.hpp>
 
@@ -40,9 +41,11 @@ namespace {
  * Uses Jaccard-like overlap biased towards the query: the fraction of query tokens that are
  * also present in the entry. This rewards entries that literally mention the keywords/names the
  * user asked about (e.g., "kiriko", "overwatch"), regardless of how the embedding model happened
- * to place them in vector space.
+ * to place them in vector space. With `inflection` (misc.search_inflection) a query token also
+ * matches an entry token that begins with one of its stems and continues with a letter
+ * (#util::wordStartsWithAStem, the rule the search passages share).
  */
-double lexicalOverlap(const ASet<AString>& queryTokens, const ASet<AString>& entryTokens) {
+double lexicalOverlap(const ASet<AString>& queryTokens, const ASet<AString>& entryTokens, bool inflection) {
     if (queryTokens.empty()) {
         return 0.0;
     }
@@ -50,6 +53,13 @@ double lexicalOverlap(const ASet<AString>& queryTokens, const ASet<AString>& ent
     for (const auto& token : queryTokens) {
         if (entryTokens.contains(token)) {
             ++matches;
+        } else if (inflection) {
+            for (const auto& entryToken : entryTokens) {
+                if (util::wordStartsWithAStem(entryToken, token)) {
+                    ++matches;
+                    break;
+                }
+            }
         }
     }
     return double(matches) / double(queryTokens.size());
@@ -444,8 +454,11 @@ AFuture<AVector<Diary::EntryExAndRelatedness>> Diary::query(const AString& query
     overFetchOpts.maxEntryCount = std::max(opts.maxEntryCount * 10, opts.maxEntryCount + 32);
     auto candidates = co_await this->query(queryEmbedding, overFetchOpts);
 
+    // misc.search_inflection lets the lexical boost match an inflected form of the query's word: read at
+    // call time, the way diaryLexicalWeight below is
+    const bool inflection = config().searchInflection;
     for (auto& candidate : candidates) {
-        const auto overlap = lexicalOverlap(queryTokens, util::tokenize(candidate.entry->freeformBody));
+        const auto overlap = lexicalOverlap(queryTokens, util::tokenize(candidate.entry->freeformBody), inflection);
         // blend: embedding similarity stays the dominant signal, lexical overlap boosts entries
         // that literally mention the query's keywords/names (e.g., "Kiriko"), and penalizes (by
         // omission of the boost) those that merely happen to be nearby in embedding space.

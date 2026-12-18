@@ -303,7 +303,8 @@ static const std::unordered_map<AStringView, AStringView> CONFIG_COMMENTS = {
       "in the passages of entry_search: a letters-only term of at least 5 codepoints (in any script) also\n"
       "matches its stems - the term without its last 1 or 2 codepoints, at least 4 remaining - as the\n"
       "beginning of a longer word (\"картотека\" finds \"картотеку\"). Terms shorter than 5 codepoints and terms\n"
-      "carrying a digit or a separator never get stems; the exact spelling keeps matching either way.",
+      "carrying a digit or a separator never get stems; the exact spelling keeps matching either way. With\n"
+      "the flag on, the lexical boost of Diary::query matches the inflected forms of the query's words too.",
     },
     {
       "misc.search_card_lines",

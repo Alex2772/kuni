@@ -123,3 +123,81 @@ TEST(DiaryQueryLexicalTest, TokenizeSeesTheWordsInsideLinks) {
     EXPECT_TRUE(ascii.contains("anna"));
     EXPECT_TRUE(ascii.contains("goofy"));
 }
+
+/**
+ * @brief Knob of misc.search_inflection, restored when the object dies: config() is shared by all suites.
+ */
+struct InflectionKnob {
+    explicit InflectionKnob(bool value) : saved(config().searchInflection) {
+        const_cast<Config&>(config()).searchInflection = value;
+    }
+    ~InflectionKnob() { const_cast<Config&>(config()).searchInflection = saved; }
+    bool saved;
+};
+
+/**
+ * @brief The closer entry by embedding holds nothing of the query's word; the farther one holds the given
+ *        body - the lexical boost is what can put it first. The diary must outlive the query results.
+ */
+struct StemFixture {
+    explicit StemFixture(AString distantBody) : dir(APath("test_data") / "diary_query_lexical_stems") {
+        if (dir.isDirectoryExists()) {
+            dir.removeDirContentsRecursive();
+        } else {
+            dir.makeDirs();
+        }
+        save("1738000001", "кто такая? да так, никто особенный.", { 1.0, 0.0, 0.0 });
+        save("1738000002", std::move(distantBody), { 0.0, 1.0, 0.0 });
+        ON_CALL(*openAI, embedding(testing::_, testing::_)).WillByDefault([](auto&&...) {
+            return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.9, 0.0 });
+        });
+    }
+
+    void save(AString id, AString body, std::valarray<double> embedding) {
+        diary.save(Diary::EntryEx {
+          .id = std::move(id),
+          .metadata = {
+            .embedding = std::move(embedding),
+          },
+          .freeformBody = std::move(body),
+        });
+    }
+
+    AString firstIdOf(AStringView query) {
+        const auto found = util::await_synchronously(diary.query(AString(query), {}));
+        return found.empty() ? AString {} : found.first().entry->id;
+    }
+
+    APath dir;
+    _<OpenAIMock> openAI = _new<OpenAIMock>();
+    Diary diary { Diary::Init { .diaryDir = dir, .openAI = openAI } };
+};
+
+// misc.search_inflection in the lexical boost: with the flag on, the entry holding another form of the query
+// word («картотека» written «картотеку») is boosted above the closer-by-embedding entry that holds nothing of
+// the word.
+TEST(DiaryQueryLexicalTest, InflectedFormBoostsTheEntryWhenTheFlagIsOn) {
+    LexicalKnobs knobs;
+    InflectionKnob inflection(true);
+    StemFixture fixture("завела картотеку у окна.");
+    EXPECT_EQ(fixture.firstIdOf("картотека"), "1738000002");
+}
+
+// With the flag off the lexical boost matches exact tokens only: the inflected form gives no boost and the
+// embedding order stays.
+TEST(DiaryQueryLexicalTest, InflectedFormGivesNoBoostWhenTheFlagIsOff) {
+    LexicalKnobs knobs;
+    InflectionKnob inflection(false);
+    StemFixture fixture("завела картотеку у окна.");
+    EXPECT_EQ(fixture.firstIdOf("картотека"), "1738000001");
+}
+
+// A stem matches only as the beginning of a longer word: the entry's «ветк» is the query's «ветка» minus its
+// last codepoint as a truncated whole word, so no letter follows it and there is no boost even with the flag
+// on. («ветка» has exactly one stem: of five codepoints only the one-codepoint trim survives.)
+TEST(DiaryQueryLexicalTest, StemDoesNotMatchATruncatedWholeWord) {
+    LexicalKnobs knobs;
+    InflectionKnob inflection(true);
+    StemFixture fixture("завела ветк у окна.");
+    EXPECT_EQ(fixture.firstIdOf("ветка"), "1738000001");
+}

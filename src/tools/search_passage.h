@@ -13,7 +13,8 @@
 // The passage machinery of a search-engine hit, shared by #entry_grep and #entry_search: the query's terms
 // with the spellings they may match, the lines that carry them, a window around every term and the bolding
 // at word boundaries. Extracted from entry_grep.cpp when the entry_search cards became hits of the same
-// shape; #entry_grep prints byte for byte what it printed with this code inline.
+// shape; #entry_grep prints byte for byte what it printed with this code inline. The stem rule behind
+// `misc.search_inflection` lives in src/util/word_stems.h, shared with the lexical boost of Diary::query.
 
 namespace search_passage {
 
@@ -21,17 +22,6 @@ namespace search_passage {
  * @brief A term shorter than this is not searchable: the minimum a #entry_grep pattern or term is held to.
  */
 inline constexpr std::size_t MIN_TERM_CODEPOINTS = 2;
-
-/**
- * @brief A term shorter than this earns no inflection stems even with `misc.search_inflection` on.
- */
-inline constexpr std::size_t MIN_STEM_TERM_CODEPOINTS = 5;
-
-/**
- * @brief A stem shorter than this is not kept: of {@link MIN_STEM_TERM_CODEPOINTS}-codepoint terms only the
- *        one-codepoint trim survives.
- */
-inline constexpr std::size_t MIN_STEM_CODEPOINTS = 4;
 
 /**
  * @brief One term of the query with the spellings it may match in a note.
@@ -43,27 +33,27 @@ inline constexpr std::size_t MIN_STEM_CODEPOINTS = 4;
  * own byte length and is matched in the folded text, whose byte offsets are the source's: the passages and the
  * bolding wrap the spelling the note actually uses.
  *
- * Behind `misc.search_inflection` a letters-only term (in any script) of at least
- * {@link MIN_STEM_TERM_CODEPOINTS} codepoints also matches its stems - the term without its last one and two
- * codepoints, each trim kept while at least {@link MIN_STEM_CODEPOINTS} remain. A stem is its own list, next
- * to the spellings: an exact spelling and a stem matching at the same position count as one occurrence, and a
- * stem matches only as the beginning of a longer word - it must be followed by a letter codepoint
- * (#entry_tools::isWordCodepoint).
+ * Behind `misc.search_inflection` a letters-only term (in any script) of at least five codepoints
+ * (util::MIN_STEM_TERM_CODEPOINTS, src/util/word_stems.h) also matches its stems - the term without its last
+ * one and two codepoints, each trim kept while at least four remain. A stem is its own list, next to the
+ * spellings: an exact spelling and a stem matching at the same position count as one occurrence, and a stem
+ * matches only as the beginning of a longer word - it must be followed by a letter codepoint
+ * (util::isWordCodepoint).
  */
 struct TermVariants {
     AString term;                 ///< the folded term as written; the key of the df and the snippet maps
     AVector<AString> spellings;   ///< the variants, the term as written included
     AVector<AString> stems;       ///< inflection stems behind `misc.search_inflection`; empty while the key is
                                   ///< off, for a term carrying a non-letter or a separator, or shorter than
-                                  ///< {@link MIN_STEM_TERM_CODEPOINTS} codepoints
+                                  ///< util::MIN_STEM_TERM_CODEPOINTS codepoints
     bool alphabetic = false;      ///< the term is letters only: a prefix of a longer word may be bolded
 };
 
 /**
  * @brief The spellings of a folded term: the cartesian product of the first two separator runs expanded over
  *        `{space, -, _, ., nothing, as written}` and the remaining runs as written. With `inflection` (the
- *        `misc.search_inflection` knob) a letters-only term of at least {@link MIN_STEM_TERM_CODEPOINTS}
- *        codepoints also gets its stems (see #TermVariants).
+ *        `misc.search_inflection` knob) a letters-only term of at least five codepoints also gets its stems
+ *        (see #TermVariants).
  */
 TermVariants makeTermVariants(const AString& foldedTerm, bool inflection = false);
 

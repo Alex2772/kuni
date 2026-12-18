@@ -214,7 +214,9 @@ occurs in falls back to the beginning of the entry — what a purely semantic hi
 term as it is spelled; `misc.search_inflection` lets them also match inflected forms: a letters-only term of at
 least five codepoints (in any script) also matches its stems — the term without its last one or two codepoints,
 at least four remaining — as the beginning of a longer word («картотека» finds «картотеку»), and a stem the note
-uses is bolded the way a prefix match is. `entry_read`
+uses is bolded the way a prefix match is. The flag reaches into the lexical boost of `Diary::query` — the
+keyword re-ranking under `entry_search` and `ask` — so a query word in one form boosts an entry holding another
+form of the same word. `entry_read`
 ends with a «часть дайджеста» line listing the digests that cite the entry, highest level first — answered from the
 digests listing's source map, the sources of every digest resolved once per listing and dropped with it (the same
 map the link bonus builds on), never written into the entry. The reason is the same one sentence that governs the

@@ -9,6 +9,8 @@
 #include <algorithm>
 #include <cstdint>
 
+#include "util/word_stems.h"
+
 namespace search_passage {
 namespace {
 constexpr std::size_t SNIPPET_WINDOW = 240;
@@ -98,18 +100,6 @@ AString snippetFragments(
     return fragments;
 }
 
-char32_t nextCodepoint(AStringView bytes, std::size_t bytePos) noexcept;
-
-/**
- * @brief True when the occurrence of a stem is a valid one: a stem matches only as the beginning of a longer
- *        word - it must be followed by a letter codepoint (#entry_tools::isWordCodepoint), so the stem as a
- *        truncated whole word (nothing follows, a space, punctuation) is not an occurrence. The folded byte
- *        offsets are the source's, so the check on the folded text holds for the source.
- */
-bool validStemOccurrence(AStringView folded, std::size_t bytePos, std::size_t byteLen) noexcept {
-    return entry_tools::isWordCodepoint(nextCodepoint(folded, bytePos + byteLen));
-}
-
 /// The first position of any spelling of the term in the folded text, npos when none.
 std::size_t findVariant(AStringView folded, const TermVariants& term) {
     for (const auto& spelling : term.spellings) {
@@ -124,7 +114,7 @@ std::size_t findVariant(AStringView folded, const TermVariants& term) {
     // the stems, the beginning of a longer word only: a stem as a truncated whole word is not an occurrence
     for (const auto& stem : term.stems) {
         for (auto pos = folded.find(stem); pos != AString::NPOS; pos = folded.find(stem, pos + stem.size())) {
-            if (validStemOccurrence(folded, pos, stem.size())) {
+            if (util::stemContinuesWithALetter(folded, pos, stem.size())) {
                 return pos;
             }
         }
@@ -187,7 +177,7 @@ bool hasBoldableOccurrence(AStringView text, const TermVariants& term) {
     }
     for (const auto& stem : term.stems) {
         for (auto pos = folded.find(stem); pos != AString::NPOS; pos = folded.find(stem, pos + stem.size())) {
-            if (!validStemOccurrence(folded, pos, stem.size())) {
+            if (!util::stemContinuesWithALetter(folded, pos, stem.size())) {
                 continue;
             }
             if (boldableOccurrence(text.bytes(), pos, stem.size(), term)) {
@@ -238,7 +228,7 @@ AString boldPlain(AStringView text, const AVector<TermVariants>& terms) {
                     continue;
                 }
                 for (auto pos = folded.find(stem); pos != AString::NPOS; pos = folded.find(stem, pos + stem.size())) {
-                    if (!validStemOccurrence(folded, pos, stem.size())) {
+                    if (!util::stemContinuesWithALetter(folded, pos, stem.size())) {
                         continue;
                     }
                     if (!boldableOccurrence(bytes, start + pos, stem.size(), term)) {
@@ -401,34 +391,14 @@ AVector<int> selectPassageLines(
 }
 
 /**
- * @brief The inflection stems of a folded term behind `misc.search_inflection`: the term without its last one
- *        and two codepoints, each trim kept while at least {@link MIN_STEM_CODEPOINTS} remain. Empty unless
- *        the key is on and the term is letters only (no digits, separators or punctuation, in any script) of
- *        at least {@link MIN_STEM_TERM_CODEPOINTS} codepoints. A stem matches only as the beginning of a
- *        longer word, so «картотека» finds «картотеку» without loosening the exact spelling.
+ * @brief The inflection stems of a folded term behind `misc.search_inflection`: the rule itself lives in
+ *        #util::wordStems (shared with the lexical boost of Diary::query); this wrapper is the flag.
  */
 AVector<AString> makeStems(const AString& foldedTerm, bool inflection) {
-    AVector<AString> stems;
     if (!inflection) {
-        return stems;
+        return {};
     }
-    const auto total = entry_tools::codepointLength(foldedTerm);
-    if (total < MIN_STEM_TERM_CODEPOINTS) {
-        return stems;
-    }
-    bool alphabetic = true;
-    for (AChar c : AUtf8View(foldedTerm.bytes())) {
-        alphabetic = alphabetic && entry_tools::isLetterCodepoint(c.codepoint());
-    }
-    if (!alphabetic) {
-        return stems;
-    }
-    for (std::size_t cut = 1; cut <= 2; ++cut) {
-        if (total - cut >= MIN_STEM_CODEPOINTS) {
-            stems << cpSlice(foldedTerm, 0, total - cut);
-        }
-    }
-    return stems;
+    return util::wordStems(foldedTerm);
 }
 
 }   // namespace
@@ -518,7 +488,7 @@ int countVariantOccurrences(AStringView folded, const TermVariants& term) {
     // one occurrence
     for (const auto& stem : term.stems) {
         for (auto pos = folded.find(stem); pos != AString::NPOS; pos = folded.find(stem, pos + stem.size())) {
-            if (validStemOccurrence(folded, pos, stem.size())) {
+            if (util::stemContinuesWithALetter(folded, pos, stem.size())) {
                 positions << pos;
             }
         }
