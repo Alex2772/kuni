@@ -35,7 +35,8 @@ constexpr std::size_t MAX_DIGESTS_SHOWN = 3;
 
 // Alex2772 (14 Dec 2026): the passage budgets of a card, so the listing does not balloon: a card of the main
 // list may show three lines of about 400 codepoints, a page's attached-entries tail one line of about 200.
-// The cut happens before the bolding, so `**` never dangles.
+// The cut happens before the bolding, so `**` never dangles. The main-card budgets are the defaults behind
+// misc.search_card_lines / misc.search_card_chars; the tail keeps its fixed one line / 200 codepoints.
 constexpr std::size_t CARD_PASSAGE_LINES = 3;
 constexpr std::size_t CARD_PASSAGE_CODEPOINTS = 400;
 constexpr std::size_t TAIL_PASSAGE_LINES = 1;
@@ -252,12 +253,16 @@ OpenAITools::Tool tools::entrySearch(Diary& diary) {
                 co_return "No diary entries were found for \"{}\". If you look for an exact word or name, try #entry_grep."_format(query);
             }
 
+            // the budgets of a main-list card come from misc.search_card_lines / misc.search_card_chars, read
+            // at call time the way the other knobs are; a value below 1 means the default. The tail cards of
+            // the per-page sections below keep their fixed one line / 200 codepoints.
+            const std::size_t cardLines = config().searchCardLines >= 1 ? std::size_t(config().searchCardLines) : CARD_PASSAGE_LINES;
+            const std::size_t cardChars = config().searchCardChars >= 1 ? std::size_t(config().searchCardChars) : CARD_PASSAGE_CODEPOINTS;
+
             out += "<diary_search shown=\"{}\">\n"_format(visible.size());
             ASet<AString> shownIds;
             for (const auto& hit : visible) {
-                out += renderCard(hit,
-                                  pages,
-                                  cardPassage(*hit.entry, terms, termDf, CARD_PASSAGE_LINES, CARD_PASSAGE_CODEPOINTS));
+                out += renderCard(hit, pages, cardPassage(*hit.entry, terms, termDf, cardLines, cardChars));
                 shownIds << hit.entry->id;
             }
             out += "</diary_search>";

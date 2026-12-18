@@ -306,6 +306,17 @@ static const std::unordered_map<AStringView, AStringView> CONFIG_COMMENTS = {
       "carrying a digit or a separator never get stems; the exact spelling keeps matching either way.",
     },
     {
+      "misc.search_card_lines",
+      "How many lines at most the passage of an entry_search card of the main list shows (a page's\n"
+      "attached-entries tail always shows one). A value below 1 means the default of 3.",
+    },
+    {
+      "misc.search_card_chars",
+      "The passage of an entry_search card of the main list is cut to about this many codepoints before the\n"
+      "bolding, so ** never dangles (a page's attached-entries tail is cut to 200). A value below 1 means the\n"
+      "default of 400.",
+    },
+    {
       "misc.chat_max_history_length",
       "Maximum number of characters loaded per chat loaded.\n"
       "Older messages beyond this limit are omitted.",

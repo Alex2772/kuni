@@ -207,7 +207,9 @@ are hits of the same shape: the heading `## [[name]]` is exactly the name `entry
 under it keeps `id=`, `relatedness=`, a `page="…"` attribute per shown page the entry is attached to and the read
 stats (one line, so a reader that parses `id=` keeps working), and the passage below is the place of the entry that
 matches the query's words — the same windows and word-boundary bolding as `entry_grep`, at most three lines and
-about 400 codepoints per card (a page's attached-entries tail: one line, about 200); an entry none of the words
+about 400 codepoints per card — the budgets of `misc.search_card_lines` and `misc.search_card_chars`, a value
+below 1 meaning those defaults of 3 and 400 (a page's attached-entries tail stays at one line, about 200); an
+entry none of the words
 occurs in falls back to the beginning of the entry — what a purely semantic hit has to offer. Both tools match a
 term as it is spelled; `misc.search_inflection` lets them also match inflected forms: a letters-only term of at
 least five codepoints (in any script) also matches its stems — the term without its last one or two codepoints,

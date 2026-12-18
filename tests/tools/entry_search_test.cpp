@@ -8,6 +8,7 @@
 #include <Pages.h>
 #include "../OpenAIMock.h"
 #include "../common.h"
+#include "config.h"
 #include "AUI/Common/AByteBuffer.h"
 #include "AUI/IO/AFileOutputStream.h"
 #include "AUI/Thread/AAsyncHolder.h"
@@ -106,6 +107,25 @@ AString passageAfterAttrLine(AStringView result, AStringView id) {
     }
     return AString(result.substr(attrEnd + 1, passageEnd - attrEnd - 1));
 }
+
+/**
+ * @brief Sets misc.search_card_lines / misc.search_card_chars for the scope of the object: config() is a
+ *        process-wide singleton shared by all suites, so the previous values are restored when the guard dies.
+ */
+struct CardBudgetGuard {
+    CardBudgetGuard(int lines, int chars) : savedLines(config().searchCardLines), savedChars(config().searchCardChars) {
+        auto& cfg = const_cast<Config&>(config());
+        cfg.searchCardLines = lines;
+        cfg.searchCardChars = chars;
+    }
+    ~CardBudgetGuard() {
+        auto& cfg = const_cast<Config&>(config());
+        cfg.searchCardLines = savedLines;
+        cfg.searchCardChars = savedChars;
+    }
+    int savedLines;
+    int savedChars;
+};
 }   // namespace
 
 TEST(EntrySearchTest, ToolMetadata) {
@@ -950,4 +970,126 @@ TEST(EntrySearchTest, TailCardPassageIsOneLineWithinItsBudget) {
     const auto stripped = longLine.replacedAll("**", "");
     EXPECT_LE(entry_tools::codepointLength(stripped), std::size_t(202)) << "passage = " << longLine;
     EXPECT_GE(entry_tools::codepointLength(stripped), std::size_t(150)) << "passage = " << longLine;
+}
+
+// =====================================================================
+// misc.search_card_lines / misc.search_card_chars: the passage budget of a main-list card. The tail cards
+// of a page's attached-entries section stay at their fixed one line / 200 codepoints whatever the knobs say.
+// =====================================================================
+
+// misc.search_card_lines: no line of the note carries every term of the three-word query, so the passage
+// covers them line by line - all three at the default, two with the knob at 2, all three again with the knob
+// at 0 (a value below 1 means the default).
+TEST(EntrySearchTest, CardPassageLinesKnob) {
+    auto openAI = _new<OpenAIMock>();
+    Diary diary({ .diaryDir = makeDiaryDir("entry_search_card_lines_diary"), .openAI = openAI });
+
+    saveEntry(diary, "1738000101", "Парк у дома.\nБелка на скамейке.\nХорёк у подъезда.", std::valarray<double> { 1.0, 0.0, 0.0 });
+
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).WillRepeatedly([](auto&&...) {
+        return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0, 0.0 });
+    });
+
+    auto tool = tools::entrySearch(diary);
+    OpenAITools tools {};
+
+    const auto run = [&] {
+        return util::await_synchronously(
+            tool.handler(ctxFor(tools, AJson::Object { { "query", "парк белка хорёк" }, { "max_results", AJson() } })));
+    };
+
+    // the default of three lines
+    EXPECT_EQ(
+        passageAfterAttrLine(run(), "1738000101"), "**Парк** у дома.\n**Белка** на скамейке.\n**Хорёк** у подъезда.");
+
+    {
+        CardBudgetGuard guard(2, 400);
+        EXPECT_EQ(passageAfterAttrLine(run(), "1738000101"), "**Парк** у дома.\n**Белка** на скамейке.");
+    }
+    {
+        CardBudgetGuard guard(0, 400);
+        EXPECT_EQ(
+            passageAfterAttrLine(run(), "1738000101"),
+            "**Парк** у дома.\n**Белка** на скамейке.\n**Хорёк** у подъезда.");
+    }
+}
+
+// misc.search_card_chars: the card is cut to about the given codepoint count before the bolding, `…` where
+// something was cut away - only the first fragment's window survives the budget of 160.
+TEST(EntrySearchTest, CardPassageCharsKnob) {
+    auto openAI = _new<OpenAIMock>();
+    Diary diary({ .diaryDir = makeDiaryDir("entry_search_card_chars_diary"), .openAI = openAI });
+
+    AString filler;
+    for (int i = 0; i < 62; ++i) {
+        filler += "токен{} "_format(i);
+    }
+    saveEntry(
+        diary,
+        "1738000102",
+        "Уса " + filler + "Белка " + filler + "Парк " + filler + "конец записи.",
+        std::valarray<double> { 1.0, 0.0, 0.0 });
+
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).WillRepeatedly([](auto&&...) {
+        return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0, 0.0 });
+    });
+
+    auto tool = tools::entrySearch(diary);
+    OpenAITools tools {};
+
+    CardBudgetGuard guard(3, 160);
+    auto result = util::await_synchronously(
+        tool.handler(ctxFor(tools, AJson::Object { { "query", "уса белка парк" }, { "max_results", AJson() } })));
+
+    const auto passage = passageAfterAttrLine(result, "1738000102");
+    EXPECT_NE(passage.find("**Уса**"), AString::NPOS) << "passage = " << passage;
+    EXPECT_EQ(passage.find("**Белка**"), AString::NPOS) << "passage = " << passage;
+    EXPECT_EQ(passage.find("**Парк**"), AString::NPOS) << "passage = " << passage;
+    EXPECT_EQ(passage.find("конец записи"), AString::NPOS) << "passage = " << passage;
+    EXPECT_NE(passage.find("…"), AString::NPOS) << "passage = " << passage;
+    const auto stripped = passage.replacedAll("**", "");
+    EXPECT_LE(entry_tools::codepointLength(stripped), std::size_t(162)) << "passage = " << passage;
+    EXPECT_GE(entry_tools::codepointLength(stripped), std::size_t(150)) << "passage = " << passage;
+}
+
+// A value of 0 falls back to the defaults for both knobs: three lines for the three-term note, the cut at
+// about 400 codepoints for the long line - the same cards the budget tests assert at the defaults.
+TEST(EntrySearchTest, CardBudgetZeroFallsBackToTheDefaults) {
+    auto openAI = _new<OpenAIMock>();
+    Diary diary({ .diaryDir = makeDiaryDir("entry_search_card_budget_zero_diary"), .openAI = openAI });
+
+    saveEntry(diary, "1738000103", "Уса у пруда.\nБелка на ветке.\nПарк за рекой.", std::valarray<double> { 1.0, 0.0, 0.0 });
+    AString filler;
+    for (int i = 0; i < 62; ++i) {
+        filler += "токен{} "_format(i);
+    }
+    saveEntry(
+        diary,
+        "1738000104",
+        "Уса " + filler + "Белка " + filler + "Парк " + filler + "конец записи.",
+        std::valarray<double> { 1.0, 0.0, 0.0 });
+
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).WillRepeatedly([](auto&&...) {
+        return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0, 0.0 });
+    });
+
+    auto tool = tools::entrySearch(diary);
+    OpenAITools tools {};
+
+    CardBudgetGuard guard(0, 0);
+    auto result = util::await_synchronously(
+        tool.handler(ctxFor(tools, AJson::Object { { "query", "уса белка парк" }, { "max_results", AJson() } })));
+
+    // the lines knob at 0 means the default of three: every line of the three-term note is shown
+    EXPECT_EQ(passageAfterAttrLine(result, "1738000103"), "**Уса** у пруда.\n**Белка** на ветке.\n**Парк** за рекой.");
+
+    // the chars knob at 0 means the default of about 400: the same card the default budget asserts
+    const auto passage = passageAfterAttrLine(result, "1738000104");
+    EXPECT_NE(passage.find("**Уса**"), AString::NPOS) << "passage = " << passage;
+    EXPECT_NE(passage.find("**Белка**"), AString::NPOS) << "passage = " << passage;
+    EXPECT_EQ(passage.find("**Парк**"), AString::NPOS) << "passage = " << passage;
+    EXPECT_EQ(passage.find("конец записи"), AString::NPOS) << "passage = " << passage;
+    const auto stripped = passage.replacedAll("**", "");
+    EXPECT_LE(entry_tools::codepointLength(stripped), std::size_t(402)) << "passage = " << passage;
+    EXPECT_GE(entry_tools::codepointLength(stripped), std::size_t(350)) << "passage = " << passage;
 }
