@@ -386,8 +386,9 @@ AFuture<double> Digests::relatednessOf(Diary& diary, AString id, AString embeddi
     auto result = co_await diary.embedAndRelatedness(id, std::move(embeddingText), queryVector, std::move(notePath));
     if (result.embedding.size() != 0) {
         // the freshly obtained vector is remembered together with the input it was computed over, so the next
-        // search needs neither the sidecar store nor the embedding endpoint for this digest
-        cacheEmbedding(id, std::move(result.embedding), inputFingerprint);
+        // search needs neither the sidecar store nor the embedding endpoint for this digest; storedPrecision
+        // keeps the cache in the float32 precision the sidecar and every later query read
+        cacheEmbedding(id, EmbeddingStore::storedPrecision(std::move(result.embedding)), inputFingerprint);
     }
     co_return result.relatedness;
 }

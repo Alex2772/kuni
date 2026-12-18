@@ -111,6 +111,19 @@ public:
         store(id, Record { .wholeText = wholeText, .inputFingerprint = inputFingerprint });
     }
 
+    /**
+     * @brief The vector in the precision it is stored in: every component rounded through float32, the way
+     *       {@link store} writes and {@link load} reads it back.
+     * @details
+     * The embedding endpoint answers in doubles, the store keeps float32. A fresh embedding scored over the
+     * unrounded doubles would move in the second decimal of the relatedness on the very next query, which reads
+     * the float32 copy from the sidecar or from memory — enough for a card at a relatedness boundary to swap.
+     * Round on receipt, before scoring and before storing; a vector loaded from the sidecar is unchanged by
+     * construction, and rounding an already rounded vector changes nothing.
+     */
+    [[nodiscard]]
+    static std::valarray<double> storedPrecision(std::valarray<double> embedding);
+
     [[nodiscard]]
     APath pathTo(AStringView id) const { return mDir / "{}.bin"_format(id); }
 

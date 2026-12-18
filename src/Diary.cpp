@@ -501,7 +501,10 @@ AFuture<double> Diary::entryIsRelated(const std::valarray<double>& context, Entr
         // (exceptions and cancelled coroutines included) by the slot's destructor
         auto slot = co_await mEmbeddingGate->acquire();
         try {
-            entry.metadata.embedding = co_await openAI()->embedding({ .config = config().embedding }, input);
+            // rounded through float32 on receipt: the endpoint answers in doubles, the store keeps float32, and
+            // the next query would read the float32 copy and score the note differently
+            entry.metadata.embedding =
+                EmbeddingStore::storedPrecision(co_await openAI()->embedding({ .config = config().embedding }, input));
             save(entry);
         } catch (const AException& e) {
             // the entry stays without an embedding and is retried on the next query; never fail the whole query.
@@ -536,7 +539,10 @@ AFuture<Diary::EmbeddingAndRelatedness> Diary::embedAndRelatedness(AString id, A
     // (exceptions and cancelled coroutines included) by the slot's destructor
     auto slot = co_await mEmbeddingGate->acquire();
     try {
-        auto embedding = co_await openAI()->embedding({ .config = config().embedding }, std::move(text));
+        // rounded through float32 on receipt: what is scored here is also what the store writes and every
+        // later query reads back
+        auto embedding = EmbeddingStore::storedPrecision(
+            co_await openAI()->embedding({ .config = config().embedding }, std::move(text)));
         mEmbeddingStore.store(id, embedding, inputFingerprint);
         auto task = AUI_THREADPOOL_X [&] {
             return EmbeddingAndRelatedness {

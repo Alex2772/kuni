@@ -1229,3 +1229,46 @@ TEST(DiaryStorageUnit, EntryByNoteNameExactAndTolerant) {
     // nothing matches
     EXPECT_EQ(diary.entryByNoteName("2026-10-24 10-40-00 Anna moved to Moscow"), nullptr);
 }
+
+// The endpoint answers in doubles, the store keeps float32: a note freshly embedded scored over the unrounded
+// doubles would move in the second decimal of the relatedness on the very next query, which reads the float32
+// copy - enough for a card at a relatedness boundary to swap. The vector is rounded through float32 on receipt,
+// so the first query and every later one score over the same numbers.
+TEST(DiaryStorageUnit, FreshEmbeddingScoresInStoredPrecision) {
+    resetTestDir(TEST_DIR);
+    auto openAI = _new<OpenAIMock>();
+    const AString noteBody { "Заметка про ветку и окно." };
+    // the first component differs from its float32 rounding: 0.1f as a double is 0.100000001490116...
+    const std::valarray<double> noteEmbedding { 0.1 + 1e-9, 0.1, 0.0 };
+    const std::valarray<double> queryEmbedding { 0.1 + 1e-9, 0.9, 0.0 };
+    ON_CALL(*openAI, embedding).WillByDefault([=](auto, AString input) -> AFuture<std::valarray<double>> {
+        if (input == noteBody) {
+            return AFuture<std::valarray<double>>::fromValue(noteEmbedding);
+        }
+        return AFuture<std::valarray<double>>::fromValue(queryEmbedding);
+    });
+    Diary diary(Diary::Init { .diaryDir = TEST_DIR, .openAI = openAI });
+
+    // a hand-written note without a sidecar record: the first query embeds it and scores over what came back
+    AFileOutputStream(TEST_DIR / "заметка.md") << AString(noteBody + "\n");
+
+    const auto first = util::await_synchronously(diary.query(queryEmbedding, { .maxEntryCount = 5 }));
+    ASSERT_EQ(first.size(), 1);
+    const double fresh = first.first().relatedness;
+
+    // the second query scores over the float32 copy (the sidecar record written on the fresh embed)
+    const auto second = util::await_synchronously(diary.query(queryEmbedding, { .maxEntryCount = 5 }));
+    ASSERT_EQ(second.size(), 1);
+    EXPECT_EQ(second.first().relatedness, fresh);
+
+    // the in-memory vector is the sidecar's, component by component - and the rounding really happened
+    EmbeddingStore store(TEST_DIR / ".kuni" / "embeddings");
+    const auto stored = store.load("заметка");
+    ASSERT_TRUE(stored.hasValue());
+    const auto inMemory = first.first().entry->metadata.embedding;
+    ASSERT_EQ(inMemory.size(), stored->wholeText.size());
+    for (std::size_t i = 0; i < inMemory.size(); ++i) {
+        EXPECT_EQ(inMemory[i], stored->wholeText[i]) << "component " << i;
+    }
+    EXPECT_NE(inMemory[0], noteEmbedding[0]);
+}

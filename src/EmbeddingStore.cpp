@@ -117,6 +117,13 @@ bool EmbeddingStore::isCurrent(const Record& record, std::uint64_t fingerprintOf
     return noteModifiedAt <= 0 || record.storedAt <= 0 || noteModifiedAt <= record.storedAt;
 }
 
+std::valarray<double> EmbeddingStore::storedPrecision(std::valarray<double> embedding) {
+    for (double& component : embedding) {
+        component = static_cast<double>(static_cast<float>(component));
+    }
+    return embedding;
+}
+
 void EmbeddingStore::store(AStringView id, const Record& record) const {
     if (record.wholeText.size() == 0) {
         // vector #0 (the whole-text embedding) is mandatory in a record; chunks only ride along with it.
