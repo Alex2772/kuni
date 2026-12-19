@@ -7,7 +7,6 @@
 #include "Diary.h"
 
 #include <algorithm>
-#include <cmath>
 #include <sys/stat.h>
 
 #include "AUI/Common/AByteBuffer.h"
@@ -17,6 +16,7 @@
 #include "AUI/Util/kAUI.h"
 #include "util/cosine_similarity.h"
 #include "util/frontmatter.h"
+#include "util/relatedness_key.h"
 #include "util/visible_text.h"
 
 static constexpr auto LOG_TAG = "Digests";
@@ -351,10 +351,11 @@ AFuture<AVector<Digests::DigestAndRelatedness>> Digests::related(Diary& diary, c
     }
     auto maxCountCappedIt = result.begin() + std::min(maxCount, result.size());
     std::partial_sort(result.begin(), maxCountCappedIt, result.end(), [](const DigestAndRelatedness& a, const DigestAndRelatedness& b) {
-        // relatedness quantised to the four decimals the listing prints: the endpoint is not bit-reproducible
-        // and a re-embed moves the value at about 1e-7, which must not swap two digests that print equal
-        const auto aRank = std::lround(a.relatedness * 10000.0);
-        const auto bRank = std::lround(b.relatedness * 10000.0);
+        // the same quantised key the entry order uses (util/relatedness_key.h): the endpoint is not
+        // bit-reproducible and a re-embed moves the value at about 1e-7, which must not swap two digests
+        // that print equal
+        const auto aRank = util::relatednessKey(a.relatedness);
+        const auto bRank = util::relatednessKey(b.relatedness);
         if (aRank != bRank) {
             return aRank > bRank;
         }

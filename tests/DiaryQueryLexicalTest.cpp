@@ -228,11 +228,13 @@ TEST(DiaryQueryLexicalTest, ExactTiesListNewerFirst) {
     EXPECT_EQ(found[1].entry->id, "1738000001");
 }
 
-// Two notes whose relatedness differs by about 1e-9 print the same four decimals: the endpoint is not
-// bit-reproducible and a re-embed moves the value at that scale, so the listing quantises to the printed
-// precision and orders the tie by id - while a real difference (here about 1e-3) still ranks by relatedness.
-TEST(DiaryQueryLexicalTest, RelatednessNoiseBelowThePrintedPrecisionDoesNotOrderTheList) {
-    auto dir = APath("test_data") / "diary_query_lexical_noise";
+// One quantised relatedness key (three decimals - the printed precision is two) drives both the listing order
+// and the diaryMinRelatedness bar: the endpoint is not bit-reproducible, so a fresh and a stored vector of the
+// same note differ beyond the last printed digit and the raw values wobble at about 1e-7. A difference of 2e-4
+// prints equal and lists by id, a difference of 2e-3 ranks by relatedness, and a note whose key sits on the
+// bar's key stays listed while one below it drops.
+TEST(DiaryQueryLexicalTest, RelatednessKeyOrdersTheListAndSetsTheBar) {
+    auto dir = APath("test_data") / "diary_query_lexical_key";
     if (dir.isDirectoryExists()) {
         dir.removeDirContentsRecursive();
     } else {
@@ -240,27 +242,40 @@ TEST(DiaryQueryLexicalTest, RelatednessNoiseBelowThePrintedPrecisionDoesNotOrder
     }
     _<OpenAIMock> openAI = _new<OpenAIMock>();
     Diary diary { Diary::Init { .diaryDir = dir, .openAI = openAI } };
-    // the query below is passed as the vector { 1.0, 0.0, 0.0 }: the notes carry stored vectors whose cosines
-    // to it sit within 1e-9 (the pair) and about 1e-3 apart (the third)
-    diary.save(Diary::EntryEx {
-      .id = "1738000001",
-      .metadata = { .embedding = std::valarray<double> { 1.0, 0.1, 0.0 } },
-      .freeformBody = "запись номер один." });
-    diary.save(Diary::EntryEx {
-      .id = "1738000002",
-      .metadata = { .embedding = std::valarray<double> { 1.0, 0.10000001, 0.0 } },
-      .freeformBody = "запись номер два." });
-    diary.save(Diary::EntryEx {
-      .id = "1738000003",
-      .metadata = { .embedding = std::valarray<double> { 1.0, 0.11, 0.0 } },
-      .freeformBody = "запись номер три." });
+    // the query is passed as the vector { 1.0, 0.0, 0.0 }: a note with the vector { c, sqrt(1 - c*c), 0 } has
+    // the relatedness (c + 1) / 2 up to the last-bit noise of the cosine
+    const auto save = [&](const char* id, double cosine, const char* body) {
+        diary.save(Diary::EntryEx {
+          .id = id,
+          .metadata = { .embedding = std::valarray<double> { cosine, std::sqrt(1.0 - cosine * cosine), 0.0 } },
+          .freeformBody = body,
+        });
+    };
+    save("1738000001", 0.99500002, "запись номер один.");
+    save("1738000002", 0.99500001, "запись номер два.");   // the 1e-9 pair with 1738000001
+    save("1738000003", 0.99608, "запись номер три.");      // 2e-4 above 1738000004: prints equal
+    save("1738000004", 0.99568, "запись номер четыре.");
+    save("1738000006", 0.99104, "запись номер шесть.");   // 2e-3 below the pair: a real difference
+    save("1738000005", 0.59996, "запись номер пять.");    // the key sits on the bar's key (800)
+    save("1738000000", 0.5988, "запись номер ноль.");     // below the bar's key
+    // the bodies share no token with the query text, so the lexical boost stays out and the relatedness is the
+    // cosine alone; the notes carry stored vectors, the embedding endpoint is never called
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    const auto found = util::await_synchronously(diary.query(std::valarray<double> { 1.0, 0.0, 0.0 }, { .maxEntryCount = 10 }));
-    ASSERT_EQ(found.size(), 3);
+    const auto found = util::await_synchronously(
+        diary.query("парк", std::valarray<double> { 1.0, 0.0, 0.0 }, { .maxEntryCount = 10 }));
+    ASSERT_EQ(found.size(), 6);
+    // the 2e-4 pair prints equal and lists by id, the newer note first
+    EXPECT_EQ(found[0].entry->id, "1738000004");
+    EXPECT_EQ(found[1].entry->id, "1738000003");
     // the 1e-9 pair prints equal and lists by id, the newer note first
-    EXPECT_EQ(found[0].entry->id, "1738000002");
-    EXPECT_EQ(found[1].entry->id, "1738000001");
-    // the 1e-3 difference is real and still ranks first
-    EXPECT_EQ(found[2].entry->id, "1738000003");
+    EXPECT_EQ(found[2].entry->id, "1738000002");
+    EXPECT_EQ(found[3].entry->id, "1738000001");
+    // the 2e-3 difference is real and ranks by relatedness, above the note at the bar
+    EXPECT_EQ(found[4].entry->id, "1738000006");
+    EXPECT_EQ(found[5].entry->id, "1738000005");
+    // the note below the bar's key is dropped
+    for (const auto& hit : found) {
+        EXPECT_NE(hit.entry->id, "1738000000");
+    }
 }

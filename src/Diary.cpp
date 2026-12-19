@@ -3,7 +3,6 @@
 #include "AppBase.h"
 
 #include <array>
-#include <cmath>
 #include <cstdint>
 
 #include "AUI/Common/AMap.h"
@@ -19,6 +18,7 @@
 #include "util/file_mtime.h"
 #include "util/fold_case.h"
 #include "util/frontmatter.h"
+#include "util/relatedness_key.h"
 #include "util/stop_words.h"
 #include "util/tokenize.h"
 #include "util/visible_text.h"
@@ -67,19 +67,19 @@ double lexicalOverlap(const ASet<AString>& queryTokens, const ASet<AString>& ent
 }
 
 /**
- * @brief The ranking order of a query's results: relatedness quantised to the four decimals the listing prints,
- *        then the entry_grep order for everything that prints equal - the note with the larger name (entries
- *        are named by their timestamp, so that is the newer note) first - deterministically, instead of
- *        whichever way the directory happened to be read.
+ * @brief The ranking order of a query's results: the relatedness key quantised to three decimals (the listing
+ *        prints two), then the entry_grep order for everything that prints equal - the note with the larger
+ *        name (entries are named by their timestamp, so that is the newer note) first - deterministically,
+ *        instead of whichever way the directory happened to be read.
  * @details
  * The embedding endpoint is not bit-reproducible: a vector embedded on one call and the vector it is stored as
- * differ in the last bits, which moves a note's relatedness at about 1e-7 - below the printed precision, but
- * enough for the raw comparison to swap two cards that print equal between two calls of the same instance. The
- * cut at diaryMinRelatedness keeps using the raw value.
+ * differ in the last bits, which moves a note's relatedness at about 1e-7 — enough for the raw comparison to
+ * swap two cards that print equal between two calls of the same instance. The bar of diaryMinRelatedness
+ * compares the same keys (see #util::relatednessKey).
  */
 constexpr auto queryRanking = [](const Diary::EntryExAndRelatedness& a, const Diary::EntryExAndRelatedness& b) {
-    const auto aRank = std::lround(a.relatedness * 10000.0);
-    const auto bRank = std::lround(b.relatedness * 10000.0);
+    const auto aRank = util::relatednessKey(a.relatedness);
+    const auto bRank = util::relatednessKey(b.relatedness);
     if (aRank != bRank) {
         return aRank > bRank;
     }
@@ -493,7 +493,10 @@ AFuture<AVector<Diary::EntryExAndRelatedness>> Diary::query(const AString& query
 
     // drop entries clearly below the relevance bar - avoids returning "random" unrelated memories
     // just to fill up maxEntryCount.
-    while (!candidates.empty() && candidates.last().relatedness < config().diaryMinRelatedness) {
+    // the bar quantised the same way as the order: a note whose key sits on or above the bar's key stays
+    // listed, whatever the raw noise of the last embedding does to the value
+    const auto barKey = util::relatednessKey(config().diaryMinRelatedness);
+    while (!candidates.empty() && util::relatednessKey(candidates.last().relatedness) < barKey) {
         candidates.pop_back();
     }
 
