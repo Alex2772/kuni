@@ -3,6 +3,7 @@
 #include "AppBase.h"
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 
 #include "AUI/Common/AMap.h"
@@ -66,13 +67,21 @@ double lexicalOverlap(const ASet<AString>& queryTokens, const ASet<AString>& ent
 }
 
 /**
- * @brief The ranking order of a query's results: relatedness first; exact ties fall to the entry_grep order -
- *        the note with the larger name (entries are named by their timestamp, so that is the newer note) first
- *        - deterministically, instead of whichever way the directory happened to be read.
+ * @brief The ranking order of a query's results: relatedness quantised to the four decimals the listing prints,
+ *        then the entry_grep order for everything that prints equal - the note with the larger name (entries
+ *        are named by their timestamp, so that is the newer note) first - deterministically, instead of
+ *        whichever way the directory happened to be read.
+ * @details
+ * The embedding endpoint is not bit-reproducible: a vector embedded on one call and the vector it is stored as
+ * differ in the last bits, which moves a note's relatedness at about 1e-7 - below the printed precision, but
+ * enough for the raw comparison to swap two cards that print equal between two calls of the same instance. The
+ * cut at diaryMinRelatedness keeps using the raw value.
  */
 constexpr auto queryRanking = [](const Diary::EntryExAndRelatedness& a, const Diary::EntryExAndRelatedness& b) {
-    if (a.relatedness != b.relatedness) {
-        return a.relatedness > b.relatedness;
+    const auto aRank = std::lround(a.relatedness * 10000.0);
+    const auto bRank = std::lround(b.relatedness * 10000.0);
+    if (aRank != bRank) {
+        return aRank > bRank;
     }
     return a.entry->fileStemOrId() > b.entry->fileStemOrId();
 };

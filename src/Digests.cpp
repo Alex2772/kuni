@@ -7,6 +7,7 @@
 #include "Diary.h"
 
 #include <algorithm>
+#include <cmath>
 #include <sys/stat.h>
 
 #include "AUI/Common/AByteBuffer.h"
@@ -350,8 +351,12 @@ AFuture<AVector<Digests::DigestAndRelatedness>> Digests::related(Diary& diary, c
     }
     auto maxCountCappedIt = result.begin() + std::min(maxCount, result.size());
     std::partial_sort(result.begin(), maxCountCappedIt, result.end(), [](const DigestAndRelatedness& a, const DigestAndRelatedness& b) {
-        if (a.relatedness != b.relatedness) {
-            return a.relatedness > b.relatedness;
+        // relatedness quantised to the four decimals the listing prints: the endpoint is not bit-reproducible
+        // and a re-embed moves the value at about 1e-7, which must not swap two digests that print equal
+        const auto aRank = std::lround(a.relatedness * 10000.0);
+        const auto bRank = std::lround(b.relatedness * 10000.0);
+        if (aRank != bRank) {
+            return aRank > bRank;
         }
         // exact ties fall to the digest id, deterministically, instead of whichever way the
         // directory happened to be read

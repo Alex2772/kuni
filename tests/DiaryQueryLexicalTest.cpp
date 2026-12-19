@@ -227,3 +227,40 @@ TEST(DiaryQueryLexicalTest, ExactTiesListNewerFirst) {
     EXPECT_EQ(found[0].entry->id, "1738000002");
     EXPECT_EQ(found[1].entry->id, "1738000001");
 }
+
+// Two notes whose relatedness differs by about 1e-9 print the same four decimals: the endpoint is not
+// bit-reproducible and a re-embed moves the value at that scale, so the listing quantises to the printed
+// precision and orders the tie by id - while a real difference (here about 1e-3) still ranks by relatedness.
+TEST(DiaryQueryLexicalTest, RelatednessNoiseBelowThePrintedPrecisionDoesNotOrderTheList) {
+    auto dir = APath("test_data") / "diary_query_lexical_noise";
+    if (dir.isDirectoryExists()) {
+        dir.removeDirContentsRecursive();
+    } else {
+        dir.makeDirs();
+    }
+    _<OpenAIMock> openAI = _new<OpenAIMock>();
+    Diary diary { Diary::Init { .diaryDir = dir, .openAI = openAI } };
+    // the query below is passed as the vector { 1.0, 0.0, 0.0 }: the notes carry stored vectors whose cosines
+    // to it sit within 1e-9 (the pair) and about 1e-3 apart (the third)
+    diary.save(Diary::EntryEx {
+      .id = "1738000001",
+      .metadata = { .embedding = std::valarray<double> { 1.0, 0.1, 0.0 } },
+      .freeformBody = "запись номер один." });
+    diary.save(Diary::EntryEx {
+      .id = "1738000002",
+      .metadata = { .embedding = std::valarray<double> { 1.0, 0.10000001, 0.0 } },
+      .freeformBody = "запись номер два." });
+    diary.save(Diary::EntryEx {
+      .id = "1738000003",
+      .metadata = { .embedding = std::valarray<double> { 1.0, 0.11, 0.0 } },
+      .freeformBody = "запись номер три." });
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+
+    const auto found = util::await_synchronously(diary.query(std::valarray<double> { 1.0, 0.0, 0.0 }, { .maxEntryCount = 10 }));
+    ASSERT_EQ(found.size(), 3);
+    // the 1e-9 pair prints equal and lists by id, the newer note first
+    EXPECT_EQ(found[0].entry->id, "1738000002");
+    EXPECT_EQ(found[1].entry->id, "1738000001");
+    // the 1e-3 difference is real and still ranks first
+    EXPECT_EQ(found[2].entry->id, "1738000003");
+}
