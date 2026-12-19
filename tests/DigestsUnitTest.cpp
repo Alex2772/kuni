@@ -480,8 +480,10 @@ TEST(DigestsUnit, FolderChangeIsNoticed) {
     writeDigest(diaryDir, "digest-L1-0002 Beta summary", "# Beta\nbeta text");
     auto second = util::await_synchronously(digests.related(diary, queryVector, 10));
     ASSERT_EQ(second.size(), 2);
-    EXPECT_EQ(second[0].digest.id, "digest-L1-0001");
-    EXPECT_EQ(second[1].digest.id, "digest-L1-0002");
+    // the two digests tie exactly (identical vectors over the identical query): exact ties fall to the digest
+    // id, larger first - the deliberate tie-break of Digests::related
+    EXPECT_EQ(second[0].digest.id, "digest-L1-0002");
+    EXPECT_EQ(second[1].digest.id, "digest-L1-0001");
     EXPECT_TRUE(digests.find("digest-L1-0002").hasValue());
 
     // the listing refresh kept the embeddings: the old digest was not re-embedded
