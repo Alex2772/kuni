@@ -1,0 +1,47 @@
+//
+// Tests for the config loader tolerance to unknown keys.
+//
+// misc.diary_injection_max_length was replaced by the misc.diary_injection_* knobs; a live
+// config.toml still carries the old key, and the loader must tolerate it both on startup and on
+// hot reload (both go through the same load path).
+//
+
+#include <gtest/gtest.h>
+
+#include "config.h"
+
+TEST(ConfigTolerance, UnknownKeysAreIgnored) {
+    auto cfg = configLoadFromString(R"(
+[general]
+telegram_enabled = false
+
+[misc]
+diary_injection_max_length = 999
+totally_unknown_key = 1
+diary_injection_max_entries = 2
+)");
+
+    // the new knobs are read as usual
+    EXPECT_EQ(cfg.diaryInjectionMaxEntries, 2u);
+    EXPECT_EQ(cfg.diaryInjectionCooldown, 20u);
+    EXPECT_EQ(cfg.diaryInjectionMaxChars, 500u);
+    EXPECT_FLOAT_EQ(cfg.diaryInjectionMinRelatedness, 0.7f);
+
+    // the removed key maps to nothing: the new knobs keep their defaults
+    EXPECT_NE(cfg.diaryInjectionMaxChars, 999u);
+}
+
+TEST(ConfigTolerance, MissingKeysFallBackToDefaults) {
+    auto cfg = configLoadFromString("");
+    EXPECT_EQ(cfg.diaryInjectionMaxEntries, 2u);
+    EXPECT_EQ(cfg.diaryInjectionCooldown, 20u);
+    EXPECT_EQ(cfg.diaryInjectionMaxChars, 500u);
+    EXPECT_FLOAT_EQ(cfg.diaryInjectionMinRelatedness, 0.7f);
+    // code-added links wrap titles only unless the config says otherwise
+    EXPECT_FALSE(cfg.linkifyPageAliases);
+}
+
+TEST(ConfigTolerance, LinkifyPageAliasesIsRead) {
+    auto cfg = configLoadFromString("[misc]\nlinkify_page_aliases = true\n");
+    EXPECT_TRUE(cfg.linkifyPageAliases);
+}

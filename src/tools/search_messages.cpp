@@ -164,7 +164,8 @@ OpenAITools::Tool tools::searchMessages(_<ITelegramClient> telegram, _<IOpenAICh
             AString result = "<search_results total_count=\"{}\" returned_count=\"{}\">\n"_format(totalCount, foundMessages.size());
             for (auto& msg : foundMessages) {
                 auto chat = co_await telegram->getChat(msg->chat_id_);
-                result += co_await llmui::formatChatHistoryMessage(*telegram, *msg, *chat, *openAI, temporaryContext, "message chat_id={}"_format(chat->id_));
+                // chat_id is already emitted by formatChatHistoryMessage itself.
+                result += co_await llmui::formatChatHistoryMessage(*telegram, *msg, *chat, *openAI, temporaryContext);
             }
             result += "</search_results>\n";
 

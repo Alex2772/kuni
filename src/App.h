@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <random>
 #include <range/v3/action/insert.hpp>
 #include <range/v3/algorithm/any_of.hpp>
@@ -70,6 +71,11 @@
 #include "tools/group_admin_set_user_tag.h"
 #include "tools/remove_message.h"
 #include "tools/search_photo_in_gallery.h"
+#include "tools/sleep.h"
+
+#include "PyramidBuild.h"
+#include "SleepConsolidation.h"
+#include "PageLifecycle.h"
 
 
 #include <Diary.h>
@@ -77,25 +83,25 @@
 extern "C" AStringView project_version_info();
 extern std::default_random_engine gRandomEngine;
 
-static AFuture<AString> deepsleepImpl() {
-    const auto timeToSleep = std::chrono::minutes(std::uniform_int_distribution(120, 360)(gRandomEngine));
-    ALogger::info("App") << "Deepsleep: " << "{:%R}"_format(timeToSleep);
-    co_await AThread::asyncSleep(timeToSleep);
-    co_return "Success.\n\nYou have been sleeping for {} minutes. Current time: "_format(timeToSleep.count(), std::chrono::system_clock::now());
-}
+struct AppOptions {
+    bool skipSyntheticSleep = false;
+};
 
 class App : public AppBase {
 private:
     static constexpr auto LOG_TAG = "App";
 
 public:
+    using Options = AppOptions;
+
     AVector<AArc<IChatHistoryMessageProcessor>> chatHistoryMessageProcessors;
     AVector<AArc<IPlugin>> plugins;
 
-    App(_<ITelegramClient> telegram, _<IOpenAIChat> openAI)
-      : AppBase({ .workingDir = "data", .openAI = std::move(openAI) }), mTelegram(std::move(telegram)),
-        mChatDatabase(mTelegram)
-    {
+    App(_<ITelegramClient> telegram, _<IOpenAIChat> openAI, Options options = {})
+      : AppBase({ .workingDir = "data", .openAI = std::move(openAI) })
+      , mTelegram(std::move(telegram))
+      , mOptions(options)
+      , mChatDatabase(mTelegram) {
         ALOG_TRACE(LOG_TAG) << "App::App";
         connect(mTelegram->onEvent, [this](AArc<const td::td_api::Object> event) {
             td::td_api::downcast_call(const_cast<td::td_api::Object&>(*event), [&](const auto& u) {
@@ -242,15 +248,13 @@ public:
             actions.insert(tools::stickers::save(telegram()));
         }
 
-        actions.insertIfNotContains({
-          .name = "sleep",
-          .description = "Use this if you want to sleep. Use after you have wished a good night.",
-          .handler = [this](OpenAITools::Ctx) -> AFuture<AString> {
-              onOffline();
-              co_return co_await deepsleepImpl();
-          },
-        });
-
+        actions.insertIfNotContains(tools::sleep(
+            [this] { onOffline(); },
+            [this](const maintenance_log::Session& session) -> AFuture<sleep_consolidation::Outcome> {
+                co_return co_await this->consolidateWhileAsleep(session);
+            },
+            &sleep_consolidation::asyncSleeper,
+            { .skipSyntheticSleep = mOptions.skipSyntheticSleep }));
     }
 
     AFuture<> sendNotificationsOnInit() {
@@ -270,6 +274,15 @@ public:
             notification->message_ = std::move(chat->last_message_);
             co_await handleTelegramEvent(std::move(notification));
         }
+    }
+
+    /**
+     * @brief The work of one sleep, running next to it without a time budget of its own (see
+     *       sleep_consolidation::consolidateDiary, where the stages compose and journal); the outcome tells the
+     *       sleep how the night ended.
+     */
+    AFuture<sleep_consolidation::Outcome> consolidateWhileAsleep(const maintenance_log::Session& session) {
+        co_return co_await sleep_consolidation::consolidateDiary(diary(), openAI(), session);
     }
 
 
@@ -303,6 +316,7 @@ private:
     };
 
     _<ITelegramClient> mTelegram;
+    Options mOptions;
     std::list<MetricsBreadcumbs::Point> mLastOpenedChatLastMetrics;
     AOptional<CurrentlyOpenedChat> mCurrentlyOpenedChat;
     ChatDatabase mChatDatabase;
@@ -674,7 +688,15 @@ public:
                 chat->unread_mention_count_ = 0;
             }
 
-            auto prefix = "You switched to the chat \"{}\" in Telegram."_format(chat->title_);
+            auto prefix = llmui::formatOpenChatLine(*chat, chatId, mTelegram->myId());
+
+            // Alex2772 (10 Dec 2026): the page of the current chat is injected mandatorily when the chat opens: the
+            // model must know whom she is talking to, and the identity is the numeric id.
+            if (auto injectedPages = llmui::formatOpenChatPages(diary().pages(), chatId, *chat, messages,
+                                                                std::size_t(std::max(0, config().pageInjectionMaxChars)));
+                !injectedPages.empty()) {
+                prefix += "\n" + std::move(injectedPages);
+            }
 
             // Alex2772 (Sep 1 2026):
             // commented out: this apparently is the wrong place for "prev ask result optimization" because LLM starts
