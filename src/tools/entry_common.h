@@ -154,7 +154,7 @@ inline AString renderTitlesByDay(const AVector<TimelineEntry>& entries, std::siz
             }
             return j;
         }();
-        out += "## {} — {} entries\n"_format(entries[i].day, dayEnd - i);
+        out += "## {} — {} {}\n"_format(entries[i].day, dayEnd - i, dayEnd - i == 1 ? "entry" : "entries");
         for (; i < dayEnd; ++i) {
             out += "- [[{}]]\n"_format(entries[i].name);
         }

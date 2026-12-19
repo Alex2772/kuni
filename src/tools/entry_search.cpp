@@ -26,6 +26,7 @@
 #include "entry_common.h"
 #include "page_common.h"
 #include "search_passage.h"
+#include "util/context_dedup.h"
 
 namespace {
 constexpr int DEFAULT_MAX_RESULTS = 10;
@@ -225,7 +226,8 @@ OpenAITools::Tool tools::entrySearch(Diary& diary) {
                        "entries, best-matching first - the newest-first list of a page's entries is #page_read. "
                        "The memory_digests block lists digest summaries of whole areas of your "
                        "memory that match the query: they are the briefest way in - open one with #digest_read, "
-                       "then dig into its sources with #entry_read.",
+                       "then dig into its sources with #entry_read. Asking for a note that is already in the "
+                       "context returns a one-line reference instead of the content.",
         .parameters =
             {
                 .properties =
@@ -235,6 +237,7 @@ OpenAITools::Tool tools::entrySearch(Diary& diary) {
                     },
                 .required = {"query", "max_results"},
             },
+        .dedupWhenRepeated = true,
         .handler = [&diary](OpenAITools::Ctx ctx) -> AFuture<AString> {
             auto query = ctx.args["query"].asStringOpt().valueOrException("query string is required");
             const int maxResults = entry_tools::parseLimit(ctx.args["max_results"], DEFAULT_MAX_RESULTS, MAX_RESULTS);
@@ -313,10 +316,24 @@ OpenAITools::Tool tools::entrySearch(Diary& diary) {
             const std::size_t cardLines = config().searchCardLines >= 1 ? std::size_t(config().searchCardLines) : CARD_PASSAGE_LINES;
             const std::size_t cardChars = config().searchCardChars >= 1 ? std::size_t(config().searchCardChars) : CARD_PASSAGE_CODEPOINTS;
 
+            // misc.tools_dedup rule 3: a card of a note an earlier read already put into the context is the
+            // heading plus one reference line - no attribute line, no passage.
+            const auto openedNotes =
+                config().toolsDedup ? context_dedup::openedNotes(ctx.temporaryContext) : AMap<AString, AString> {};
+            const auto isOpened = [&openedNotes](const Diary::EntryEx& entry) {
+                return context_dedup::anyNameOpened(openedNotes,
+                                                    { context_dedup::noteNameKey(entry.fileStemOrId()),
+                                                      context_dedup::noteNameKey(entry.id) });
+            };
+
             out += "<diary_search shown=\"{}\">\n"_format(visible.size());
             ASet<AString> shownIds;
             for (const auto& hit : visible) {
-                out += renderCard(hit, pages, cardPassage(*hit.entry, terms, termDf, cardLines, cardChars));
+                if (isOpened(*hit.entry)) {
+                    out += "## [[{}]]\n(already in the context above)\n\n"_format(hit.entry->fileStemOrId());
+                } else {
+                    out += renderCard(hit, pages, cardPassage(*hit.entry, terms, termDf, cardLines, cardChars));
+                }
                 shownIds << hit.entry->id;
             }
             out += "</diary_search>";
@@ -352,6 +369,10 @@ OpenAITools::Tool tools::entrySearch(Diary& diary) {
                   page.title, attachedTotal, rest.size());
                 out += "the newest ones with #page_read; the rest by relatedness:\n";
                 for (const auto* hit : rest) {
+                    if (isOpened(*hit->entry)) {
+                        out += "## [[{}]]\n(already in the context above)\n\n"_format(hit->entry->fileStemOrId());
+                        continue;
+                    }
                     out += renderCard(*hit,
                                       {},
                                       cardPassage(*hit->entry,

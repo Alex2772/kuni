@@ -9,8 +9,10 @@
 
 #include <AUI/Common/ASet.h>
 
+#include "config.h"
 #include "entry_common.h"
 #include "page_common.h"
+#include "util/context_dedup.h"
 
 namespace {
 constexpr std::size_t HINT_COUNT = 5;
@@ -41,7 +43,8 @@ OpenAITools::Tool tools::digestRead(Diary& diary) {
                        "link form the diary uses: open an entry source with #entry_read, a digest source with "
                        "#digest_read; a source marked missing points at a note that no longer exists. The remaining "
                        "[[entity links]] are resolved against your pages, like in #page_read. Pass the id as given "
-                       "by #digest_overview or #entry_search.",
+                       "by #digest_overview or #entry_search. Asking for a note that is already in the context "
+                       "returns a one-line reference instead of the content.",
         .parameters =
             {
                 .properties =
@@ -50,6 +53,7 @@ OpenAITools::Tool tools::digestRead(Diary& diary) {
                     },
                 .required = {"id"},
             },
+        .dedupWhenRepeated = true,
         .handler = [&diary](OpenAITools::Ctx ctx) -> AFuture<AString> {
             const auto requestedId = stripMdSuffix(ctx.args["id"].asStringOpt().valueOrException("id string is required"));
 
@@ -69,6 +73,15 @@ OpenAITools::Tool tools::digestRead(Diary& diary) {
                               "groups of your diary entries."_format(requestedId);
                 }
                 co_return "Digest \"{}\" not found. Existing digests: {}."_format(requestedId, hints.join(", "));
+            }
+            if (config().toolsDedup) {
+                // misc.tools_dedup rule 2: the digest is already fully in the context (opened by its id or its
+                // file name).
+                if (auto openedWith = context_dedup::noteOpenedInContext(
+                        ctx.temporaryContext, { requestedId, digest->id, digest->fileName })) {
+                    co_return "[[{}]] is already in the context above (opened with #{}); not repeated."_format(
+                        requestedId, *openedWith);
+                }
             }
 
             AString out = "<digest id=\"{}\" level=\"{}\" title=\"{}\">\n{}\n</digest>\n"_format(digest->id,

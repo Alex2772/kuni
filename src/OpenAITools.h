@@ -60,6 +60,16 @@ struct OpenAITools {
             bool additionalProperties = false;
         } parameters;
         bool strict = true;
+
+        /**
+         * @brief Marks a stateless diary tool (the readers entry_read/page_read/digest_read and the searches
+         *       entry_grep/entry_search) whose repeated call is answered by a stub when misc.tools_dedup is on:
+         *       the context already holds this exact call with JSON-equal arguments and its result. Never set on
+         *       a tool with side effects or one whose answer changes with time. Not serialised: the LLM-visible
+         *       schema of the tool is untouched.
+         */
+        bool dedupWhenRepeated = false;
+
         Handler handler;
     };
 

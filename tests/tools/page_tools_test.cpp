@@ -519,3 +519,84 @@ TEST(SearchRank, SeesTheLinksOfARebuiltPage) {
     // the hit is the link the open tool takes: the entry opens by its note name
     EXPECT_TRUE(grep.contains("## [[2026-04-16 03-33-24 Anna moved to Prague]]")) << "result = " << grep;
 }
+
+namespace {
+
+    // =====================================================================
+    // misc.tools_dedup, rule 2 for #page_read: a read of a page whose complete content the context already holds
+    // answers with a one-line reference instead of the content.
+    // =====================================================================
+
+    /**
+     * @brief Sets misc.tools_dedup for the scope of the object: config() is a process-wide singleton shared by all
+     *        suites, so the previous value is restored when the guard dies.
+     */
+    struct ToolsDedupGuard {
+        explicit ToolsDedupGuard(bool value) : saved(config().toolsDedup) {
+            const_cast<Config&>(config()).toolsDedup = value;
+        }
+        ~ToolsDedupGuard() { const_cast<Config&>(config()).toolsDedup = saved; }
+        bool saved;
+    };
+
+    /**
+     * @brief An assistant reader call and its result - the shape one read sits in the context in.
+     */
+    IOpenAIChat::Session contextWithRead(const AString& argsJson, const AString& result) {
+        IOpenAIChat::Session session;
+        session << IOpenAIChat::Message {
+            .role = IOpenAIChat::Message::Role::ASSISTANT,
+            .content = {},
+            .tool_calls = {
+                IOpenAIChat::Message::ToolCall {
+                  .id = "call_1",
+                  .type = "function",
+                  .function = { .name = "page_read", .arguments = argsJson },
+                },
+            },
+        };
+        session << IOpenAIChat::Message {
+            .role = IOpenAIChat::Message::Role::TOOL,
+            .content = result,
+            .tool_call_id = "call_1",
+        };
+        return session;
+    }
+
+    AString runIn(const OpenAITools::Tool& tool, OpenAITools& tools, AJson args, const IOpenAIChat::Session& context) {
+        return util::await_synchronously(tool.handler(OpenAITools::Ctx {
+          .tools = tools,
+          .args = std::move(args),
+          .temporaryContext = context,
+          .allToolCalls = {},
+        }));
+    }
+
+    TEST(PageReadTest, DedupOnStubsAReadOfAPageAlreadyInContext) {
+        Fixture f;
+        f.savePage({ .title = "Лиса", .aliases = AStringVector { "Пётр Смирнов" }, .note = "Соседка сверху. См. [[Курсы английского]]." });
+        f.savePage({ .title = "Курсы английского", .note = "Ходить по вторникам после работы." });
+
+        // the stub path resolves the page from the listing, it never embeds anything
+        EXPECT_CALL(*f.openAI, embedding(testing::_, testing::_)).Times(0);
+
+        // the context holds the page opened by its alias; the new call uses the title - other arguments, the same page
+        const auto context =
+            contextWithRead(R"({"title": "Пётр Смирнов"})",
+                            "<page title=\"Лиса\">\nСоседка сверху. См. [[Курсы английского]].\n</page>");
+
+        auto tool = tools::pageRead(f.diary);
+        ToolsDedupGuard on(true);
+
+        auto byTitle = runIn(tool, f.tools, AJson::Object { {"title", "Лиса"} }, context);
+        EXPECT_EQ(byTitle, "[[Лиса]] is already in the context above (opened with #page_read); not repeated.")
+            << "result = " << byTitle;
+        EXPECT_FALSE(byTitle.contains("Соседка сверху")) << "result = " << byTitle;
+
+        // the page that is not in the context reads normally
+        auto other = runIn(tool, f.tools, AJson::Object { {"title", "Курсы английского"} }, context);
+        EXPECT_TRUE(other.contains("<page title=\"Курсы английского\">")) << "result = " << other;
+        EXPECT_TRUE(other.contains("Ходить по вторникам после работы.")) << "result = " << other;
+    }
+
+}   // namespace

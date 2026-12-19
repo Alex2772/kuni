@@ -141,6 +141,20 @@ struct ProxyServerImpl : AObject, proxy_server::IProxyServer {
                     AYieldGenerator<std::string_view> lines;
                     OpenAITools injectedTools{};
                     IOpenAIChat::Session ourToolCalls;
+
+                    /**
+                     * @brief The conversation as it stands when this round's tool calls execute - filled only
+                     *       while misc.tools_dedup is on. Refreshed once per round in post(): the follow-up
+                     *       rounds re-enter post() after the earlier rounds' assistant and tool messages were
+                     *       appended to requestJson["messages"], so the snapshot always has them. The dedup
+                     *       guards read it; the handler calls would otherwise see an empty context.
+                     * @note Alex2772 (19 Dec 2026): one conversion per round, not per tool call - the messages
+                     *       array cannot change while a round's calls execute, so a per-call conversion would
+                     *       pay for the same snapshot again and again. Only taken with the knob on: with
+                     *       misc.tools_dedup off no guard ever reads it, and the empty session keeps the proxy
+                     *       path byte-identical to the ungated one.
+                     */
+                    IOpenAIChat::Session toolCallContext;
                     AOptional<proxy_server::StreamingFilter> sseFilter;
                     AUrl url;
                     RequestTrace trace;
@@ -216,6 +230,11 @@ struct ProxyServerImpl : AObject, proxy_server::IProxyServer {
 
                     void post(httplib::Response& res) {
                         updateTools();
+                        // misc.tools_dedup only: with the knob off nothing reads the snapshot, and an empty
+                        // session is exactly what the ungated handler calls saw before.
+                        if (::config().toolsDedup) {
+                            toolCallContext = aui::from_json<IOpenAIChat::Session>(requestJson["messages"]);
+                        }
                         sseFilter = proxy_server::StreamingFilter(toolNames()); // reset streaming filter
 
                         auto keepMeAlive = shared_from_this();
@@ -312,7 +331,9 @@ struct ProxyServerImpl : AObject, proxy_server::IProxyServer {
                                             "{}({})"_format(
                                                 static_cast<const AString&>(tc.function.name),
                                                 static_cast<const AString&>(tc.function.arguments)));
-                                        ourToolCalls << util::await_synchronously(injectedTools.handleToolCalls({ tc })).first();
+                                        ourToolCalls << util::await_synchronously(
+                                            injectedTools.handleToolCalls({ tc }, nullptr, toolCallContext))
+                                                          .first();
                                     });
                                 return true;
                             });

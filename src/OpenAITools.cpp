@@ -4,6 +4,10 @@
 
 #include "OpenAITools.h"
 
+#include "AUI/Common/ASet.h"
+#include "config.h"
+#include "util/context_dedup.h"
+
 #include <range/v3/algorithm/remove_if.hpp>
 #include <range/v3/range/conversion.hpp>
 #include <range/v3/view/transform.hpp>
@@ -72,21 +76,42 @@ AFuture<IOpenAIChat::Session> OpenAITools::handleToolCalls(const AVector<IOpenAI
     const _<MetricsBreadcumbs>& metricsBreadCumbs, const IOpenAIChat::Session& temporaryContext, ALogger& logger) {
     logger.trace("OpenAITools") << "handleToolCalls";
     IOpenAIChat::Session result;
+    // misc.tools_dedup: canonical keys of the calls this batch has already answered - two identical calls in one
+    // round are answered by the same stub as a call repeated across rounds.
+    ASet<AString> executedCalls;
+    const bool dedupEnabled = config().toolsDedup;
     for (const auto& toolCall : toolCalls) {
         result << IOpenAIChat::Message{
             .role = IOpenAIChat::Message::Role::TOOL,
             .content = removeControlCharacters(co_await [&]() -> AFuture<AString> {
                 try {
                     if (auto c = mHandlers.contains(toolCall.function.name)) {
+                        AOptional<AJson> parsedArgs;
+                        if (dedupEnabled && c->second.dedupWhenRepeated) {
+                            if (auto args = context_dedup::parseArguments(toolCall.function.arguments)) {
+                                const auto key = context_dedup::canonicalCallKey(toolCall.function.name, *args);
+                                if (executedCalls.contains(key) ||
+                                    context_dedup::sameCallInContext(temporaryContext, toolCall.function.name, *args)) {
+                                    co_return "#{} was already called with the same arguments; its result is in the "
+                                              "context above and is not repeated."_format(toolCall.function.name);
+                                }
+                                // recorded before the handler runs: the batch executes its calls one after another,
+                                // so the second of two identical calls meets the first here.
+                                executedCalls << key;
+                                parsedArgs = std::move(*args);
+                            }
+                        }
                         AOptional<MetricsBreadcumbs::Point> point;
                         if (metricsBreadCumbs) {
                             point.emplace(metricsBreadCumbs, "function", toolCall.function.name);
                         }
                         const auto handlerStartedAt = std::chrono::steady_clock::now();
+                        auto args =
+                            parsedArgs ? std::move(*parsedArgs) : AJson::fromString(toolCall.function.arguments);
                         auto handlerResult = co_await c->second.handler({
                             .logger = logger,
                             .tools = *this,
-                            .args = AJson::fromString(toolCall.function.arguments),
+                            .args = std::move(args),
                             .temporaryContext = temporaryContext,
                             .allToolCalls = toolCalls,
                         });

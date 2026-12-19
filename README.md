@@ -228,6 +228,12 @@ ends with a «часть дайджеста» line listing the digests that cite
 digests listing's source map, the sources of every digest resolved once per listing and dropped with it (the same
 map the link bonus builds on), never written into the entry. The reason is the same one sentence that governs the
 page ordering: everything here works like an adult search engine — relevance first, links only a small bonus.
+When the model asks for a note the conversation already holds, `misc.tools_dedup` (off by default) stops the
+repeat: a reader called for a note whose complete text an earlier read already put into the context answers with a
+one-line reference naming the note and the tool that opened it, an identical repeat of a diary reader's or search's
+call is answered by a stub instead of running again, and a hit card of an already opened note in `entry_grep` or
+`entry_search` shrinks to its heading and one reference line — the dated index is unaffected. With the knob off
+every tool output is byte-for-byte what it was before.
 
 ### Links
 

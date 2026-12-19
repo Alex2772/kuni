@@ -51,6 +51,7 @@
 #include "entry_common.h"
 #include "page_common.h"
 #include "search_passage.h"
+#include "util/context_dedup.h"
 
 namespace {
 constexpr int DEFAULT_MAX_RESULTS = 20;
@@ -106,7 +107,8 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
                        "facts it summarises); ties go newest first. Pass titles_by_day=true for a dated index "
                        "instead of cards: every matching diary entry as one line with its date and time, grouped "
                        "by day, oldest first (up to 300 entries) - for a chronology, a history, or a 'when "
-                       "did…' question.",
+                       "did…' question. Asking for a note that is already in the context returns a one-line "
+                       "reference instead of the content.",
         .parameters =
             {
                 .properties =
@@ -133,6 +135,7 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
                     },
                 .required = {"pattern", "all_of", "any_of", "max_results", "titles_by_day"},
             },
+        .dedupWhenRepeated = true,
         .handler = [&diary](OpenAITools::Ctx ctx) -> AFuture<AString> {
             AString pattern;
             if (!entry_tools::isUnset(ctx.args["pattern"])) {
@@ -246,11 +249,17 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
                  *        for an entry neither its name nor its id dates.
                  */
                 AOptional<std::int64_t> dateUnix;
+
+                /**
+                 * @brief Canonical names the note answers to (its own name, the id, an alias, the file name) -
+                 *        the keys of context_dedup::openedNotes. Filled only when misc.tools_dedup is on.
+                 */
+                AVector<AString> dedupKeys;
             };
 
             AVector<Candidate> candidates;
             const auto search = [&](NoteKind kind, AString name, AStringView nameText, int links, AStringView text,
-                                    AOptional<std::int64_t> dateUnix = {}) {
+                                    AOptional<std::int64_t> dateUnix = {}, AVector<AString> altNames = {}) {
                 // a digest or a page is searched as its title plus its body - what the open tool shows
                 const auto foldedBody = entry_tools::foldCase(text);
                 notesSearched += 1;
@@ -315,6 +324,23 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
                     candidate.nameHit << (search_passage::containsVariant(foldedNameText, term) ? 1 : 0);
                 }
                 candidate.dateUnix = std::move(dateUnix);
+                if (config().toolsDedup) {
+                    // the reader calls name notes by id, alias or file name as well: every spelling the opened
+                    // note may be registered under gets a key
+                    const auto pushKey = [&](AStringView spelling) {
+                        if (spelling.empty()) {
+                            return;
+                        }
+                        const auto key = context_dedup::noteNameKey(spelling);
+                        if (!candidate.dedupKeys.contains(key)) {
+                            candidate.dedupKeys << key;
+                        }
+                    };
+                    pushKey(name);
+                    for (const auto& alt : altNames) {
+                        pushKey(alt);
+                    }
+                }
                 candidates.push_back(std::move(candidate));
             };
 
@@ -324,25 +350,33 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
                        entry.fileStemOrId(),
                        entry_tools::inboundLinkCount(linkCounts, { entry.fileStemOrId(), entry.id }),
                        entry.freeformBody,
-                       page_lifecycle::entryDateUnix(entry));
+                       page_lifecycle::entryDateUnix(entry),
+                       { entry.id });
             }
             for (const auto& digest : diary.digests().list()) {
                 search(NoteKind::DIGEST,
                        digest.fileName,
                        digest.fileName,
                        entry_tools::inboundLinkCount(linkCounts, { digest.id, digest.fileName }),
-                       digest.title + "\n" + digest.text);
+                       digest.title + "\n" + digest.text,
+                       {},
+                       { digest.id });
             }
             for (const auto& page : diary.pages().list()) {
                 AVector<AStringView> names;
                 names << page.title;
                 names << page.aliases;
                 names << page.fileName;
+                AVector<AString> altNames;
+                altNames << page.aliases;
+                altNames << page.fileName;
                 search(NoteKind::PAGE,
                        page.title,
                        page.title + " " + AStringVector(page.aliases).join(" "),
                        entry_tools::inboundLinkCount(linkCounts, names),
-                       page.title + "\n" + page.note);
+                       page.title + "\n" + page.note,
+                       {},
+                       std::move(altNames));
             }
 
             // Alex2772 (13 Dec 2026): relevance over authority, measured on the real vault - the holders of facts
@@ -517,12 +551,26 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
                 co_return out;
             }
 
+            // misc.tools_dedup rule 3: a hit whose note an earlier read already put into the context is a
+            // heading plus one reference line - no passage, no attribute lines.
+            // Alex2772 (19 Dec 2026): the dated index above is deliberately left as it is - a chronology is
+            // one line per note anyway, there is nothing to save.
+            const auto openedNotes =
+                config().toolsDedup ? context_dedup::openedNotes(ctx.temporaryContext) : AMap<AString, AString> {};
+            const auto isOpened = [&openedNotes](const Candidate& hit) {
+                return context_dedup::anyNameOpened(openedNotes, hit.dedupKeys);
+            };
+
             // the navigational page counts as matched the same way it counts in shown: the two numbers are the
             // same population
             const auto matchedCount = candidates.size();
             const auto shownCount = std::min<std::size_t>(candidates.size(), static_cast<std::size_t>(maxResults));
             out += " notes_matched=\"{}\" shown=\"{}\">\n"_format(matchedCount, shownCount);
             for (const auto& hit : candidates | ranges::view::take(maxResults)) {
+                if (isOpened(hit)) {
+                    out += "## [[{}]]\n(already in the context above)\n\n"_format(hit.name);
+                    continue;
+                }
                 out += "## [[{}]]\n\n"_format(hit.name);
                 out += search_passage::hitPassage(hit.lines, hit.matchedTerms, hit.matchedVariants, termDf);
                 out += "\n\n";

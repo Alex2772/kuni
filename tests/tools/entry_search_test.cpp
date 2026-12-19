@@ -1257,3 +1257,131 @@ TEST(EntrySearchTest, PageTailCardsKnob) {
         EXPECT_FALSE(result.contains("<page_entries")) << "result = " << result;
     }
 }
+
+namespace {
+
+    // =====================================================================
+    // misc.tools_dedup, rule 3 for the card lists: a card of a note an earlier read already put into the context
+    // is the heading plus one reference line - no attribute line, no passage.
+    // =====================================================================
+
+    /**
+     * @brief Sets misc.tools_dedup for the scope of the object: config() is a process-wide singleton shared by all
+     *        suites, so the previous value is restored when the guard dies.
+     */
+    struct ToolsDedupGuard {
+        explicit ToolsDedupGuard(bool value) : saved(config().toolsDedup) {
+            const_cast<Config&>(config()).toolsDedup = value;
+        }
+        ~ToolsDedupGuard() { const_cast<Config&>(config()).toolsDedup = saved; }
+        bool saved;
+    };
+
+    /**
+     * @brief An assistant reader call and its result - the shape one read sits in the context in.
+     */
+    IOpenAIChat::Session contextWithRead(const AString& argsJson, const AString& result) {
+        IOpenAIChat::Session session;
+        session << IOpenAIChat::Message {
+            .role = IOpenAIChat::Message::Role::ASSISTANT,
+            .content = {},
+            .tool_calls = {
+                IOpenAIChat::Message::ToolCall {
+                  .id = "call_1",
+                  .type = "function",
+                  .function = { .name = "entry_read", .arguments = argsJson },
+                },
+            },
+        };
+        session << IOpenAIChat::Message {
+            .role = IOpenAIChat::Message::Role::TOOL,
+            .content = result,
+            .tool_call_id = "call_1",
+        };
+        return session;
+    }
+
+    OpenAITools::Ctx ctxIn(OpenAITools& tools, AJson args, const IOpenAIChat::Session& context) {
+        return OpenAITools::Ctx {
+          .tools = tools,
+          .args = std::move(args),
+          .temporaryContext = context,
+          .allToolCalls = {},
+        };
+    }
+
+    TEST(EntrySearchTest, DedupOnCollapsesTheCardOfAnOpenedNote) {
+        auto openAI = _new<OpenAIMock>();
+        auto diaryDir = makeDiaryDir("entry_search_dedup_diary");
+        Diary diary({.diaryDir = diaryDir, .openAI = openAI});
+
+        saveEntry(diary, "1739000000", "Лиса поставила полку для специй", std::valarray<double> { 1.0, 0.0, 0.0 });
+        saveEntry(diary, "1739000001", "Лиса и хорёк спят на той полке", std::valarray<double> { 1.0, 0.05, 0.0 });
+
+        EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).WillRepeatedly([](auto&&...) {
+            return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0, 0.0 });
+        });
+
+        // the context holds 1739000000 opened by its id
+        const auto context = contextWithRead(
+            R"({"id": "1739000000"})",
+            "<diary_entry id=\"1739000000\">\nЛиса поставила полку для специй\n</diary_entry>");
+
+        auto tool = tools::entrySearch(diary);
+        OpenAITools tools {};
+        ToolsDedupGuard on(true);
+
+        // the main list: the opened note collapses, the other card stays full. The heading carries the note
+        // name (the file stem the diary derives), not the raw id.
+        const auto name0 = noteNameOf(diary, "1739000000");
+        ASSERT_FALSE(name0.empty());
+        auto result = util::await_synchronously(
+            tool.handler(ctxIn(tools, AJson::Object { {"query", "Лиса полка"}, {"max_results", AJson()} }, context)));
+
+        EXPECT_TRUE(result.contains("## [[" + name0 + "]]\n(already in the context above)")) << "result = " << result;
+        EXPECT_FALSE(result.contains("id=1739000000")) << "result = " << result;
+        EXPECT_FALSE(result.contains("поставила **полку**")) << "result = " << result;
+        EXPECT_TRUE(result.contains("id=1739000001")) << "result = " << result;
+        // the counts are untouched: the card is compressed, not dropped
+        EXPECT_TRUE(result.contains("<diary_search shown=\"2\">")) << "result = " << result;
+    }
+
+    TEST(EntrySearchTest, DedupOnCollapsesATailCardOfAnOpenedNote) {
+        auto openAI = _new<OpenAIMock>();
+        auto diaryDir = makeDiaryDir("entry_search_dedup_diary");
+        Diary diary({.diaryDir = diaryDir, .openAI = openAI});
+
+        diary.pages().save(Pages::Page { .title = "Лиса", .properties = { Pages::Property { .key = "id", .value = "123456789" } }, .note = "Соседка сверху." });
+        saveEntry(diary, "1739000000", "Лиса поставила полку для специй", std::valarray<double> { 1.0, 0.0, 0.0 },
+                  { 123456789 });
+        saveEntry(diary, "1739000001", "Лиса и хорёк спят на той полке", std::valarray<double> { 1.0, 0.05, 0.0 },
+                  { 123456789 });
+
+        EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).WillRepeatedly([](auto&&...) {
+            return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0, 0.0 });
+        });
+
+        // the context holds 1739000001 opened by its id; max_results=1 leaves it to the per-page section
+        const auto context = contextWithRead(
+            R"({"id": "1739000001"})",
+            "<diary_entry id=\"1739000001\">\nЛиса и хорёк спят на той полке\n</diary_entry>");
+
+        auto tool = tools::entrySearch(diary);
+        OpenAITools tools {};
+        ToolsDedupGuard on(true);
+
+        auto result = util::await_synchronously(
+            tool.handler(ctxIn(tools, AJson::Object { {"query", "Лиса полка"}, {"max_results", 1} }, context)));
+
+        // the main card runs normally
+        EXPECT_TRUE(result.contains("id=1739000000")) << "result = " << result;
+        // the tail card of the opened note collapses (the heading carries the note name, not the raw id)
+        const auto name1 = noteNameOf(diary, "1739000001");
+        ASSERT_FALSE(name1.empty());
+        EXPECT_TRUE(result.contains("<page_entries page=\"Лиса\" attached=\"2\" shown=\"1\">"))
+            << "result = " << result;
+        EXPECT_TRUE(result.contains("## [[" + name1 + "]]\n(already in the context above)")) << "result = " << result;
+        EXPECT_FALSE(result.contains("id=1739000001")) << "result = " << result;
+    }
+
+}   // namespace

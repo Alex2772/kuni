@@ -432,3 +432,93 @@ TEST(DigestReadTest, DigestWithoutSources) {
     EXPECT_TRUE(result.contains("sources: none")) << "result = " << result;
     EXPECT_FALSE(result.contains("links:")) << "result = " << result;
 }
+
+namespace {
+
+    // =====================================================================
+    // misc.tools_dedup, rule 2 for #digest_read: a read of a digest whose complete content the context already
+    // holds answers with a one-line reference instead of the content.
+    // =====================================================================
+
+    /**
+     * @brief Sets misc.tools_dedup for the scope of the object: config() is a process-wide singleton shared by all
+     *        suites, so the previous value is restored when the guard dies.
+     */
+    struct ToolsDedupGuard {
+        explicit ToolsDedupGuard(bool value) : saved(config().toolsDedup) {
+            const_cast<Config&>(config()).toolsDedup = value;
+        }
+        ~ToolsDedupGuard() { const_cast<Config&>(config()).toolsDedup = saved; }
+        bool saved;
+    };
+
+    /**
+     * @brief An assistant reader call and its result - the shape one read sits in the context in.
+     */
+    IOpenAIChat::Session contextWithRead(const AString& argsJson, const AString& result) {
+        IOpenAIChat::Session session;
+        session << IOpenAIChat::Message {
+            .role = IOpenAIChat::Message::Role::ASSISTANT,
+            .content = {},
+            .tool_calls = {
+                IOpenAIChat::Message::ToolCall {
+                  .id = "call_1",
+                  .type = "function",
+                  .function = { .name = "digest_read", .arguments = argsJson },
+                },
+            },
+        };
+        session << IOpenAIChat::Message {
+            .role = IOpenAIChat::Message::Role::TOOL,
+            .content = result,
+            .tool_call_id = "call_1",
+        };
+        return session;
+    }
+
+    AString runIn(const OpenAITools::Tool& tool, OpenAITools& tools, AJson args, const IOpenAIChat::Session& context) {
+        return util::await_synchronously(tool.handler(OpenAITools::Ctx {
+          .tools = tools,
+          .args = std::move(args),
+          .temporaryContext = context,
+          .allToolCalls = {},
+        }));
+    }
+
+    TEST(DigestReadTest, DedupOnStubsAReadOfADigestAlreadyInContext) {
+        auto openAI = _new<OpenAIMock>();
+        auto diaryDir = makeDiaryDir("digest_read_diary");
+        Diary diary({.diaryDir = diaryDir, .openAI = openAI});
+
+        saveEntry(diary, "1776310404", "Anna moved to Prague and started a new job at the zoo.");
+        writeDigest(diaryDir, "digest-L1-0001 Anna week",
+                    "# Anna week\nAnna was busy this week.\n## Sources\n- [[1776310404]]\n");
+
+        // the stub path resolves the digest from the listing, it never embeds anything
+        EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+
+        // the context holds the digest opened by its file name; the new call uses the id - other arguments, the
+        // same digest
+        const auto context = contextWithRead(R"({"id": "digest-L1-0001 Anna week"})",
+                                             "<digest id=\"digest-L1-0001\" level=\"1\" title=\"Anna week\">\nAnna was "
+                                             "busy this week.\n</digest>\nsources (1):\n"
+                                             "- [[1776310404]] - entry id=1776310404 | Anna moved to Prague (open with "
+                                             "#entry_read)");
+
+        auto tool = tools::digestRead(diary);
+        OpenAITools tools {};
+        ToolsDedupGuard on(true);
+
+        auto byId = runIn(tool, tools, AJson::Object { {"id", "digest-L1-0001"} }, context);
+        EXPECT_EQ(byId,
+                  "[[digest-L1-0001]] is already in the context above (opened with #digest_read); not repeated.")
+            << "result = " << byId;
+        EXPECT_FALSE(byId.contains("busy this week")) << "result = " << byId;
+
+        // a digest that is not in the context reads normally
+        writeDigest(diaryDir, "digest-L1-0002 Anna month", "# Anna month\nA quiet month.\n");
+        auto other = runIn(tool, tools, AJson::Object { {"id", "digest-L1-0002 Anna month"} }, context);
+        EXPECT_TRUE(other.contains("<digest id=\"digest-L1-0002\"")) << "result = " << other;
+    }
+
+}   // namespace

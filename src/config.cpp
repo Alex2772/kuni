@@ -304,6 +304,15 @@ static const std::unordered_map<AStringView, AStringView> CONFIG_COMMENTS = {
       "dated index, one line each. Off by default: the result ends with the usual footer and nothing else.",
     },
     {
+      "misc.tools_dedup",
+      "When true, the diary tools do not repeat what the conversation context already holds: a reader\n"
+      "(entry_read, page_read, digest_read) called for a note whose complete content an earlier read already\n"
+      "put into the context answers with a one-line reference instead of the content, an identical repeat of a\n"
+      "marked tool call (the diary readers and searches) is answered by a stub naming the tool, and a hit card\n"
+      "of an already opened note in entry_grep or entry_search shrinks to its heading and one reference line\n"
+      "(the dated index is untouched). Off by default: every tool output stays byte-identical to the ungated one.",
+    },
+    {
       "misc.search_inflection",
       "Exact-text search matches a term as it is spelled. True also matches inflected forms in entry_grep and\n"
       "in the passages of entry_search: a letters-only term of at least 5 codepoints (in any script) also\n"

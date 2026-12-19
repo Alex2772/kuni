@@ -7,8 +7,10 @@
 
 #include <algorithm>
 
+#include "config.h"
 #include "entry_common.h"
 #include "page_common.h"
+#include "util/context_dedup.h"
 
 namespace {
 constexpr int HINT_COUNT = 5;
@@ -27,7 +29,8 @@ OpenAITools::Tool tools::pageRead(Diary& diary) {
         .name = "page_read",
         .description = "Opens one of YOUR pages (your note about a person, chat or topic) in full: the note "
                        "verbatim, its [[links]] to other pages (stubs are marked), and the diary entries attached "
-                       "to the page, newest first. Pass the title as given by #page_find.",
+                       "to the page, newest first. Pass the title as given by #page_find. Asking for a note that "
+                       "is already in the context returns a one-line reference instead of the content.",
         .parameters =
             {
                 .properties =
@@ -36,6 +39,7 @@ OpenAITools::Tool tools::pageRead(Diary& diary) {
                     },
                 .required = {"title"},
             },
+        .dedupWhenRepeated = true,
         .handler = [&diary](OpenAITools::Ctx ctx) -> AFuture<AString> {
             auto title = stripMdSuffix(ctx.args["title"].asStringOpt().valueOrException("title string is required"));
 
@@ -53,6 +57,16 @@ OpenAITools::Tool tools::pageRead(Diary& diary) {
                               "piece in your diary dump."_format(title);
                 }
                 co_return "Page \"{}\" not found. Your pages: {}."_format(title, AStringVector(titles).join(", "));
+            }
+            if (config().toolsDedup) {
+                // misc.tools_dedup rule 2: the page is already fully in the context (opened by its title, an
+                // alias or the file name).
+                AVector<AString> names { title, page->title, page->fileName };
+                names.insertAll(page->aliases);
+                if (auto openedWith = context_dedup::noteOpenedInContext(ctx.temporaryContext, names)) {
+                    co_return "[[{}]] is already in the context above (opened with #{}); not repeated."_format(
+                        title, *openedWith);
+                }
             }
             co_return page_tools::renderPageFull(diary, *page);
         },

@@ -13,6 +13,7 @@
 #include "AUI/Logging/ALogger.h"
 #include "config.h"
 #include "entry_common.h"
+#include "util/context_dedup.h"
 #include "util/cosine_similarity.h"
 
 namespace {
@@ -105,7 +106,8 @@ OpenAITools::Tool tools::entryRead(Diary& diary) {
                        "stats, so read an entry only when you actually need it. If nothing matches, the "
                        "closest entries are suggested. The output ends with the digests citing the entry "
                        "(часть дайджеста, highest level first): go up from a fact to the digest that "
-                       "summarises it with #digest_read.",
+                       "summarises it with #digest_read. Asking for a note that is already in the context "
+                       "returns a one-line reference instead of the content.",
         .parameters =
             {
                 .properties =
@@ -114,6 +116,7 @@ OpenAITools::Tool tools::entryRead(Diary& diary) {
                     },
                 .required = {"id"},
             },
+        .dedupWhenRepeated = true,
         .handler = [&diary](OpenAITools::Ctx ctx) -> AFuture<AString> {
             const auto requestedId = stripMdSuffix(ctx.args["id"].asStringOpt().valueOrException("id string is required"));
 
@@ -126,6 +129,16 @@ OpenAITools::Tool tools::entryRead(Diary& diary) {
             // stem, "YYYY-MM-DD HH-MM-SS <title>" on a migrated diary, where the numeric id rides in the
             // frontmatter), exact spelling first, then folded, the way Obsidian resolves [[wikilinks]].
             const Diary::EntryEx* found = it != listing.end() ? &*it : diary.entryByNoteName(requestedId);
+            if (found != nullptr && config().toolsDedup) {
+                // misc.tools_dedup rule 2: a complete earlier read of this entry is already in the context
+                // (by other arguments - the id vs the note name - or the same content under another spelling).
+                // The stub goes out before the usage bump: a repeated read must not count as reading.
+                if (auto openedWith = context_dedup::noteOpenedInContext(
+                        ctx.temporaryContext, { requestedId, found->id, found->fileStemOrId() })) {
+                    co_return "[[{}]] is already in the context above (opened with #{}); not repeated."_format(
+                        requestedId, *openedWith);
+                }
+            }
             if (found == nullptr) {
                 // neither the id nor the note name matched: the request is likely a stale or mistyped
                 // identifier, so the nearest entries are suggested.

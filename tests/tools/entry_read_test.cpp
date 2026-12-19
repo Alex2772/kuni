@@ -358,3 +358,133 @@ TEST(EntryReadTest, CitingDigestIsListedOnceForSeveralSpellings) {
     EXPECT_EQ(countOccurrences(result, "часть дайджеста"), 1) << "result = " << result;
     EXPECT_TRUE(result.contains("[[digest-L1-0001 Неделя]]")) << "result = " << result;
 }
+
+namespace {
+
+    // =====================================================================
+    // misc.tools_dedup, rule 2: a read of a note whose complete content the context already holds answers with a
+    // one-line reference instead of the content, and does not count as reading (no usage bump).
+    // =====================================================================
+
+    /**
+     * @brief Sets misc.tools_dedup for the scope of the object: config() is a process-wide singleton shared by all
+     *        suites, so the previous value is restored when the guard dies.
+     */
+    struct ToolsDedupGuard {
+        explicit ToolsDedupGuard(bool value) : saved(config().toolsDedup) {
+            const_cast<Config&>(config()).toolsDedup = value;
+        }
+        ~ToolsDedupGuard() { const_cast<Config&>(config()).toolsDedup = saved; }
+        bool saved;
+    };
+
+    /**
+     * @brief An assistant reader call and its result - the shape one read sits in the context in.
+     */
+    IOpenAIChat::Session contextWithRead(const AString& argsJson, const AString& result) {
+        IOpenAIChat::Session session;
+        session << IOpenAIChat::Message {
+            .role = IOpenAIChat::Message::Role::ASSISTANT,
+            .content = {},
+            .tool_calls = {
+                IOpenAIChat::Message::ToolCall {
+                  .id = "call_1",
+                  .type = "function",
+                  .function = { .name = "entry_read", .arguments = argsJson },
+                },
+            },
+        };
+        session << IOpenAIChat::Message {
+            .role = IOpenAIChat::Message::Role::TOOL,
+            .content = result,
+            .tool_call_id = "call_1",
+        };
+        return session;
+    }
+
+    OpenAITools::Ctx ctxIn(OpenAITools& tools, AJson args, const IOpenAIChat::Session& context) {
+        return OpenAITools::Ctx {
+          .tools = tools,
+          .args = std::move(args),
+          .temporaryContext = context,
+          .allToolCalls = {},
+        };
+    }
+
+    // The context holds entry_read of X by its id; the new call addresses X by its note name - other arguments, the
+    // same note. The stub names the note; the other entry reads normally.
+    TEST(EntryReadTest, DedupOnStubsAReadOfANoteAlreadyInContext) {
+        auto openAI = _new<OpenAIMock>();
+        auto diaryDir = makeDiaryDir("entry_read_diary");
+        writeMigratedFixture(diaryDir);
+        Diary diary({.diaryDir = diaryDir, .openAI = openAI});
+
+        // the stub path resolves the note from the listing, it never embeds anything
+        EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+
+        const auto context = contextWithRead(
+            R"({"id": "1739000100"})",
+            "<diary_entry id=\"1739000100\">\nМефодий принёс орехи и кормил белку в парке.\n</diary_entry>");
+
+        auto tool = tools::entryRead(diary);
+        OpenAITools tools {};
+
+            ToolsDedupGuard on(true);
+        auto byName = util::await_synchronously(
+            tool.handler(ctxIn(tools, AJson::Object { {"id", "2026-07-05 14-30-00 Мефодий кормит белку"} }, context)));
+
+        EXPECT_EQ(byName,
+                  "[[2026-07-05 14-30-00 Мефодий кормит белку]] is already in the context above (opened with "
+                  "#entry_read); not repeated.")
+            << "result = " << byName;
+        EXPECT_FALSE(byName.contains("орехи")) << "result = " << byName;
+
+        // the stub must not count as reading: no bump on the stubbed note
+        Diary verify({.diaryDir = diaryDir, .openAI = openAI});
+        const auto* stubbed = findEntry(verify, "1739000100");
+        ASSERT_NE(stubbed, nullptr);
+        EXPECT_EQ(stubbed->metadata.usageCount, 0);
+
+        // another note reads normally
+        auto other =
+        util::await_synchronously(tool.handler(ctxIn(tools, AJson::Object { {"id", "1739000101"} }, context)));
+        EXPECT_TRUE(other.contains("<diary_entry id=\"1739000101\">")) << "result = " << other;
+        EXPECT_TRUE(other.contains("Прохор и Лара гуляли по парку до темноты.")) << "result = " << other;
+    }
+
+    // A partial (cut off) or a failed earlier read does not put the note into the context: the new read runs.
+    TEST(EntryReadTest, DedupPartialOrFailedReadDoesNotCount) {
+        auto openAI = _new<OpenAIMock>();
+        auto diaryDir = makeDiaryDir("entry_read_diary");
+        Diary diary({.diaryDir = diaryDir, .openAI = openAI});
+
+        saveEntry(diary, "1739000001", "Entry about the river trip.", std::valarray<double> { 1.0, 0.0, 0.0 });
+
+        // the partial path resolves from the listing, it never embeds anything
+        EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+
+        auto tool = tools::entryRead(diary);
+        OpenAITools tools {};
+        ToolsDedupGuard on(true);
+
+        // truncated: the opening tag without the closing one
+        const auto truncated = contextWithRead(R"({"id": "1739000001"})",
+                                               "<diary_entry id=\"1739000001\">\nEntry about the river trip.");
+        auto result =
+            util::await_synchronously(tool.handler(ctxIn(tools, AJson::Object { {"id", "1739000001"} }, truncated)));
+        EXPECT_TRUE(result.contains("<diary_entry id=\"1739000001\">")) << "result = " << result;
+        EXPECT_TRUE(result.contains("</diary_entry>")) << "result = " << result;
+        EXPECT_TRUE(result.contains("Entry about the river trip.")) << "result = " << result;
+        EXPECT_FALSE(result.contains("not repeated")) << "result = " << result;
+
+        // failed: the not-found answer of the same call
+        const auto failed =
+            contextWithRead(R"({"id": "1739000001"})",
+                            "Diary entry \"1739000001\" not found. Closest entries: 1739000001, 1739000002.");
+        result = util::await_synchronously(tool.handler(ctxIn(tools, AJson::Object { {"id", "1739000001"} }, failed)));
+        EXPECT_TRUE(result.contains("<diary_entry id=\"1739000001\">")) << "result = " << result;
+        EXPECT_TRUE(result.contains("Entry about the river trip.")) << "result = " << result;
+        EXPECT_FALSE(result.contains("not repeated")) << "result = " << result;
+    }
+
+}   // namespace

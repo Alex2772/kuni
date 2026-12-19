@@ -1693,10 +1693,13 @@ TEST(EntryGrepTest, TitlesByDayListsEntriesOldestFirstGroupedByDay) {
 
     EXPECT_TRUE(result.contains("<diary_grep pattern=\"полк\" notes_matched=\"5\" shown=\"5\" titles_by_day=\"true\">"))
         << "result = " << result;
-    EXPECT_TRUE(result.contains("## 2025-02-19 — 1 entries")) << "result = " << result;
+    EXPECT_TRUE(result.contains("## 2025-02-19 — 1 entry")) << "result = " << result;
     EXPECT_TRUE(result.contains("## 2026-03-01 — 2 entries")) << "result = " << result;
-    EXPECT_TRUE(result.contains("## 2026-03-02 — 1 entries")) << "result = " << result;
-    EXPECT_TRUE(result.contains("## 2026-03-05 — 1 entries")) << "result = " << result;
+    EXPECT_TRUE(result.contains("## 2026-03-02 — 1 entry")) << "result = " << result;
+    EXPECT_TRUE(result.contains("## 2026-03-05 — 1 entry")) << "result = " << result;
+    // the plural survives on a multi-entry day; the singular has no stray s
+    EXPECT_FALSE(result.contains("1 entries")) << "result = " << result;
+    EXPECT_TRUE(result.contains("2 entries")) << "result = " << result;
     EXPECT_TRUE(result.contains("- [[1740000000]]")) << "result = " << result;
     EXPECT_TRUE(result.contains("- [[2026-03-01 08-00-00 Белка и первая полка]]")) << "result = " << result;
     EXPECT_TRUE(result.contains("- [[2026-03-01 21-30-00 Белка и вторая полка]]")) << "result = " << result;
@@ -1731,9 +1734,20 @@ TEST(EntryGrepTest, TimelineRenderCapLeavesAClosingLine) {
 
     EXPECT_EQ(countOccurrences(rendered, "- [["), 3) << "rendered = " << rendered;
     EXPECT_TRUE(rendered.contains("## 2026-03-01 — 2 entries")) << "rendered = " << rendered;
-    EXPECT_TRUE(rendered.contains("## 2026-03-02 — 1 entries")) << "rendered = " << rendered;
+    EXPECT_TRUE(rendered.contains("## 2026-03-02 — 1 entry")) << "rendered = " << rendered;
     EXPECT_FALSE(rendered.contains("2026-03-05")) << "rendered = " << rendered;
     EXPECT_TRUE(rendered.endsWith("… 2 more entries not listed\n")) << "rendered = " << rendered;
+}
+
+// The day header counts in plain English: one day with a single entry alone renders the singular.
+TEST(EntryGrepTest, TimelineDayHeaderSingularWithASingleEntry) {
+    const AVector<entry_tools::TimelineEntry> entries = {
+        { .day = "2026-03-07", .name = "2026-03-07 10-00-00 Белка и седьмая полка" },
+    };
+    const auto rendered = entry_tools::renderTitlesByDay(entries, 5);
+
+    EXPECT_TRUE(rendered.contains("## 2026-03-07 — 1 entry\n")) << "rendered = " << rendered;
+    EXPECT_FALSE(rendered.contains("entries")) << "rendered = " << rendered;
 }
 
 // titles_by_day=false and titles_by_day=null keep the card output byte-identical to the plain call.
@@ -1804,3 +1818,167 @@ TEST(EntryGrepTest, TruncationHintFollowsTheKnob) {
         EXPECT_FALSE(result.contains("matching notes shown")) << "result = " << result;
     }
 }
+
+namespace {
+
+    // =====================================================================
+    // misc.tools_dedup: rule 3 - in the card lists a hit whose note an earlier read already put into the context is
+    // the heading plus one reference line, no passage. The dated index is left as it is. The knob lives in the
+    // guard: config() is a process-wide singleton shared by all suites.
+    // =====================================================================
+
+    struct ToolsDedupGuard {
+        explicit ToolsDedupGuard(bool value) : saved(config().toolsDedup) {
+            const_cast<Config&>(config()).toolsDedup = value;
+        }
+        ~ToolsDedupGuard() { const_cast<Config&>(config()).toolsDedup = saved; }
+        bool saved;
+    };
+
+    // a migrated-diary entry: a date-titled note whose numeric id rides in the frontmatter, so the grep hit's name
+    // (the file stem) differs from the id a reader call may have used
+    void writeMigratedEntry(const APath& diaryDir, AStringView fileStem, AStringView id, AStringView body) {
+        AFileOutputStream(diaryDir / "{}.md"_format(AString(fileStem)))
+            << "---\nid: {}\nscore: 0\nlastUsed: \"never\"\nusageCount: 0\n---\n{}\n"_format(AString(id), AString(body));
+    }
+
+    /**
+     * @brief An assistant reader call and its result - the shape a read sits in the context in.
+     */
+    IOpenAIChat::Session
+    contextWith(const AString& id, const AString& toolName, const AString& argsJson, const AString& result) {
+        IOpenAIChat::Session session;
+        session << IOpenAIChat::Message {
+            .role = IOpenAIChat::Message::Role::ASSISTANT,
+            .content = {},
+            .tool_calls = {
+                IOpenAIChat::Message::ToolCall {
+                  .id = id,
+                  .type = "function",
+                  .function = { .name = toolName, .arguments = argsJson },
+                },
+            },
+        };
+        session << IOpenAIChat::Message {
+            .role = IOpenAIChat::Message::Role::TOOL,
+            .content = result,
+            .tool_call_id = id,
+        };
+        return session;
+    }
+
+    OpenAITools::Ctx ctxIn(OpenAITools& tools, AJson args, const IOpenAIChat::Session& context) {
+        return OpenAITools::Ctx {
+          .tools = tools,
+          .args = std::move(args),
+          .temporaryContext = context,
+          .allToolCalls = {},
+        };
+    }
+
+    constexpr auto kEntryX = "2026-03-01 08-00-00 Белка и первая полка";
+    constexpr auto kEntryXId = "1739000100";
+    constexpr auto kEntryXBody = "Белка сколотила первую полку.";
+    constexpr auto kPage = "Полки";
+    constexpr auto kPageNote = "Полки висят в коридоре.";
+
+    /**
+     * @brief Two entries matching "полк" (one migrated: the grep name differs from the id) and a page.
+     */
+    void saveDedupFixture(Diary& diary, const APath& diaryDir) {
+        writeMigratedEntry(diaryDir, kEntryX, kEntryXId, kEntryXBody);
+        saveEntry(diary, "2000", "Третья полка вышла кривой.");   // name == id: the plain shape
+        diary.pages().save(Pages::Page { .title = AString(kPage), .note = AString(kPageNote) });
+    }
+
+    /**
+     * @brief The context: the migrated entry opened by its id, the page opened by its title - both complete reads.
+     */
+    IOpenAIChat::Session dedupContext() {
+        auto session = contextWith("call_1",
+                                   "entry_read",
+                                   R"({"id": "1739000100"})",
+                                   "<diary_entry id=\"1739000100\">\nБелка сколотила первую полку.\n</diary_entry>");
+        session << contextWith("call_2",
+                               "page_read",
+                               R"({"title": "Полки"})",
+                               "<page title=\"Полки\">\nПолки висят в коридоре.\n</page>");
+        return session;
+    }
+
+    // Knob off: with a context that already holds an earlier read, the cards are byte-identical to the no-context
+    // output - the baseline.
+    TEST(EntryGrepTest, DedupKnobOffKeepsCardsByteIdentical) {
+        auto openAI = _new<OpenAIMock>();
+        auto diaryDir = makeDiaryDir("entry_grep_diary");
+        Diary diary({.diaryDir = diaryDir, .openAI = openAI});
+        saveDedupFixture(diary, diaryDir);
+        EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+
+        auto tool = tools::entryGrep(diary);
+        OpenAITools tools {};
+
+        const AJson args = AJson::Object { {"pattern", "полк"} };
+        const auto withoutContext = util::await_synchronously(tool.handler(ctxFor(tools, args)));
+        ToolsDedupGuard off(false);
+        const auto withContext =
+            util::await_synchronously(tool.handler(ctxIn(tools, args, dedupContext())));
+
+        EXPECT_EQ(withoutContext, withContext);
+    }
+
+    // Knob on: the hits whose notes are already in the context collapse to the heading and the reference line, the
+    // other hit stays a full card.
+    TEST(EntryGrepTest, DedupOnCollapsesCardsOfOpenedNotes) {
+        auto openAI = _new<OpenAIMock>();
+        auto diaryDir = makeDiaryDir("entry_grep_diary");
+        Diary diary({.diaryDir = diaryDir, .openAI = openAI});
+        saveDedupFixture(diary, diaryDir);
+        EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+
+        auto tool = tools::entryGrep(diary);
+        OpenAITools tools {};
+
+        ToolsDedupGuard on(true);
+        const auto result =
+            util::await_synchronously(tool.handler(ctxIn(tools, AJson::Object { {"pattern", "полк"} }, dedupContext())));
+
+        // the entry opened by id (not by its grep name) is still recognised
+        EXPECT_TRUE(result.contains("## [[2026-03-01 08-00-00 Белка и первая полка]]\n(already in the context above)"))
+            << "result = " << result;
+        EXPECT_FALSE(result.contains("сколотила")) << "result = " << result;
+        // the page opened by its title collapses too
+        EXPECT_TRUE(result.contains("## [[Полки]]\n(already in the context above)")) << "result = " << result;
+        EXPECT_FALSE(result.contains("в коридоре")) << "result = " << result;
+        // the note that is not in the context keeps its full card, passage included
+        EXPECT_TRUE(result.contains("## [[2000]]")) << "result = " << result;
+        EXPECT_TRUE(result.contains("Третья **полк**а вышла кривой.")) << "result = " << result;
+        // the counts are untouched: the hits are compressed, not dropped
+        EXPECT_TRUE(result.contains("notes_matched=\"3\" shown=\"3\"")) << "result = " << result;
+    }
+
+    // The dated index is unaffected: with the knob on, titles_by_day=true over a context that holds the reads
+    // answers exactly what it answers without the context.
+    TEST(EntryGrepTest, DedupLeavesTheDatedIndexUnchanged) {
+        auto openAI = _new<OpenAIMock>();
+        auto diaryDir = makeDiaryDir("entry_grep_diary");
+        Diary diary({.diaryDir = diaryDir, .openAI = openAI});
+        saveDedupFixture(diary, diaryDir);
+        EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+
+        auto tool = tools::entryGrep(diary);
+        OpenAITools tools {};
+
+        const AJson args = AJson::Object { {"pattern", "полк"}, {"max_results", 1}, {"titles_by_day", true} };
+        ToolsDedupGuard on(true);
+        const auto withoutContext = util::await_synchronously(tool.handler(ctxFor(tools, args)));
+        const auto withContext =
+            util::await_synchronously(tool.handler(ctxIn(tools, args, dedupContext())));
+
+        EXPECT_EQ(withoutContext, withContext);
+        EXPECT_TRUE(withContext.contains("- [[2026-03-01 08-00-00 Белка и первая полка]]"))
+        << "result = " << withContext;
+        EXPECT_TRUE(withContext.contains("- [[2000]]")) << "result = " << withContext;
+    }
+
+}   // namespace
