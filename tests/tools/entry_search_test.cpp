@@ -1153,10 +1153,12 @@ TEST(EntrySearchTest, PageHeadAsACardWhenTheKnobSaysSo) {
     OpenAITools tools {};
 
     const auto run = [&] {
+        // the query names both pages and carries all three words of the Лиса note, so its card passage holds
+        // three windows (about 730 codepoints) and the 600 budget really cuts it
         return util::await_synchronously(tool.handler(ctxFor(
             tools,
             AJson::Object {
-              { "query", "лиса уса белка незнакомец" },
+              { "query", "лиса уса белка парк незнакомец" },
               { "max_results", AJson() },
             })));
     };
