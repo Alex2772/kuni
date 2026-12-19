@@ -325,6 +325,12 @@ static const std::unordered_map<AStringView, AStringView> CONFIG_COMMENTS = {
       "an (open with #page_read) hint.",
     },
     {
+      "misc.search_page_tail_cards",
+      "How many of a page's remaining attached entries an entry_search result lists after its main cards (best\n"
+      "first; the newest-first list is page_read's). A negative value means the default of 10; 0 lists no tail\n"
+      "cards for that page.",
+    },
+    {
       "misc.chat_max_history_length",
       "Maximum number of characters loaded per chat loaded.\n"
       "Older messages beyond this limit are omitted.",

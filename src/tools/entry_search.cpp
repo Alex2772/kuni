@@ -323,9 +323,13 @@ OpenAITools::Tool tools::entrySearch(Diary& diary) {
 
             // per matched page: the attached entries the main list did not show, best first (the pool keeps
             // its relatedness order). A page with nothing more to show prints nothing.
+            // misc.search_page_tail_cards caps them: a negative value means the default of
+            // MAX_PER_PAGE_REST, 0 lists no tail cards for that page.
+            const std::size_t perPageRest =
+                config().searchPageTailCards >= 0 ? std::size_t(config().searchPageTailCards) : MAX_PER_PAGE_REST;
             for (const auto& page : pages) {
                 AVector<const Diary::EntryExAndRelatedness*> rest;
-                for (std::size_t i = visible.size(); i < pool.size() && rest.size() < MAX_PER_PAGE_REST; ++i) {
+                for (std::size_t i = visible.size(); i < pool.size() && rest.size() < perPageRest; ++i) {
                     const auto& hit = pool[i];
                     if (shownIds.contains(hit.entry->id)) {
                         continue;   // already on the screen, in the main list or an earlier page's section

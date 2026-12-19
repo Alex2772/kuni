@@ -138,6 +138,18 @@ struct PageHeadCharsGuard {
     ~PageHeadCharsGuard() { const_cast<Config&>(config()).searchPageHeadChars = saved; }
     int saved;
 };
+
+/**
+ * @brief Sets misc.search_page_tail_cards for the scope of the object: config() is a process-wide singleton
+ *        shared by all suites, so the previous value is restored when the guard dies.
+ */
+struct TailCardsGuard {
+    explicit TailCardsGuard(int cards) : saved(config().searchPageTailCards) {
+        const_cast<Config&>(config()).searchPageTailCards = cards;
+    }
+    ~TailCardsGuard() { const_cast<Config&>(config()).searchPageTailCards = saved; }
+    int saved;
+};
 }   // namespace
 
 TEST(EntrySearchTest, ToolMetadata) {
@@ -1185,5 +1197,61 @@ TEST(EntrySearchTest, PageHeadAsACardWhenTheKnobSaysSo) {
         const auto result = run();
         EXPECT_TRUE(result.contains("## [[Незнакомец]]")) << "result = " << result;
         EXPECT_TRUE(result.contains("Пока не представился.")) << "result = " << result;
+    }
+}
+
+// misc.search_page_tail_cards: a negative value means the default of 10 tail cards, 2 lists two of the page's
+// remaining attached entries, 0 lists none - no per-page section at all.
+TEST(EntrySearchTest, PageTailCardsKnob) {
+    auto openAI = _new<OpenAIMock>();
+    Diary diary({ .diaryDir = makeDiaryDir("entry_search_tail_cards_diary"), .openAI = openAI });
+
+    diary.pages().save(Pages::Page {
+      .title = "Лиса",
+      .properties = { Pages::Property { .key = "id", .value = "123456789" } },
+      .note = "Соседка сверху.",
+    });
+    for (int i = 0; i < 13; ++i) {
+        saveEntry(
+            diary,
+            "{}"_format(1739000000 + i),
+            "Запись про соседку номер {}"_format(i),
+            std::valarray<double> { 1.0, 0.05 * i, 0.0 },
+            { 123456789 });
+    }
+
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).WillRepeatedly([](auto&&...) {
+        return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0, 0.0 });
+    });
+
+    auto tool = tools::entrySearch(diary);
+    OpenAITools tools {};
+
+    const auto run = [&] {
+        return util::await_synchronously(
+            tool.handler(ctxFor(tools, AJson::Object { { "query", "Лиса" }, { "max_results", 2 } })));
+    };
+
+    // a negative value means the default of ten, the shape the existing cap test asserts
+    {
+        TailCardsGuard guard(-1);
+        const auto result = run();
+        EXPECT_TRUE(result.contains("<page_entries page=\"Лиса\" attached=\"13\" shown=\"10\">")) << "result = " << result;
+        EXPECT_EQ(countOccurrences(result, "id=17390000"), 12) << "result = " << result;
+    }
+    // two tail cards: the next two of the pool, best first
+    {
+        TailCardsGuard guard(2);
+        const auto result = run();
+        EXPECT_TRUE(result.contains("<page_entries page=\"Лиса\" attached=\"13\" shown=\"2\">")) << "result = " << result;
+        EXPECT_LT(result.find("id=1739000002"), result.find("id=1739000003")) << "result = " << result;
+        EXPECT_FALSE(result.contains("id=1739000004")) << "result = " << result;
+    }
+    // zero: no per-page section at all
+    {
+        TailCardsGuard guard(0);
+        const auto result = run();
+        EXPECT_TRUE(result.contains("<diary_search shown=\"2\">")) << "result = " << result;
+        EXPECT_FALSE(result.contains("<page_entries")) << "result = " << result;
     }
 }
