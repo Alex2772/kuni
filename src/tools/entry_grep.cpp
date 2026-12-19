@@ -28,15 +28,25 @@
 // sight; the ranking alone uses them. The passage machinery itself (term spellings, windows, bolding) is
 // search_passage, shared with #entry_search, whose cards are hits of the same shape.
 //
+// Alex2772 (19 Dec 2026):
+// titles_by_day=true returns a dated index instead of the cards: every matching diary entry as one line with
+// its full openable name, grouped by day, oldest first, at most TIMELINE_MAX_ENTRIES of them. Measured on the
+// real vault: a "full chronology with dates" question over 288 entries of 28 days was answered from at most 50
+// hit cards and covered 13-15 of the 28 days; the index is produced by code alone, no model call, so a
+// chronology question has a mechanical way to see every day at once. Pages and digests have no single day and
+// stay out of it; misc.grep_truncation_hint can point the model at the mode when the card list is truncated.
+//
 
 #include "entry_grep.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <limits>
 #include <numeric>
 #include <range/v3/view/take.hpp>
 
+#include "PageLifecycle.h"
 #include "config.h"
 #include "entry_common.h"
 #include "page_common.h"
@@ -46,11 +56,35 @@ namespace {
 constexpr int DEFAULT_MAX_RESULTS = 20;
 constexpr int MAX_RESULTS = 50;
 
+// the dated index lists at most this many entries; a longer one gets a "… K more entries not listed" line
+constexpr std::size_t TIMELINE_MAX_ENTRIES = 300;
+
 enum class NoteKind {
     ENTRY,
     DIGEST,
     PAGE,
 };
+
+/**
+ * @brief The UTC day "YYYY-MM-DD" of a unix timestamp - the clock the diary itself runs on (entry ids and note
+ *        name stamps are unix seconds, UTC).
+ */
+AString timelineDay(std::int64_t unixSeconds) {
+    const std::chrono::sys_days day { std::chrono::floor<std::chrono::days>(std::chrono::seconds { unixSeconds }) };
+    const std::chrono::year_month_day date { day };
+    return "{:02}-{:02}-{:02}"_format(int(date.year()), unsigned(date.month()), unsigned(date.day()));
+}
+
+/**
+ * @brief Chronological order of the dated index: by day, within a day by name - note names start with the
+ *        timestamp, so lexicographic order is chronological.
+ */
+bool timelineOlderFirst(const entry_tools::TimelineEntry& a, const entry_tools::TimelineEntry& b) {
+    if (a.day != b.day) {
+        return a.day < b.day;
+    }
+    return a.name < b.name;
+}
 }   // namespace
 
 OpenAITools::Tool tools::entryGrep(Diary& diary) {
@@ -69,7 +103,10 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
                        "relevance to the query - how strongly the words occur, the note's length taken into "
                        "account, lines that carry all the words counting extra, a word in the note's own name "
                        "lifting it - and only a small bonus for inbound links (a digest is also linked by the "
-                       "facts it summarises); ties go newest first.",
+                       "facts it summarises); ties go newest first. Pass titles_by_day=true for a dated index "
+                       "instead of cards: every matching diary entry as one line with its date and time, grouped "
+                       "by day, oldest first (up to 300 entries) - for a chronology, a history, or a 'when "
+                       "did…' question.",
         .parameters =
             {
                 .properties =
@@ -92,8 +129,9 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
                                        .items = OpenAITools::Tool::Parameters::Property::make({.type = "string"}),
                                    }},
                         {"max_results", {.type = "integer", .description = "Max hits to list, default {}, capped at {}. Pass null for default."_format(DEFAULT_MAX_RESULTS, MAX_RESULTS), .nullable = true}},
+                        {"titles_by_day", {.type = "boolean", .description = "True returns a dated index instead of hit cards: every matching diary entry as one line with its date and time, grouped by day, oldest first (up to {} entries). Pages and digests have no single day and are left out; max_results is ignored in this mode. Pass null or false for the usual cards."_format(TIMELINE_MAX_ENTRIES), .nullable = true}},
                     },
-                .required = {"pattern", "all_of", "any_of", "max_results"},
+                .required = {"pattern", "all_of", "any_of", "max_results", "titles_by_day"},
             },
         .handler = [&diary](OpenAITools::Ctx ctx) -> AFuture<AString> {
             AString pattern;
@@ -113,6 +151,7 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
                 }
             }
             const int maxResults = entry_tools::parseLimit(ctx.args["max_results"], DEFAULT_MAX_RESULTS, MAX_RESULTS);
+            const bool titlesByDay = ctx.args["titles_by_day"].asBoolOpt().valueOr(false);
 
             if (pattern.empty() && allOf.empty() && anyOf.empty()) {
                 co_return "Pass either a single pattern or all_of / any_of terms.";
@@ -200,10 +239,18 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
                 int coLines = 0;
                 int len = 0;
                 double score = 0;
+
+                /**
+                 * @brief The note's own unix date - page_lifecycle::entryDateUnix: the name's timestamp prefix,
+                 *        else the id as unix seconds. Nullopt for digests and pages, which carry no day, and
+                 *        for an entry neither its name nor its id dates.
+                 */
+                AOptional<std::int64_t> dateUnix;
             };
 
             AVector<Candidate> candidates;
-            const auto search = [&](NoteKind kind, AString name, AStringView nameText, int links, AStringView text) {
+            const auto search = [&](NoteKind kind, AString name, AStringView nameText, int links, AStringView text,
+                                    AOptional<std::int64_t> dateUnix = {}) {
                 // a digest or a page is searched as its title plus its body - what the open tool shows
                 const auto foldedBody = entry_tools::foldCase(text);
                 notesSearched += 1;
@@ -267,6 +314,7 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
                     candidate.tf << search_passage::countVariantOccurrences(foldedBody, term);
                     candidate.nameHit << (search_passage::containsVariant(foldedNameText, term) ? 1 : 0);
                 }
+                candidate.dateUnix = std::move(dateUnix);
                 candidates.push_back(std::move(candidate));
             };
 
@@ -275,7 +323,8 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
                        entry.fileStemOrId(),
                        entry.fileStemOrId(),
                        entry_tools::inboundLinkCount(linkCounts, { entry.fileStemOrId(), entry.id }),
-                       entry.freeformBody);
+                       entry.freeformBody,
+                       page_lifecycle::entryDateUnix(entry));
             }
             for (const auto& digest : diary.digests().list()) {
                 search(NoteKind::DIGEST,
@@ -447,10 +496,32 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
             if (!anyOf.empty()) {
                 out += " any_of=\"{}\" terms_total=\"{}\""_format(AStringVector(anyOf).join(", "), anyOf.size());
             }
+
+            // the dated index: only diary entries, oldest first, grouped by day - a mechanical chronology the
+            // cards cannot give. max_results is ignored here; the cap is TIMELINE_MAX_ENTRIES.
+            if (titlesByDay) {
+                AVector<entry_tools::TimelineEntry> timeline;
+                for (const auto& candidate : candidates) {
+                    if (candidate.kind != NoteKind::ENTRY || !candidate.dateUnix) {
+                        continue;
+                    }
+                    timeline << entry_tools::TimelineEntry { .day = timelineDay(*candidate.dateUnix),
+                                                             .name = candidate.name };
+                }
+                std::sort(timeline.begin(), timeline.end(), timelineOlderFirst);
+                // notes_matched and shown count the same population (the entries the index lists)
+                const auto shown = std::min(timeline.size(), TIMELINE_MAX_ENTRIES);
+                out += " notes_matched=\"{}\" shown=\"{}\" titles_by_day=\"true\">\n"_format(timeline.size(), shown);
+                out += entry_tools::renderTitlesByDay(timeline, TIMELINE_MAX_ENTRIES);
+                out += "</diary_grep>";
+                co_return out;
+            }
+
             // the navigational page counts as matched the same way it counts in shown: the two numbers are the
             // same population
             const auto matchedCount = candidates.size();
-            out += " notes_matched=\"{}\" shown=\"{}\">\n"_format(matchedCount, std::min<std::size_t>(candidates.size(), static_cast<std::size_t>(maxResults)));
+            const auto shownCount = std::min<std::size_t>(candidates.size(), static_cast<std::size_t>(maxResults));
+            out += " notes_matched=\"{}\" shown=\"{}\">\n"_format(matchedCount, shownCount);
             for (const auto& hit : candidates | ranges::view::take(maxResults)) {
                 out += "## [[{}]]\n\n"_format(hit.name);
                 out += search_passage::hitPassage(hit.lines, hit.matchedTerms, hit.matchedVariants, termDf);
@@ -461,6 +532,12 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
             // the way #entry_read ends its result
             out += "open the name in [[]] with #page_read (a page), #digest_read (the name starts with digest-L) "
                    "or #entry_read (the name starts with a date)\n";
+            // misc.grep_truncation_hint: point at the dated index when the cards cover part of the matches.
+            // Inert by default: with the flag off (or nothing truncated) the output ends with the footer only.
+            if (config().grepTruncationHint && shownCount < matchedCount) {
+                out += "{} of {} matching notes shown. titles_by_day=true lists every matching entry as a dated "
+                       "index, one line each.\n"_format(shownCount, matchedCount);
+            }
             out += "</diary_grep>";
             co_return out;
         },

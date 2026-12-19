@@ -200,7 +200,10 @@ links: the hits are ranked by how strongly the query's words occur (saturated, t
 account), lines that carry all the words counting extra — `misc.grep_colines_cap` caps how many of those lines
 count per note (0, the default, counts every one of them: relevance over the volume of mentions) — and a word in
 the note's own name lifting it, with only a
-small bonus for inbound links (a digest is also linked by each of its sources); ties go newest first. A page the
+small bonus for inbound links (a digest is also linked by each of its sources); ties go newest first. When the hit
+list is truncated, `misc.grep_truncation_hint` (off by default) adds one closing line saying how many of the
+matching notes are shown and pointing at `titles_by_day=true` — entry_grep's dated-index mode, which lists every
+matching diary entry as one line with its date and time, grouped by day, oldest first, up to 300 of them. A page the
 query names by its exact title or alias — compared compactly, as `page_find` compares names — is the first hit even
 when its text matches none of the words. `entry_search` is the semantic first call on most questions, and its cards
 are hits of the same shape: the heading `## [[name]]` is exactly the name `entry_read` accepts, one attribute line

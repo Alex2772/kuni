@@ -120,6 +120,52 @@ inline AString titlePartOfName(AStringView name) {
 }
 
 /**
+ * @brief One line of the dated index (#entry_grep's titles_by_day=true): the entry's own day and its full note
+ *        name.
+ */
+struct TimelineEntry {
+    /**
+     * @brief The entry's day, "YYYY-MM-DD" (UTC).
+     */
+    AString day;
+
+    /**
+     * @brief The full note name, exactly what #entry_read accepts.
+     */
+    AString name;
+};
+
+/**
+ * @brief Renders the dated index: per day a `## YYYY-MM-DD — N entries` header (N counts the lines listed under
+ *        it), then one `- [[name]]` line per entry, the input ordered oldest first. At most `cap` entries are
+ *        listed; when more came in, a closing line `… K more entries not listed` names the rest.
+ * @details
+ * Alex2772 (19 Dec 2026): the cap is a parameter, not a constant baked in here, so the tests call the renderer
+ * with a small one; production passes TIMELINE_MAX_ENTRIES.
+ */
+inline AString renderTitlesByDay(const AVector<TimelineEntry>& entries, std::size_t cap) {
+    const auto shown = std::min(entries.size(), cap);
+    AString out;
+    for (std::size_t i = 0; i < shown;) {
+        const auto dayEnd = [&] {
+            auto j = i + 1;
+            while (j < shown && entries[j].day == entries[i].day) {
+                ++j;
+            }
+            return j;
+        }();
+        out += "## {} — {} entries\n"_format(entries[i].day, dayEnd - i);
+        for (; i < dayEnd; ++i) {
+            out += "- [[{}]]\n"_format(entries[i].name);
+        }
+    }
+    if (shown < entries.size()) {
+        out += "… {} more entries not listed\n"_format(entries.size() - shown);
+    }
+    return out;
+}
+
+/**
  * @brief The line stripped of the markup an opening title line carries: a leading heading marker, `**` pairs and
  *        escaped characters, trimmed - what remains is comparable with the note's title, folded.
  */

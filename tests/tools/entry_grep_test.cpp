@@ -4,6 +4,7 @@
 // the words of the query in bold.
 //
 
+#include "tools/entry_common.h"
 #include "tools/entry_grep.h"
 #include <PageView.h>
 
@@ -76,6 +77,17 @@ struct ColinesCapGuard {
 };
 
 /**
+ * @brief Sets misc.grep_truncation_hint for the scope of the object, the way ColinesCapGuard does.
+ */
+struct TruncationHintGuard {
+    explicit TruncationHintGuard(bool value) : saved(config().grepTruncationHint) {
+        const_cast<Config&>(config()).grepTruncationHint = value;
+    }
+    ~TruncationHintGuard() { const_cast<Config&>(config()).grepTruncationHint = saved; }
+    bool saved;
+};
+
+/**
  * @brief Two notes of the same byte length carrying the same term the same number of times: the first spreads it
  *        over five mentioning lines, the second packs it into two. The third note keeps idf positive.
  */
@@ -83,6 +95,22 @@ void saveColinesFixture(Diary& diary) {
     saveEntry(diary, "1000", "парк\nпарк\nпарк\nпарк\nпарк");
     saveEntry(diary, "2000", "парк парк парк\nпарк парк");
     saveEntry(diary, "3000", "Ничего примечательного.");
+}
+
+/**
+ * @brief The fixture of the titles_by_day tests: matching entries on three days (two of them on the first one,
+ *        the oldest note dated only by its legacy unix-seconds id), plus a matching digest and a matching page,
+ *        which have no single day and must stay out of the index.
+ */
+void saveTimelineFixture(Diary& diary, const APath& diaryDir) {
+    saveEntry(diary, "1740000000", "Пятая полка для специй.");   // 2025-02-19, from the id
+    saveEntry(diary, "2026-03-01 08-00-00 Белка и первая полка", "Белка сколотила первую полку.");
+    saveEntry(diary, "2026-03-01 21-30-00 Белка и вторая полка", "К вечеру вторая полка висела ровно.");
+    saveEntry(diary, "2026-03-02 09-00-00 Белка и третья полка", "Третья полка вышла кривой.");
+    saveEntry(diary, "2026-03-05 12-00-00 Белка и четвёртая полка", "Четвёртая полка ушла под книги.");
+    writeDigest(diaryDir, "digest-L1-0001 Полки",
+                "# Полки\nБелка прибила полку в коридоре.\n## Sources\n- [[2026-03-01 08-00-00 Белка и первая полка]]\n");
+    diary.pages().save(Pages::Page { .title = "Полки", .note = "Белка вешает полки." });
 }
 }   // namespace
 
@@ -97,6 +125,10 @@ TEST(EntryGrepTest, ToolMetadata) {
     EXPECT_TRUE(tool.parameters.required.contains("all_of"));
     EXPECT_TRUE(tool.parameters.required.contains("any_of"));
     EXPECT_TRUE(tool.parameters.required.contains("max_results"));
+    EXPECT_TRUE(tool.parameters.required.contains("titles_by_day"));
+    ASSERT_TRUE(tool.parameters.properties.contains("titles_by_day"));
+    EXPECT_TRUE(tool.parameters.properties.at("titles_by_day").nullable);
+    EXPECT_EQ(tool.parameters.properties.at("titles_by_day").type, "boolean");
     ASSERT_TRUE(tool.parameters.properties.contains("max_results"));
     EXPECT_TRUE(tool.parameters.properties.at("max_results").nullable);
     ASSERT_TRUE(tool.parameters.properties.contains("pattern"));
@@ -1631,4 +1663,144 @@ TEST(EntryGrepTest, HarnessBuiltPageRanksByInboundLinks) {
     EXPECT_LT(cited, newest) << "result = " << result;
     EXPECT_LT(newest, middle) << "result = " << result;
     EXPECT_LT(middle, oldest) << "result = " << result;
+}
+
+// =====================================================================
+// titles_by_day: the dated index - every matching diary entry as one line with its full openable name, grouped
+// by day, oldest first. Pages and digests have no single day and stay out; the cap lives in the render
+// function, where the tests reach it.
+// =====================================================================
+
+// The index over the fixture: five dated entries on four days (the legacy id note first), the digest and the
+// page left out, max_results ignored, every line a full openable name, no card headings, no footer.
+TEST(EntryGrepTest, TitlesByDayListsEntriesOldestFirstGroupedByDay) {
+    auto openAI = _new<OpenAIMock>();
+    auto diaryDir = makeDiaryDir("entry_grep_diary");
+    Diary diary({.diaryDir = diaryDir, .openAI = openAI});
+    saveTimelineFixture(diary, diaryDir);
+
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+
+    auto tool = tools::entryGrep(diary);
+    OpenAITools tools {};
+
+    // max_results = 1 must be ignored in this mode: all five entries are listed
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
+                                                                            {"pattern", "полк"},
+                                                                            {"max_results", 1},
+                                                                            {"titles_by_day", true},
+                                                                          })));
+
+    EXPECT_TRUE(result.contains("<diary_grep pattern=\"полк\" notes_matched=\"5\" shown=\"5\" titles_by_day=\"true\">"))
+        << "result = " << result;
+    EXPECT_TRUE(result.contains("## 2025-02-19 — 1 entries")) << "result = " << result;
+    EXPECT_TRUE(result.contains("## 2026-03-01 — 2 entries")) << "result = " << result;
+    EXPECT_TRUE(result.contains("## 2026-03-02 — 1 entries")) << "result = " << result;
+    EXPECT_TRUE(result.contains("## 2026-03-05 — 1 entries")) << "result = " << result;
+    EXPECT_TRUE(result.contains("- [[1740000000]]")) << "result = " << result;
+    EXPECT_TRUE(result.contains("- [[2026-03-01 08-00-00 Белка и первая полка]]")) << "result = " << result;
+    EXPECT_TRUE(result.contains("- [[2026-03-01 21-30-00 Белка и вторая полка]]")) << "result = " << result;
+    EXPECT_TRUE(result.contains("- [[2026-03-02 09-00-00 Белка и третья полка]]")) << "result = " << result;
+    EXPECT_TRUE(result.contains("- [[2026-03-05 12-00-00 Белка и четвёртая полка]]")) << "result = " << result;
+    // oldest first: the legacy-id day, then the dated ones, within a day by time
+    ASSERT_NE(result.find("- [[1740000000]]"), AString::NPOS) << "result = " << result;
+    EXPECT_LT(result.find("- [[1740000000]]"), result.find("- [[2026-03-01 08-00-00")) << "result = " << result;
+    EXPECT_LT(result.find("- [[2026-03-01 08-00-00"), result.find("- [[2026-03-01 21-30-00")) << "result = " << result;
+    EXPECT_LT(result.find("2026-03-01"), result.find("2026-03-02")) << "result = " << result;
+    EXPECT_LT(result.find("2026-03-02"), result.find("2026-03-05")) << "result = " << result;
+    // five entry lines only: the digest and the page are not entries, no card headings and no footer
+    EXPECT_EQ(countOccurrences(result, "- [["), 5) << "result = " << result;
+    EXPECT_EQ(countOccurrences(result, "## [["), 0) << "result = " << result;
+    EXPECT_FALSE(result.contains("digest-L1-0001")) << "result = " << result;
+    EXPECT_FALSE(result.contains("## [[Полки]]")) << "result = " << result;
+    EXPECT_FALSE(result.contains("open the name in [[]]")) << "result = " << result;
+    EXPECT_TRUE(result.endsWith("</diary_grep>")) << "result = " << result;
+}
+
+// The cap through the render function: five entries, cap 3 - two days shown (the second cut mid-day, its header
+// counts the lines listed) and a closing line naming the rest.
+TEST(EntryGrepTest, TimelineRenderCapLeavesAClosingLine) {
+    const AVector<entry_tools::TimelineEntry> entries = {
+        { .day = "2026-03-01", .name = "2026-03-01 08-00-00 Белка и первая полка" },
+        { .day = "2026-03-01", .name = "2026-03-01 21-30-00 Белка и вторая полка" },
+        { .day = "2026-03-02", .name = "2026-03-02 09-00-00 Белка и третья полка" },
+        { .day = "2026-03-02", .name = "2026-03-02 18-00-00 Белка и шестая полка" },
+        { .day = "2026-03-05", .name = "2026-03-05 12-00-00 Белка и четвёртая полка" },
+    };
+    const auto rendered = entry_tools::renderTitlesByDay(entries, 3);
+
+    EXPECT_EQ(countOccurrences(rendered, "- [["), 3) << "rendered = " << rendered;
+    EXPECT_TRUE(rendered.contains("## 2026-03-01 — 2 entries")) << "rendered = " << rendered;
+    EXPECT_TRUE(rendered.contains("## 2026-03-02 — 1 entries")) << "rendered = " << rendered;
+    EXPECT_FALSE(rendered.contains("2026-03-05")) << "rendered = " << rendered;
+    EXPECT_TRUE(rendered.endsWith("… 2 more entries not listed\n")) << "rendered = " << rendered;
+}
+
+// titles_by_day=false and titles_by_day=null keep the card output byte-identical to the plain call.
+TEST(EntryGrepTest, TitlesByDayFalseOrNullKeepsTheCardsByteIdentical) {
+    auto openAI = _new<OpenAIMock>();
+    auto diaryDir = makeDiaryDir("entry_grep_diary");
+    Diary diary({.diaryDir = diaryDir, .openAI = openAI});
+    saveTimelineFixture(diary, diaryDir);
+
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+
+    auto tool = tools::entryGrep(diary);
+    OpenAITools tools {};
+
+    const AJson plainArgs = AJson::Object { {"pattern", "полк"} };
+    auto plain = util::await_synchronously(tool.handler(ctxFor(tools, plainArgs)));
+
+    AJson falseArgs = plainArgs;
+    falseArgs["titles_by_day"] = false;
+    auto byFalse = util::await_synchronously(tool.handler(ctxFor(tools, falseArgs)));
+
+    AJson nullArgs = plainArgs;
+    nullArgs["titles_by_day"] = AJson();
+    auto byNull = util::await_synchronously(tool.handler(ctxFor(tools, nullArgs)));
+
+    ASSERT_NE(plain.find("## [[2026-03-01 08-00-00 Белка и первая полка]]"), AString::NPOS) << "result = " << plain;
+    EXPECT_EQ(plain, byFalse);
+    EXPECT_EQ(plain, byNull);
+}
+
+// misc.grep_truncation_hint: off by default (nothing added); on, the line appears exactly when the card list is
+// truncated and stays away when everything is shown.
+TEST(EntryGrepTest, TruncationHintFollowsTheKnob) {
+    auto openAI = _new<OpenAIMock>();
+    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+    saveEntry(diary, "1000", "Белка на полке.");
+    saveEntry(diary, "1100", "Белка спит.");
+
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+
+    auto tool = tools::entryGrep(diary);
+    OpenAITools tools {};
+
+    const AJson truncatedArgs = AJson::Object { {"pattern", "белк"}, {"max_results", 1} };
+
+    {
+        // the default (off): the truncated result ends with the footer, nothing after it
+        TruncationHintGuard off(false);
+        auto result = util::await_synchronously(tool.handler(ctxFor(tools, truncatedArgs)));
+        EXPECT_TRUE(result.contains("notes_matched=\"2\" shown=\"1\"")) << "result = " << result;
+        EXPECT_FALSE(result.contains("matching notes shown")) << "result = " << result;
+        EXPECT_TRUE(result.endsWith("</diary_grep>")) << "result = " << result;
+    }
+    {
+        // on and truncated: the hint is the last line before the closing tag
+        TruncationHintGuard on(true);
+        auto result = util::await_synchronously(tool.handler(ctxFor(tools, truncatedArgs)));
+        EXPECT_TRUE(result.endsWith("1 of 2 matching notes shown. titles_by_day=true lists every matching entry "
+                                    "as a dated index, one line each.\n</diary_grep>"))
+            << "result = " << result;
+    }
+    {
+        // on but nothing truncated: no line
+        TruncationHintGuard on(true);
+        const AJson allArgs = AJson::Object { {"pattern", "белк"} };
+        auto result = util::await_synchronously(tool.handler(ctxFor(tools, allArgs)));
+        EXPECT_TRUE(result.contains("notes_matched=\"2\" shown=\"2\"")) << "result = " << result;
+        EXPECT_FALSE(result.contains("matching notes shown")) << "result = " << result;
+    }
 }

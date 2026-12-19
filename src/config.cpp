@@ -298,6 +298,12 @@ static const std::unordered_map<AStringView, AStringView> CONFIG_COMMENTS = {
       "mentions a name on fifty lines stops outranking the entry that states a fact once.",
     },
     {
+      "misc.grep_truncation_hint",
+      "When true, a truncated entry_grep result (shown smaller than notes_matched) ends with one extra line:\n"
+      "how many of the matching notes are shown and that titles_by_day=true lists every matching entry as a\n"
+      "dated index, one line each. Off by default: the result ends with the usual footer and nothing else.",
+    },
+    {
       "misc.search_inflection",
       "Exact-text search matches a term as it is spelled. True also matches inflected forms in entry_grep and\n"
       "in the passages of entry_search: a letters-only term of at least 5 codepoints (in any script) also\n"

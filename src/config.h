@@ -32,6 +32,7 @@
   X(float, diaryMinRelatedness, 0.80, "misc.diary_min_relatedness") \
   X(float, diaryLexicalWeight, 0.5f, "misc.diary_lexical_weight") \
   X(int, grepColinesCap, 0, "misc.grep_colines_cap") \
+  X(bool, grepTruncationHint, false, "misc.grep_truncation_hint") \
   X(bool, searchInflection, false, "misc.search_inflection") \
   X(int, searchCardLines, 3, "misc.search_card_lines") \
   X(int, searchCardChars, 400, "misc.search_card_chars") \
