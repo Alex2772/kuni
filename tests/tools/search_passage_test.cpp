@@ -215,11 +215,16 @@ TEST(SearchPassageTest, SearchCardPassageBoldsWithStemsWhenTheKeyIsOn) {
     }
 }
 
-// The stem count honours both stem lengths: a position valid for the longer stem and one valid only for the
-// shorter both count, a truncated whole word where no letter follows the stem does not.
+// The stem count honours both stem lengths: the truncated «картотек» counts through the shorter stem
+// («картоте» + «к»), and a word of five codepoints - a single stem - counts nothing when no letter follows.
 TEST(SearchPassageTest, StemCountCoversBothStemLengths) {
     const auto term = variantsOf("картотека", true);
     const auto folded = entry_tools::foldCase("картотеки и картотекой и картотек у окна");
-    // картотеки: «картотек» + «и»; картотекой: «картотек» + «о»; «картотек» alone: no letter follows
-    EXPECT_EQ(search_passage::countVariantOccurrences(folded, term), 2);
+    // картотеки: «картотек» + «и»; картотекой: «картотек» + «о»; картотек: «картоте» + «к» - all three count
+    EXPECT_EQ(search_passage::countVariantOccurrences(folded, term), 3);
+
+    // «ветка» has exactly one stem («ветк»): the truncated «ветк» has no letter after it, nothing counts
+    const auto vetka = variantsOf("ветка", true);
+    const auto vetkFolded = entry_tools::foldCase("завела ветк у окна");
+    EXPECT_EQ(search_passage::countVariantOccurrences(vetkFolded, vetka), 0);
 }
