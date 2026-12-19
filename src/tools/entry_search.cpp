@@ -157,6 +157,40 @@ AString cardPassage(
 }
 
 /**
+ * @brief The page named by the query as a compact card (misc.search_page_head_chars): the heading with the
+ *        page's title, its aliases, then the passage of the page's lines around the query's words - the same
+ *        machinery the main cards use, cut at `maxCodepoints` - and the open hint. A page whose text carries
+ *        none of the query's words falls back to the beginning of its note.
+ */
+AString
+pageCard(const Pages::Page& page, const AVector<search_passage::TermVariants>& terms, const AMap<AString, int>& pageTermDf, std::size_t maxCodepoints) {
+    AString out = "## [[{}]]\n"_format(page.title);
+    if (!page.aliases.empty()) {
+        out += "aliases: {}\n"_format(page.aliases.join(", "));
+    }
+    const auto foldedNote = entry_tools::foldCase(page.note);
+    AVector<search_passage::TermVariants> matched;
+    for (const auto& term : terms) {
+        if (search_passage::containsVariant(foldedNote, term)) {
+            matched << term;
+        }
+    }
+    if (matched.empty()) {
+        out += entry_tools::excerpt(entry_tools::singleLine(page.note), maxCodepoints) + "\n";
+    } else {
+        AVector<AString> matchedTerms;
+        for (const auto& term : matched) {
+            matchedTerms << term.term;
+        }
+        const auto lines = search_passage::termLines(page.note, matched);
+        out += search_passage::hitPassage(lines, matchedTerms, matched, pageTermDf, CARD_PASSAGE_LINES, maxCodepoints);
+        out += "\n";
+    }
+    out += "(open with #page_read)";
+    return out;
+}
+
+/**
  * @brief One search-engine hit of a card: the heading `## [[name]]` (the name #entry_read accepts), the
  *        attribute line - id, relatedness, a `page="…"` attribute per page of `pages` the entry is attached
  *        to, the read stats, one line so a reader that parses `id=` keeps working - and the passage below it.
@@ -212,10 +246,6 @@ OpenAITools::Tool tools::entrySearch(Diary& diary) {
             // whatever was written last before the first card that actually answers the query — it is
             // #page_read's answer to "what is new about this person", not this tool's.
             const auto pages = page_tools::pagesNamedBy(diary, query, MAX_PAGES_SHOWN);
-            AString out;
-            for (const auto& page : pages) {
-                out += page_tools::renderPageHead(diary, page) + "\n";
-            }
 
             // the query is embedded once and the same vector drives both the entry ranking and the digest section:
             // embedding the same string again for the digests would double the latency for no gain
@@ -242,6 +272,30 @@ OpenAITools::Tool tools::entrySearch(Diary& diary) {
                         ++termDf[term.term];
                     }
                 }
+            }
+
+            // the page named by the query comes before the digests and the cards. Default 0: the page's whole
+            // note, as before (renderPageHead). misc.search_page_head_chars: the page as a compact card - the
+            // heading, its aliases and the passage of the page's lines around the query's words, cut at the
+            // budget, then the open hint. The head cards are rendered here, after the query's terms are known;
+            // they still come first in the output. Their df is over the pages' notes, so the entry cards' df
+            // over the entry pool stays untouched.
+            const auto pageHeadChars = config().searchPageHeadChars >= 1 ? std::size_t(config().searchPageHeadChars) : 0;
+            AMap<AString, int> pageTermDf;
+            for (const auto& page : pages) {
+                const auto foldedNote = entry_tools::foldCase(page.note);
+                for (const auto& term : terms) {
+                    if (search_passage::containsVariant(foldedNote, term)) {
+                        ++pageTermDf[term.term];
+                    }
+                }
+            }
+            AString out;
+            for (const auto& page : pages) {
+                out +=
+                    pageHeadChars > 0
+                        ? pageCard(page, terms, pageTermDf, pageHeadChars)
+                        : page_tools::renderPageHead(diary, page) + "\n";
             }
 
             out += co_await relatedDigests(diary, queryEmbedding, visible);

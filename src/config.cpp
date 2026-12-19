@@ -318,6 +318,13 @@ static const std::unordered_map<AStringView, AStringView> CONFIG_COMMENTS = {
       "default of 400.",
     },
     {
+      "misc.search_page_head_chars",
+      "How a page named by an entry_search query is shown. 0 (the default) shows the page's whole note as the\n"
+      "head block, as before. A value of 1 or more shows the page as a compact card instead: the heading, its\n"
+      "aliases and the passage of the page's lines around the query's words, cut at this many codepoints, then\n"
+      "an (open with #page_read) hint.",
+    },
+    {
       "misc.chat_max_history_length",
       "Maximum number of characters loaded per chat loaded.\n"
       "Older messages beyond this limit are omitted.",

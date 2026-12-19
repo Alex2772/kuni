@@ -126,6 +126,18 @@ struct CardBudgetGuard {
     int savedLines;
     int savedChars;
 };
+
+/**
+ * @brief Sets misc.search_page_head_chars for the scope of the object: config() is a process-wide singleton
+ *        shared by all suites, so the previous value is restored when the guard dies.
+ */
+struct PageHeadCharsGuard {
+    explicit PageHeadCharsGuard(int chars) : saved(config().searchPageHeadChars) {
+        const_cast<Config&>(config()).searchPageHeadChars = chars;
+    }
+    ~PageHeadCharsGuard() { const_cast<Config&>(config()).searchPageHeadChars = saved; }
+    int saved;
+};
 }   // namespace
 
 TEST(EntrySearchTest, ToolMetadata) {
@@ -1097,4 +1109,81 @@ TEST(EntrySearchTest, CardBudgetZeroFallsBackToTheDefaults) {
     const auto stripped = passage.replacedAll("**", "");
     EXPECT_LE(entry_tools::codepointLength(stripped), std::size_t(402)) << "passage = " << passage;
     EXPECT_GE(entry_tools::codepointLength(stripped), std::size_t(350)) << "passage = " << passage;
+}
+
+// misc.search_page_head_chars: at the default 0 the page named by the query is the whole note (the <page>
+// block, as before); at 600 it is a compact card - the heading, the aliases, the passage of the page's lines
+// around the query's words within the budget and the (open with #page_read) hint; a page whose text carries
+// none of the query's words falls back to the beginning of its note.
+TEST(EntrySearchTest, PageHeadAsACardWhenTheKnobSaysSo) {
+    auto openAI = _new<OpenAIMock>();
+    Diary diary({ .diaryDir = makeDiaryDir("entry_search_page_head_diary"), .openAI = openAI });
+
+    AString filler;
+    for (int i = 0; i < 62; ++i) {
+        filler += "токен{} "_format(i);
+    }
+    diary.pages().save(Pages::Page {
+      .title = "Лиса",
+      .aliases = AStringVector { "Лисичка" },
+      .note = "Уса " + filler + "Белка " + filler + "Парк " + filler + "конец записи.",
+    });
+    // a second page the query names, whose text carries none of the query's words
+    diary.pages().save(Pages::Page { .title = "Незнакомец", .note = "Пока не представился." });
+    // an entry so the pool is not empty and the cards follow the page cards
+    saveEntry(diary, "1738000105", "Посторонняя запись про погоду.", std::valarray<double> { 1.0, 0.0, 0.0 });
+
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).WillRepeatedly([](auto&&...) {
+        return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0, 0.0 });
+    });
+
+    auto tool = tools::entrySearch(diary);
+    OpenAITools tools {};
+
+    const auto run = [&] {
+        return util::await_synchronously(tool.handler(ctxFor(
+            tools,
+            AJson::Object {
+              { "query", "лиса уса белка незнакомец" },
+              { "max_results", AJson() },
+            })));
+    };
+
+    // at 0 the whole note, byte for byte the head block of today
+    {
+        PageHeadCharsGuard guard(0);
+        const auto result = run();
+        EXPECT_TRUE(result.contains("<page title=\"Лиса\"")) << "result = " << result;
+        EXPECT_TRUE(result.contains("конец записи.")) << "result = " << result;
+        EXPECT_FALSE(result.contains("(open with #page_read)")) << "result = " << result;
+        EXPECT_FALSE(result.contains("## [[Лиса]]")) << "result = " << result;
+    }
+    {
+        PageHeadCharsGuard guard(600);
+        const auto result = run();
+        EXPECT_TRUE(result.contains("## [[Лиса]]")) << "result = " << result;
+        EXPECT_TRUE(result.contains("aliases: Лисичка")) << "result = " << result;
+        EXPECT_TRUE(result.contains("(open with #page_read)")) << "result = " << result;
+        EXPECT_FALSE(result.contains("<page title=\"Лиса\"")) << "result = " << result;
+        EXPECT_FALSE(result.contains("конец записи.")) << "result = " << result;
+
+        // the passage is cut at the budget, the query words in it bolded
+        const auto start = result.find("aliases: Лисичка\n");
+        ASSERT_NE(start, AString::NPOS) << "result = " << result;
+        const auto passageStart = start + AString("aliases: Лисичка\n").size();
+        const auto passageEnd = result.find("\n(open with #page_read)", passageStart);
+        ASSERT_NE(passageEnd, AString::NPOS) << "result = " << result;
+        const auto passage = result.substr(passageStart, passageEnd - passageStart);
+        EXPECT_NE(passage.find("**Уса**"), AString::NPOS) << "passage = " << passage;
+        const auto stripped = passage.replacedAll("**", "");
+        EXPECT_LE(entry_tools::codepointLength(stripped), std::size_t(602)) << "passage = " << passage;
+        EXPECT_GE(entry_tools::codepointLength(stripped), std::size_t(500)) << "passage = " << passage;
+    }
+    // the page whose text carries none of the query's words: the beginning of its note, nothing bolded
+    {
+        PageHeadCharsGuard guard(600);
+        const auto result = run();
+        EXPECT_TRUE(result.contains("## [[Незнакомец]]")) << "result = " << result;
+        EXPECT_TRUE(result.contains("Пока не представился.")) << "result = " << result;
+    }
 }
