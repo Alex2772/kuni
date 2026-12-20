@@ -257,6 +257,57 @@ AString pageCard(const Pages::Page& page, std::size_t maxChars) {
 }
 
 /**
+ * @brief The reasoning text of an assistant message.
+ * @details
+ * The response parser fills either spelling depending on the provider: deepseek sends
+ * reasoning_content (see the comment in IOpenAIChat.h), OpenRouter-style providers send reasoning.
+ */
+AString reasoningTextOf(const IOpenAIChat::Message& message) {
+    if (!message.reasoning_content.empty()) {
+        return AString(message.reasoning_content);
+    }
+    return AString(message.reasoning);
+}
+
+/**
+ * @brief The reasoning text of the previous turn: the FIRST assistant message with a non-empty
+ *       reasoning standing strictly between the previous user message and the incoming one; empty when
+ *       there is none.
+ * @details
+ * The last message of the conversation is the incoming one. A turn ends with a wait/pause tool call, so
+ * the last assistant message before the incoming one is usually the short "I'll wait" thought - the
+ * reasoning that measured useful (46% of the turns where memory was needed) is the model's first
+ * reasoning about the previous message. No previous user message, or no reasoning in the window, means
+ * no reasoning probe at all.
+ */
+AString previousTurnReasoning(const IOpenAIChat::Session& session) {
+    static constexpr auto NPOS = AStringView::NPOS;
+    std::size_t prevUser = NPOS;
+    if (session.size() >= 2) {
+        // the last user message before the incoming (last) one
+        for (std::size_t i = session.size() - 1; i > 0; --i) {
+            if (session[i - 1].role == IOpenAIChat::Message::Role::USER) {
+                prevUser = i - 1;
+                break;
+            }
+        }
+    }
+    if (prevUser == NPOS) {
+        return {};
+    }
+    for (std::size_t i = prevUser + 1; i + 1 < session.size(); ++i) {
+        const auto& message = session[i];
+        if (message.role != IOpenAIChat::Message::Role::ASSISTANT) {
+            continue;
+        }
+        if (auto reasoning = reasoningTextOf(message); !reasoning.empty()) {
+            return reasoning;
+        }
+    }
+    return {};
+}
+
+/**
  * @brief Formats one compact "sudden memory" card.
  * @details
  * The first line acts as a title and shares the maxChars budget with the body excerpt, so a card
@@ -302,27 +353,27 @@ AFuture<std::valarray<double>> contextEmbedding(ALogger& logger, IOpenAIChat& op
     co_return co_await openAI.embedding({ .config = config().embedding }, basePrompt);
 }
 
-}   // namespace
+/**
+ * @brief The page cards of one build and what they registered in the cooldown ring.
+ */
+struct PageCards {
+    AString cards;
 
-bool DiaryInjection::enabled() const {
-    const auto& cfg = config();
-    return (cfg.diaryInjectionMaxEntries != 0 || cfg.diaryInjectionNames) && !mDiary.list().empty();
-}
+    /**
+     * @brief Cooldown-ring keys of the injected pages (see pageCooldownKey).
+     */
+    AVector<AString> cooldownKeys;
 
-namespace {
+    std::size_t count = 0;
+};
 
 /**
  * @brief The page cards of one build: the pages the incoming message names, with the guards applied
  *       (already opened in the context, the note verbatim in the context, leaked tool-call markup,
  *       cooldown ring), at most MAX_PAGE_CARDS.
  */
-AString buildPageCards(
-    Diary& diary,
-    const IOpenAIChat::Session& recentMessages,
-    const IOpenAIChat::Message& incoming,
-    const ADeque<AString>& onCooldown,
-    ADeque<AString>& injectedNow,
-    std::size_t& cardCount) {
+PageCards buildPageCards(
+    Diary& diary, const IOpenAIChat::Session& recentMessages, const IOpenAIChat::Message& incoming, const ADeque<AString>& onCooldown) {
     if (!config().diaryInjectionNames) {
         return {};
     }
@@ -330,9 +381,9 @@ AString buildPageCards(
     const auto maxChars = config().diaryInjectionNameChars;
     // held alive here: the named pages point into the listing
     const auto pages = diary.pages().list();
-    AString result;
+    PageCards result;
     for (const auto& named : namedPages(diary, pages, incoming.content)) {
-        if (cardCount >= MAX_PAGE_CARDS) {
+        if (result.count >= MAX_PAGE_CARDS) {
             break;
         }
         const auto& page = *named.page;
@@ -361,14 +412,20 @@ AString buildPageCards(
         if (onCooldown.indexOf(pageCooldownKey(page)).hasValue()) {
             continue;
         }
-        result += pageCard(page, maxChars);
-        injectedNow << pageCooldownKey(page);
-        ++cardCount;
+        result.cards += pageCard(page, maxChars);
+        result.cooldownKeys << pageCooldownKey(page);
+        ++result.count;
     }
     return result;
 }
 
 }   // namespace
+
+bool DiaryInjection::enabled() const {
+    const auto& cfg = config();
+    return (cfg.diaryInjectionMaxEntries != 0 || cfg.diaryInjectionNames || cfg.diaryInjectionReasoning) &&
+           !mDiary.list().empty();
+}
 
 AFuture<AString> DiaryInjection::build(IOpenAIChat::Session recentMessages) {
     if (!enabled()) {
@@ -396,11 +453,32 @@ AFuture<AString> DiaryInjection::build(IOpenAIChat::Session recentMessages) {
     const auto cooldown = config().diaryInjectionCooldown;
     const auto maxEntries = config().diaryInjectionMaxEntries;
 
+    // both probes start before either is awaited: the coroutines are eager, so the two embedding
+    // requests overlap and the reasoning probe adds no wall time. Nothing but frame-owned values
+    // crosses a co_await.
+    //
     // the message probe: the query is the embedding of the last three messages' contents. The probe is
     // off when maxEntries = 0 (even when another trigger is on): no embedding request is made then.
+    AOptional<AFuture<std::valarray<double>>> messageVector;
+    if (maxEntries > 0) {
+        messageVector = contextEmbedding(mLogger, mOpenAI, tail);
+    }
+
+    // the reasoning probe: the previous turn's own train of thought, embedded separately - its knob keeps
+    // it out of the message probe's query (see the comment in contextEmbedding). No previous user
+    // message, or no reasoning in the window, means no reasoning probe at all.
+    AString reasoningText;
+    AOptional<AFuture<std::valarray<double>>> reasoningVector;
+    if (config().diaryInjectionReasoning) {
+        reasoningText = previousTurnReasoning(recentMessages);
+        if (!reasoningText.empty()) {
+            reasoningVector = mOpenAI.embedding({ .config = config().embedding }, reasoningText);
+        }
+    }
+
     AVector<Diary::EntryExAndRelatedness> candidates;
     if (maxEntries > 0) {
-        auto queryVector = co_await contextEmbedding(mLogger, mOpenAI, tail);
+        auto queryVector = co_await *messageVector;
 
         // overfetch so that the cooldown window cannot starve the selection
         candidates = co_await mDiary.query(queryVector, { .maxEntryCount = maxEntries + cooldown });
@@ -419,10 +497,16 @@ AFuture<AString> DiaryInjection::build(IOpenAIChat::Session recentMessages) {
     ADeque<AString> injectedNow;
 
     // the pages the incoming message names go first: a page named by the message is the surest trigger
-    // there is (measured on production logs: 70% of such turns needed the memory, against 10% for the
-    // embedding probe). Their budget is additive to the entry-card budget.
+    // there is (measured on production logs: the page card clearly helped on 70% of the turns where
+    // memory was needed and the message named a page; the message-embedding cards clearly help on about
+    // 10% of all turns whatever their relatedness). Their budget is additive to the entry-card budget.
     std::size_t pageCardCount = 0;
-    cards += buildPageCards(mDiary, recentMessages, tail.last(), onCooldown, injectedNow, pageCardCount);
+    auto pageCards = buildPageCards(mDiary, recentMessages, tail.last(), onCooldown);
+    cards += pageCards.cards;
+    pageCardCount = pageCards.count;
+    for (auto& key : pageCards.cooldownKeys) {
+        injectedNow << std::move(key);
+    }
 
     const auto budget = maxEntries * (maxChars + INJECTION_CARD_FIXED_OVERHEAD);
     AString entryCards;
@@ -457,6 +541,44 @@ AFuture<AString> DiaryInjection::build(IOpenAIChat::Session recentMessages) {
         ++messageCardCount;
     }
 
+    // the reasoning probe: at most one card, placed before the message-probe cards; an entry the message
+    // probe already selected is not repeated, the rest of the guards are the message cards'. The diary
+    // query stays sequential (the embedding itself was started above, next to the message probe's).
+    AString reasoningCards;
+    std::size_t reasoningCardCount = 0;
+    if (!reasoningText.empty()) {
+        auto reasoningQueryVector = co_await *reasoningVector;
+
+        // overfetch the same way the message probe does, for one card
+        auto reasoningCandidates = co_await mDiary.query(reasoningQueryVector, { .maxEntryCount = 1 + cooldown });
+        for (const auto& [entry, relatedness] : reasoningCandidates) {
+            if (relatedness < double(config().diaryInjectionReasoningMinRelatedness)) {
+                // candidates are sorted by relatedness descending
+                break;
+            }
+            if (cooldown > 0 && onCooldown.indexOf(entry->id).hasValue()) {
+                continue;
+            }
+            if (injectedNow.indexOf(entry->id).hasValue()) {
+                continue;   // the message probe already selected this entry
+            }
+            if (entry->freeformBody.contains("｜")) {
+                // U+FF5C fullwidth vertical bar is leaked tool-call markup: never inject it
+                continue;
+            }
+            if (ranges::any_of(recentMessages, [&](const IOpenAIChat::Message& m) {
+                    return m.role != IOpenAIChat::Message::Role::SYSTEM_PROMPT && m.content.contains(entry->freeformBody);
+                })) {
+                // already in the context verbatim - including it again makes no sense
+                continue;
+            }
+            reasoningCards = diaryInjectionCard(*entry, relatedness, maxChars);
+            injectedNow << entry->id;
+            ++reasoningCardCount;
+            break;   // at most one card
+        }
+    }
+
     {
         std::unique_lock lock(mCooldownLock);
         for (auto& id : injectedNow) {
@@ -466,11 +588,14 @@ AFuture<AString> DiaryInjection::build(IOpenAIChat::Session recentMessages) {
             mRecentlyInjected.pop_front();
         }
     }
+    cards += reasoningCards;
     cards += entryCards;
     if (cards.empty()) {
         co_return "";
     }
-    mLogger.info(LOG_TAG) << "Diary injection: {} page card(s) (names), {} entry card(s) (embedding); {} chars"_format(
-        pageCardCount, messageCardCount, cards.length());
+    const auto logLine =
+        "Diary injection: {} page card(s) (names), {} reasoning card(s), {} entry card(s) (embedding); {} chars"_format(
+            pageCardCount, reasoningCardCount, messageCardCount, cards.length());
+    mLogger.info(LOG_TAG) << logLine;
     co_return cards;
 }

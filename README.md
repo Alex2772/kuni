@@ -52,7 +52,10 @@ message, one turn each (`misc.diary_injection_*` — on by default, `misc.diary_
 default-off triggers feed the same cards block: `misc.diary_injection_names` injects a page whose title or alias the
 incoming message names as whole words, case-insensitively (at most two pages, before the entry cards, the excerpt
 bounded by `misc.diary_injection_name_chars`) — the trigger that measurably helps most often. A name standing in a tag
-attribute (a sender name) or inside a `<system_reminder>` never triggers.
+attribute (a sender name) or inside a `<system_reminder>` never triggers. `misc.diary_injection_reasoning` embeds the
+previous turn's own reasoning (the first assistant message with a reasoning between the previous user message and the
+incoming one) and adds at most one entry card before the message-probe cards; the reasoning never mixes into the
+message probe's query.
 
 Kuni requires some RLHF to adopt for its human collaborators. Just chat with it, and it will learn what is acceptable
 and what is not.

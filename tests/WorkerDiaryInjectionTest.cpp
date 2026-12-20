@@ -36,7 +36,7 @@ constexpr auto ID_C = "1700000003";
 // orthogonal - 0.9, opposite - 0.0.
 std::valarray<double> queryVector() { return { 1.0, 0.0, 0.0 }; }
 
-AArc<IOpenAIChat::StreamingResponse> makeToolCallResponse(AString name, AString arguments) {
+AArc<IOpenAIChat::StreamingResponse> makeToolCallResponse(AString name, AString arguments, AString reasoning = {}) {
     auto result = _new<IOpenAIChat::StreamingResponse>();
     IOpenAIChat::Response resp;
     resp.choices = {
@@ -45,6 +45,7 @@ AArc<IOpenAIChat::StreamingResponse> makeToolCallResponse(AString name, AString 
         .message = IOpenAIChat::Message {
           .role = IOpenAIChat::Message::Role::ASSISTANT,
           .content = "",
+          .reasoning = std::move(reasoning),
           .tool_calls = {
             IOpenAIChat::Message::ToolCall {
               .id = "call_1",
@@ -66,6 +67,10 @@ AArc<IOpenAIChat::StreamingResponse> makeToolCallResponse(AString name, AString 
 }
 
 AArc<IOpenAIChat::StreamingResponse> makeWaitToolCallResponse() { return makeToolCallResponse("wait", "{}"); }
+
+AArc<IOpenAIChat::StreamingResponse> makeWaitToolCallResponseWithReasoning(AString reasoning) {
+    return makeToolCallResponse("wait", "{}", std::move(reasoning));
+}
 
 AArc<IOpenAIChat::StreamingResponse> makeTextResponse(AString content) {
     auto result = _new<IOpenAIChat::StreamingResponse>();
@@ -165,6 +170,12 @@ protected:
         cfg.diaryInjectionNameChars = nameChars;
     }
 
+    static void setReasoningKnobs(bool reasoning, float minRelatedness) {
+        auto& cfg = const_cast<Config&>(config());
+        cfg.diaryInjectionReasoning = reasoning;
+        cfg.diaryInjectionReasoningMinRelatedness = minRelatedness;
+    }
+
     void saveKnobs() {
         const auto& cfg = config();
         mSavedMaxEntries = cfg.diaryInjectionMaxEntries;
@@ -173,6 +184,8 @@ protected:
         mSavedMaxChars = cfg.diaryInjectionMaxChars;
         mSavedNames = cfg.diaryInjectionNames;
         mSavedNameChars = cfg.diaryInjectionNameChars;
+        mSavedReasoning = cfg.diaryInjectionReasoning;
+        mSavedReasoningMinRelatedness = cfg.diaryInjectionReasoningMinRelatedness;
         mSavedRemindUseAsk = cfg.remindUseAsk;
         // the <system_reminder> appends would sit between the cards and the user's text: off, so
         // the tests below can assert the message contents byte-for-byte
@@ -187,6 +200,8 @@ protected:
         cfg.diaryInjectionMaxChars = mSavedMaxChars;
         cfg.diaryInjectionNames = mSavedNames;
         cfg.diaryInjectionNameChars = mSavedNameChars;
+        cfg.diaryInjectionReasoning = mSavedReasoning;
+        cfg.diaryInjectionReasoningMinRelatedness = mSavedReasoningMinRelatedness;
         cfg.remindUseAsk = mSavedRemindUseAsk;
     }
 
@@ -245,6 +260,8 @@ protected:
     size_t mSavedMaxChars = 0;
     bool mSavedNames = false;
     size_t mSavedNameChars = 0;
+    bool mSavedReasoning = false;
+    float mSavedReasoningMinRelatedness = 0;
     bool mSavedRemindUseAsk = false;
 };
 
@@ -785,4 +802,312 @@ TEST_F(WorkerDiaryInjectionTest, PageTriggerOffByDefault) {
     EXPECT_EQ(occurrences(content, "<diary_page title="), 0u);
     EXPECT_EQ(occurrences(content, "<diary_entry id="), 1u);
     EXPECT_TRUE(content.contains(ID_A));
+}
+
+// ---------------------------------------------------------------------------
+// The reasoning trigger (misc.diary_injection_reasoning). The previous turn's
+// FIRST assistant reasoning is embedded and at most one entry card rides along
+// before the message-probe cards.
+// ---------------------------------------------------------------------------
+
+// A turn's shape in the context: the previous user message, then the turn's own
+// assistant responses, then the incoming message.
+IOpenAIChat::Session reasoningSession(AString assistantReasoning) {
+    IOpenAIChat::Session session;
+    session << IOpenAIChat::Message { .role = IOpenAIChat::Message::Role::USER, .content = "привет" };
+    session << IOpenAIChat::Message {
+        .role = IOpenAIChat::Message::Role::ASSISTANT,
+        .content = "",
+        .reasoning = std::move(assistantReasoning),
+    };
+    session << IOpenAIChat::Message { .role = IOpenAIChat::Message::Role::USER, .content = "что было на обед?" };
+    return session;
+}
+
+TEST_F(WorkerDiaryInjectionTest, ReasoningCardFromPreviousTurn) {
+    setKnobs(1, 0.8f, 20, 500);
+    setReasoningKnobs(true, 0.75f);
+    saveEntry(ID_A, "Canteen salad story\nWe were laughing about the salad incident the whole day.", { 1.0, 0.0, 0.0 });
+
+    // the message probe (the first call) gets a vector orthogonal to every entry: nothing passes its bar;
+    // the reasoning probe gets the query vector. The embedded inputs are recorded for the assertion.
+    AVector<AString> embedded;
+    std::size_t embedCall = 0;
+    ON_CALL(*mOpenAI, embedding(testing::_, testing::_)).WillByDefault([&embedded, &embedCall](const IOpenAIChat::Params&, AString input) {
+        embedded << input;
+        ++embedCall;
+        return AFuture<std::valarray<double>>::fromValue(
+            embedCall == 1 ? std::valarray<double> { -1.0, 0.0, 0.0 } : queryVector());
+    });
+
+    const AString reasoningText = "Рассуждаю про наш обед и про салат в столовой";
+    const auto cards = buildInjection(reasoningSession(reasoningText));
+
+    ASSERT_EQ(embedded.size(), 2u);
+    // the first call is the message probe over the conversation tail, the second is the reasoning alone
+    EXPECT_EQ(embedded[1], reasoningText);
+    EXPECT_EQ(occurrences(cards, "<diary_entry id="), 1u);
+    EXPECT_TRUE(cards.contains(ID_A));
+    EXPECT_TRUE(cards.startsWith("<diary_entry id=")) << cards;
+}
+
+TEST_F(WorkerDiaryInjectionTest, ReasoningTakesFirstAssistantOfPreviousTurn) {
+    setKnobs(0, 0.8f, 20, 500);   // the message probe off: the reasoning probe is the only embedding call
+    setReasoningKnobs(true, 0.75f);
+    saveEntry(ID_A, "Canteen salad story\nWe were laughing about the salad incident the whole day.", { 1.0, 0.0, 0.0 });
+
+    AVector<AString> embedded;
+    ON_CALL(*mOpenAI, embedding(testing::_, testing::_)).WillByDefault([&embedded](const IOpenAIChat::Params&, AString input) {
+        embedded << input;
+        return AFuture<std::valarray<double>>::fromValue(queryVector());
+    });
+
+    IOpenAIChat::Session session;
+    session << IOpenAIChat::Message { .role = IOpenAIChat::Message::Role::USER, .content = "привет" };
+    session << IOpenAIChat::Message {
+        .role = IOpenAIChat::Message::Role::ASSISTANT,
+        .content = "",
+        .reasoning = "Рассуждаю про салат",
+    };
+    session << IOpenAIChat::Message {
+        .role = IOpenAIChat::Message::Role::ASSISTANT,
+        .content = "",
+        .reasoning = "Совсем другое рассуждение",
+    };
+    session << IOpenAIChat::Message { .role = IOpenAIChat::Message::Role::USER, .content = "что было на обед?" };
+    const auto cards = buildInjection(session);
+
+    ASSERT_EQ(embedded.size(), 1u);
+    EXPECT_EQ(embedded[0], "Рассуждаю про салат");
+    EXPECT_EQ(occurrences(cards, "<diary_entry id="), 1u);
+}
+
+TEST_F(WorkerDiaryInjectionTest, NoReasoningInPreviousTurnMeansNoEmbeddingForIt) {
+    setKnobs(0, 0.8f, 20, 500);
+    setReasoningKnobs(true, 0.75f);
+    saveEntry(ID_A, "Canteen salad story\nWe were laughing about the salad incident the whole day.", { 1.0, 0.0, 0.0 });
+
+    EXPECT_CALL(*mOpenAI, embedding(testing::_, testing::_)).Times(0);
+
+    // the previous turn's assistant carries no reasoning
+    IOpenAIChat::Session session;
+    session << IOpenAIChat::Message { .role = IOpenAIChat::Message::Role::USER, .content = "привет" };
+    session << IOpenAIChat::Message {
+        .role = IOpenAIChat::Message::Role::ASSISTANT,
+        .content = "хорошо",
+    };
+    session << IOpenAIChat::Message { .role = IOpenAIChat::Message::Role::USER, .content = "что было на обед?" };
+    EXPECT_EQ(buildInjection(session), "");
+
+    // no previous user message at all
+    IOpenAIChat::Session firstTurn;
+    firstTurn << IOpenAIChat::Message {
+        .role = IOpenAIChat::Message::Role::ASSISTANT,
+        .content = "",
+        .reasoning = "Рассуждаю про салат",
+    };
+    firstTurn << IOpenAIChat::Message { .role = IOpenAIChat::Message::Role::USER, .content = "что было на обед?" };
+    EXPECT_EQ(buildInjection(firstTurn), "");
+}
+
+TEST_F(WorkerDiaryInjectionTest, ReasoningBelowBarNoCard) {
+    setKnobs(0, 0.8f, 20, 500);
+    setReasoningKnobs(true, 0.75f);
+    saveEntry(ID_A, "Canteen salad story\nWe were laughing about the salad incident the whole day.", { 1.0, 0.0, 0.0 });
+
+    // the reasoning probe gets a vector orthogonal to every entry: nothing passes the bar
+    EXPECT_CALL(*mOpenAI, embedding(testing::_, testing::_)).Times(1);
+    ON_CALL(*mOpenAI, embedding(testing::_, testing::_)).WillByDefault([] {
+        return AFuture<std::valarray<double>>::fromValue(std::valarray<double> { -1.0, 0.0, 0.0 });
+    });
+
+    const auto cards = buildInjection(reasoningSession("Рассуждаю про наш обед и про салат в столовой"));
+    EXPECT_EQ(cards, "");
+}
+
+TEST_F(WorkerDiaryInjectionTest, ReasoningCardNotRepeatedWhenMessageProbeSelectedTheSameEntry) {
+    setKnobs(1, 0.8f, 20, 500);
+    setReasoningKnobs(true, 0.75f);
+    saveEntry(ID_A, "Canteen salad story\nWe were laughing about the salad incident the whole day.", { 1.0, 0.0, 0.0 });
+
+    // both probes point at ID_A: the message probe injects it, the reasoning probe must not repeat it
+    const auto cards = buildInjection(reasoningSession("Рассуждаю про наш обед и про салат в столовой"));
+
+    EXPECT_EQ(occurrences(cards, "<diary_entry id="), 1u);
+    EXPECT_TRUE(cards.contains(ID_A));
+}
+
+TEST_F(WorkerDiaryInjectionTest, ReasoningCardComesBeforeMessageCards) {
+    setKnobs(1, 0.8f, 20, 500);
+    setReasoningKnobs(true, 0.75f);
+    // distinct embeddings: ID_A ranks first (1.0), ID_B second (0.9), so both probes rank them the same
+    // way (partial_sort is not stable on equal relatedness)
+    saveEntry(ID_A, "Canteen salad story\nWe were laughing about the salad incident the whole day.", { 1.0, 0.0, 0.0 });
+    saveEntry(ID_B, "Wrecking ball memory\nA wrecking ball ruined our old canteen last spring.", { 0.8, 0.6, 0.0 });
+
+    // both probes rank ID_A first: the message probe takes it, the reasoning probe takes the next
+    // candidate (ID_B); the reasoning card stands before the message card
+    const auto cards = buildInjection(reasoningSession("Рассуждаю про наш обед и про салат в столовой"));
+
+    EXPECT_EQ(occurrences(cards, "<diary_entry id="), 2u);
+    EXPECT_TRUE(cards.startsWith("<diary_entry id=")) << cards;
+    EXPECT_TRUE(cards.contains(ID_B)) << cards;
+    EXPECT_LT(cards.find(ID_B), cards.find(ID_A)) << cards;
+}
+
+TEST_F(WorkerDiaryInjectionTest, ReasoningCardRespectsCooldown) {
+    setKnobs(0, 0.8f, 1, 500);
+    setReasoningKnobs(true, 0.75f);
+    saveEntry(ID_A, "Canteen salad story\nWe were laughing about the salad incident the whole day.", { 1.0, 0.0, 0.0 });
+
+    DiaryInjection injection({ .diary = mApp->diary(), .openAI = *mOpenAI });
+    const auto first = util::await_synchronously(injection.build(reasoningSession("Рассуждаю про наш обед")));
+    EXPECT_EQ(occurrences(first, "<diary_entry id="), 1u);
+    const auto second = util::await_synchronously(injection.build(reasoningSession("Рассуждаю про наш обед")));
+    EXPECT_EQ(second, "");
+}
+
+// ---------------------------------------------------------------------------
+// A Kuni-style previous turn: two assistant messages with a reasoning and a wait
+// tool result between them - the FIRST reasoning is embedded. A system-inserted
+// user nag in the middle of the previous turn (the "Nice thoughts! However you
+// should be tool-centric" message the Worker appends) becomes the turn boundary
+// without breaking anything: the incoming message itself is never picked.
+// ---------------------------------------------------------------------------
+TEST_F(WorkerDiaryInjectionTest, ReasoningOfKuniStylePreviousTurn) {
+    setKnobs(0, 0.8f, 20, 500);   // the reasoning probe is the only embedding call
+    setReasoningKnobs(true, 0.75f);
+    saveEntry(ID_A, "Canteen salad story\nWe were laughing about the salad incident the whole day.", { 1.0, 0.0, 0.0 });
+
+    AVector<AString> embedded;
+    ON_CALL(*mOpenAI, embedding(testing::_, testing::_)).WillByDefault([&embedded](const IOpenAIChat::Params&, AString input) {
+        embedded << input;
+        return AFuture<std::valarray<double>>::fromValue(queryVector());
+    });
+
+    // user1, assistant (reasoning A + wait tool call), wait tool result, assistant (reasoning B), incoming
+    IOpenAIChat::Session session;
+    session << IOpenAIChat::Message { .role = IOpenAIChat::Message::Role::USER, .content = "привет" };
+    session << IOpenAIChat::Message {
+      .role = IOpenAIChat::Message::Role::ASSISTANT,
+      .content = "",
+      .reasoning = "Рассуждаю про салат",
+      .tool_calls = {
+        IOpenAIChat::Message::ToolCall {
+          .id = "call_1",
+          .index = 0,
+          .type = "function",
+          .function = { .name = "wait", .arguments = "{}" },
+        },
+      },
+    };
+    session << IOpenAIChat::Message {
+        .role = IOpenAIChat::Message::Role::TOOL,
+        .content = "Success",
+        .tool_call_id = "call_1",
+    };
+    session << IOpenAIChat::Message {
+        .role = IOpenAIChat::Message::Role::ASSISTANT,
+        .content = "",
+        .reasoning = "Совсем другое рассуждение",
+    };
+    session << IOpenAIChat::Message { .role = IOpenAIChat::Message::Role::USER, .content = "что было на обед?" };
+    auto cards = buildInjection(session);
+    ASSERT_EQ(embedded.size(), 1u);
+    EXPECT_EQ(embedded[0], "Рассуждаю про салат");
+    EXPECT_EQ(occurrences(cards, "<diary_entry id="), 1u);
+
+    // the tool-centric nag (a USER message) in the middle of the previous turn: the nag is the turn
+    // boundary, the reasoning standing after it is embedded, nothing crashes, the incoming message is
+    // never picked
+    IOpenAIChat::Session nagged;
+    nagged << IOpenAIChat::Message { .role = IOpenAIChat::Message::Role::USER, .content = "привет" };
+    nagged << IOpenAIChat::Message {
+      .role = IOpenAIChat::Message::Role::ASSISTANT,
+      .content = "",
+      .reasoning = "Рассуждаю про салат",
+      .tool_calls = {
+        IOpenAIChat::Message::ToolCall {
+          .id = "call_1",
+          .index = 0,
+          .type = "function",
+          .function = { .name = "wait", .arguments = "{}" },
+        },
+      },
+    };
+    nagged << IOpenAIChat::Message {
+        .role = IOpenAIChat::Message::Role::TOOL,
+        .content = "Success",
+        .tool_call_id = "call_1",
+    };
+    nagged << IOpenAIChat::Message {
+        .role = IOpenAIChat::Message::Role::USER,
+        .content = "Nice thoughts! However you should be tool-centric. Make sure you made tool calls.",
+    };
+    nagged << IOpenAIChat::Message {
+        .role = IOpenAIChat::Message::Role::ASSISTANT,
+        .content = "",
+        .reasoning = "Совсем другое рассуждение",
+    };
+    nagged << IOpenAIChat::Message { .role = IOpenAIChat::Message::Role::USER, .content = "что было на обед?" };
+    embedded.clear();
+    cards = buildInjection(nagged);
+    ASSERT_EQ(embedded.size(), 1u);
+    EXPECT_EQ(embedded[0], "Совсем другое рассуждение");
+    EXPECT_EQ(occurrences(cards, "<diary_entry id="), 1u);
+}
+
+// ---------------------------------------------------------------------------
+// With the reasoning trigger off (the default) a reasoning in the context makes
+// no embedding request of its own; the message probe works as before.
+// ---------------------------------------------------------------------------
+TEST_F(WorkerDiaryInjectionTest, ReasoningOffByDefaultChangesNothing) {
+    setKnobs(1, 0.8f, 20, 500);
+    saveEntry(ID_A, "Canteen salad story\nWe were laughing about the salad incident the whole day.", { 1.0, 0.0, 0.0 });
+
+    AVector<AString> embedded;
+    ON_CALL(*mOpenAI, embedding(testing::_, testing::_)).WillByDefault([&embedded](const IOpenAIChat::Params&, AString input) {
+        embedded << input;
+        return AFuture<std::valarray<double>>::fromValue(queryVector());
+    });
+
+    const auto cards = buildInjection(reasoningSession("Рассуждаю про наш обед и про салат в столовой"));
+
+    ASSERT_EQ(embedded.size(), 1u);   // the message probe only
+    EXPECT_EQ(occurrences(cards, "<diary_entry id="), 1u);
+    EXPECT_TRUE(cards.contains(ID_A));
+}
+
+// ---------------------------------------------------------------------------
+// End to end: the Worker keeps the turn's reasoning in its context, and the next
+// turn's injection uses it. The message probe is priced out (its bar above the
+// mock's relatedness), so the card proves the reasoning probe fired.
+// ---------------------------------------------------------------------------
+TEST_F(WorkerDiaryInjectionTest, ReasoningCardEndToEnd) {
+    setKnobs(1, 1.1f, 20, 500);
+    setReasoningKnobs(true, 0.75f);
+    saveEntry(ID_A, "Canteen salad story\nWe were laughing about the salad incident the whole day.", { 1.0, 0.0, 0.0 });
+
+    const AString reasoningText = "Рассуждаю про наш обед и про салат в столовой";
+    ON_CALL(*mOpenAI, chatStreaming(testing::_, testing::_))
+        .WillByDefault([this, reasoningText](IOpenAIChat::Params, IOpenAIChat::Session session) {
+            mCaptured << CapturedRequest { .session = std::move(session) };
+            return makeWaitToolCallResponseWithReasoning(reasoningText);
+        });
+
+    AVector<AString> embedded;
+    ON_CALL(*mOpenAI, embedding(testing::_, testing::_)).WillByDefault([&embedded](const IOpenAIChat::Params&, AString input) {
+        embedded << input;
+        return AFuture<std::valarray<double>>::fromValue(queryVector());
+    });
+
+    processNotification("msg1");   // the first turn: no previous turn, no reasoning card
+    processNotification("msg2");
+
+    ASSERT_EQ(mCaptured.size(), 2u);
+    const auto& content = capturedSession(1).last().content;
+    EXPECT_EQ(occurrences(content, "<diary_entry id="), 1u);
+    EXPECT_TRUE(content.contains(ID_A));
+    ASSERT_EQ(embedded.size(), 3u);   // turn 1 message probe, turn 2 message probe, turn 2 reasoning probe
+    EXPECT_EQ(embedded[2], reasoningText);
 }

@@ -279,6 +279,21 @@ static const std::unordered_map<AStringView, AStringView> CONFIG_COMMENTS = {
       "and bounded by 2 x (diary_injection_name_chars + a fixed per-card overhead).",
     },
     {
+      "misc.diary_injection_reasoning",
+      "When on, the first assistant message with a non-empty reasoning of the PREVIOUS turn - strictly\n"
+      "between the previous user message and the incoming one - is embedded, and the most related diary\n"
+      "entry rides along as one extra card, before the message-probe cards, when its relatedness reaches\n"
+      "diary_injection_reasoning_min_relatedness. Off by default. Measured on production logs: the\n"
+      "previous turn's reasoning clearly helps on 46% of the turns where memory was needed. The reasoning\n"
+      "is never mixed into the message probe's query: it is the model's own train of thought, not what\n"
+      "was said. An entry the message probe already selected is not repeated by the reasoning probe.",
+    },
+    {
+      "misc.diary_injection_reasoning_min_relatedness",
+      "Minimum relatedness for the reasoning probe of the mandatory diary injection - the same relatedness\n"
+      "unit as diary_injection_min_relatedness.",
+    },
+    {
       "misc.page_injection_max_chars",
       "Budget (in characters) for the pages injected when a chat is opened: the page of the chat itself, the pages\n"
       "of up to 3 distinct senders (in groups), and pages matched by name. Each note is truncated to the remaining\n"

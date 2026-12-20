@@ -27,15 +27,21 @@
  *
  * Alex2772 (20 Dec 2026): the embedding of the conversation tail is the weakest trigger there is
  * (measured on production logs: only ~10% of its cards clearly help the reply). Pages named in the
- * incoming message are the strongest one (70% of the turns where memory was needed) - with
- * misc.diary_injection_names (off by default) the page whose title or alias the message names is
- * injected as a <diary_page> card first, before the entry cards. The cards block stays one block:
- * every trigger feeds it, and the whole block is still prepended once per incoming message.
+ * incoming message are the strongest one (70% of the turns where memory was needed and the message
+ * named the page) - with misc.diary_injection_names (off by default) the page whose title or alias the
+ * message names is injected as a <diary_page> card first, before the entry cards. The previous turn's
+ * own reasoning clearly helps on 46% of the yes-turns where it fires - with
+ * misc.diary_injection_reasoning (off by default) the first assistant message with a reasoning between
+ * the previous user message and the incoming one is embedded separately and at most one entry card is
+ * placed before the message-probe cards. The reasoning is never mixed into
+ * the message probe: see the comment in contextEmbedding. The cards block stays one block: every
+ * trigger feeds it, and the whole block is still prepended once per incoming message.
  *
  * Knobs (misc.diary_injection_*) are read live from the config; the message-embedding trigger is on
- * by default (misc.diary_injection_max_entries = 2), and 0 turns it off. The name trigger is off by
- * default (misc.diary_injection_names). enabled() is true when any trigger is on and the diary is
- * not empty; when it is false, build() returns an empty string without touching the embedding
+ * by default (misc.diary_injection_max_entries = 2), and 0 turns it off. The name and the reasoning
+ * triggers are off by default (misc.diary_injection_names, misc.diary_injection_reasoning). enabled()
+ * is true when any trigger is on and the diary is not empty; when it is false, build() returns an
+ * empty string without touching the embedding
  * endpoint. With max_entries = 0 and the name trigger on, only page cards are built and no
  * message-embedding request is made. Usage counters and the diary cache are left untouched.
  *
