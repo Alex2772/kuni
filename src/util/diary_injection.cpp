@@ -11,6 +11,8 @@
 #include <range/v3/all.hpp>
 
 #include "config.h"
+#include "tools/page_common.h"
+#include "util/context_dedup.h"
 
 static constexpr auto LOG_TAG = "DiaryInjection";
 
@@ -46,6 +48,215 @@ AStringView clipUtf8(AStringView s, size_t maxBytes) {
 }
 
 /**
+ * @brief Fixed per-card overhead of a page card on top of the note excerpt: the opening tag (title),
+ *       the page_read pointer line, the closing tag and newlines. Includes headroom for long titles.
+ * @details
+ * Together with the excerpt budget it bounds the whole page-cards block by
+ * MAX_PAGE_CARDS * (nameChars + PAGE_CARD_FIXED_OVERHEAD) characters; the block is additive to the
+ * entry-card budget.
+ */
+constexpr size_t PAGE_CARD_FIXED_OVERHEAD = 256;
+
+/**
+ * @brief At most this many page cards one build produces, however many pages the message names.
+ */
+constexpr size_t MAX_PAGE_CARDS = 2;
+
+/**
+ * @brief A page name shorter than this many codepoints never triggers a page card: a short name would
+ *       match half of the dictionary (the same guard linkifyCandidates applies).
+ */
+constexpr std::size_t MIN_TRIGGER_NAME_CODEPOINTS = 5;
+
+/**
+ * @brief The cooldown-ring key of a page: the `page/` prefix a file stem (and so an entry id) can never
+ *       carry, so a page cannot collide with an entry in the shared ring.
+ */
+AString pageCooldownKey(const Pages::Page& page) { return "page/{}"_format(page.fileName); }
+
+/**
+ * @brief The text the page-name scan runs over: every `<…>` tag removed - the attributes of a sender
+ *       name or of an injected block included - and every <system_reminder>…</system_reminder> block
+ *       with its text, so nothing but what was actually said can trigger a page card.
+ * @details
+ * Tags are well-formed in this codebase (`<message sender="…">`, `<chat … />`); a `<` with no `>` after
+ * it drops the rest of the text, which only narrows the scan.
+ */
+AString stripTags(AStringView message) {
+    constexpr std::string_view REMINDER_OPEN = "<system_reminder>";
+    constexpr std::string_view REMINDER_CLOSE = "</system_reminder>";
+    const auto bytes = message.bytes();
+    AString result;
+    result.reserve(bytes.size());
+    std::size_t copied = 0;
+    for (std::size_t i = 0; i < bytes.size();) {
+        const auto start = i;
+        if (bytes.substr(i).starts_with(REMINDER_OPEN)) {
+            // the whole block is scaffolding, not something that was said: the text goes with the tags
+            const auto close = bytes.find(REMINDER_CLOSE, i);
+            i = close == std::string_view::npos ? bytes.size() : close + REMINDER_CLOSE.length();
+        } else if (bytes[i] == '<') {
+            const auto close = bytes.find('>', i);
+            i = close == std::string_view::npos ? bytes.size() : close + 1;
+        } else {
+            ++i;
+            continue;
+        }
+        // the span up to the dropped markup, then the markup itself is skipped: byte spans, never single
+        // bytes - a raw byte is not a codepoint
+        result += AString(bytes.substr(copied, start - copied));
+        copied = i;
+    }
+    return result + AString(bytes.substr(copied));
+}
+
+/**
+ * @brief Byte offset of the first whole-word occurrence of the folded name in the folded text; npos when
+ *       the name does not occur as whole words.
+ * @details
+ * A letter or a digit adjacent on either side breaks the match (util::isWordCodepoint, any script).
+ * util::foldCase folds ASCII and Cyrillic preserving byte offsets, so a position found here is valid in
+ * the source text.
+ */
+std::size_t findWholeWord(std::string_view foldedText, std::string_view foldedName) {
+    for (auto pos = foldedText.find(foldedName); pos != std::string_view::npos; pos = foldedText.find(foldedName, pos + 1)) {
+        const auto end = pos + foldedName.length();
+        const bool leftIsWord = pos > 0 && util::isWordCodepoint(page_tools::codepointBefore(foldedText, pos));
+        const bool rightIsWord = end < foldedText.size() && util::isWordCodepoint(page_tools::decodeCodepoint(foldedText, end));
+        if (!leftIsWord && !rightIsWord) {
+            return pos;
+        }
+    }
+    return std::string_view::npos;
+}
+
+/**
+ * @brief A page the incoming message names: the page and the byte offset of its first whole-word name.
+ */
+struct NamedPage {
+    const Pages::Page* page = nullptr;
+    std::size_t position = 0;
+};
+
+/**
+ * @brief The pages of the listing the message names, in order of first occurrence, one entry per page.
+ * @details
+ * Titles and aliases of at least {@link MIN_TRIGGER_NAME_CODEPOINTS} codepoints are matched whole-word
+ * and case-insensitively over the message with the tags stripped. When several pages claim one spelling,
+ * the page that the most notes link to wins - the page_find ordering; a tie keeps the pages-folder order.
+ * The returned pointers point into `pages`: the caller holds the listing alive while it reads them.
+ */
+AVector<NamedPage> namedPages(Diary& diary, const AVector<Pages::Page>& pages, AStringView message) {
+    struct Occurrence {
+        const Pages::Page* page;
+        std::size_t position;
+        AString foldedName;
+    };
+
+    const auto foldedText = util::foldCase(stripTags(message));
+    AVector<Occurrence> occurrences;
+    for (const auto& page : pages) {
+        ASet<AString> seen;   // one occurrence per spelling of this page's names
+        auto consider = [&](AStringView name) {
+            if (entry_tools::codepointLength(name) < MIN_TRIGGER_NAME_CODEPOINTS) {
+                return;
+            }
+            const auto foldedName = util::foldCase(name);
+            if (!seen.insert(foldedName).second) {
+                return;
+            }
+            if (auto pos = findWholeWord(foldedText.bytes(), foldedName.bytes()); pos != std::string_view::npos) {
+                occurrences << Occurrence { .page = &page, .position = pos, .foldedName = std::move(foldedName) };
+            }
+        };
+        consider(page.title);
+        for (const auto& alias : page.aliases) {
+            consider(alias);
+        }
+    }
+    if (occurrences.empty()) {
+        return {};
+    }
+
+    // one spelling claimed by several pages (an alias two pages carry, or a title of one page that is an
+    // alias of another): resolve it the way page_find ranks its matches - the most linked page first, the
+    // pages-folder order on a tie. The counts cost one pass over the listings; a build with no contested
+    // name pays nothing.
+    AMap<AString, AVector<const Pages::Page*>> claimants;
+    for (const auto& occurrence : occurrences) {
+        claimants[occurrence.foldedName] << occurrence.page;
+    }
+    const auto contestedWinner = [&]() -> AMap<AString, const Pages::Page*> {
+        if (std::any_of(claimants.begin(), claimants.end(), [](const auto& pair) { return pair.second.size() > 1; })) {
+            AMap<AString, const Pages::Page*> winners;
+            const auto counts = page_tools::inboundLinkCounts(diary);
+            for (const auto& [name, claimantPages] : claimants) {
+                if (claimantPages.size() < 2) {
+                    continue;
+                }
+                const Pages::Page* winner = nullptr;
+                int bestCount = -1;
+                for (const auto* claimant : claimantPages) {
+                    const auto it = counts.find(claimant->title);
+                    const auto count = it == counts.end() ? 0 : it->second;
+                    if (count > bestCount) {
+                        winner = claimant;
+                        bestCount = count;
+                    }
+                }
+                winners[name] = winner;
+            }
+            return winners;
+        }
+        return {};
+    }();
+    if (!contestedWinner.empty()) {
+        occurrences.erase(
+            std::remove_if(
+                occurrences.begin(),
+                occurrences.end(),
+                [&](const Occurrence& occurrence) {
+                    const auto it = contestedWinner.find(occurrence.foldedName);
+                    return it != contestedWinner.end() && it->second != occurrence.page;
+                }),
+            occurrences.end());
+    }
+
+    std::stable_sort(occurrences.begin(), occurrences.end(), [](const Occurrence& a, const Occurrence& b) {
+        return a.position < b.position;
+    });
+    AVector<NamedPage> result;
+    ASet<const Pages::Page*> taken;
+    for (const auto& occurrence : occurrences) {
+        if (!taken.insert(occurrence.page).second) {
+            continue;   // the page is named through several spellings: the first occurrence counts
+        }
+        result << NamedPage { .page = occurrence.page, .position = occurrence.position };
+    }
+    return result;
+}
+
+/**
+ * @brief One page card: the beginning of the note and a page_read pointer.
+ * @details
+ * Alex2772 (20 Dec 2026): the card must not be a <page>…</page> block - the repeat rules behind
+ * misc.tools_dedup (util/context_dedup.h) treat a complete <page> block in the context as a fully opened
+ * page and would answer a real page_read with "already in the context above". <diary_page> is the
+ * injection's own tag, unknown to the readers.
+ */
+AString pageCard(const Pages::Page& page, std::size_t maxChars) {
+    const auto excerpt = clipUtf8(AStringView(page.note.bytes()), maxChars);
+    AString result;
+    result += "<diary_page title=\"{}\">\n"_format(page.title);
+    if (!excerpt.empty()) {
+        result += AString(excerpt) + "\n";
+    }
+    result += "page_read(\"{}\") opens the full page\n"_format(page.title);
+    result += "</diary_page>\n";
+    return result;
+}
+
+/**
  * @brief Formats one compact "sudden memory" card.
  * @details
  * The first line acts as a title and shares the maxChars budget with the body excerpt, so a card
@@ -56,9 +267,9 @@ AString diaryInjectionCard(const Diary::EntryEx& entry, double relatedness, size
     const auto newlinePos = body.find('\n');
     const auto firstLine = clipUtf8(body.substr(0, newlinePos), maxChars);
     // the excerpt of the rest of the body gets whatever is left of the maxChars budget
-    const auto excerpt =
-        clipUtf8(newlinePos == AStringView::NPOS ? AStringView {} : body.substr(newlinePos + 1),
-                 maxChars - std::min(firstLine.length(), maxChars));
+    const auto excerpt = clipUtf8(
+        newlinePos == AStringView::NPOS ? AStringView {} : body.substr(newlinePos + 1),
+        maxChars - std::min(firstLine.length(), maxChars));
 
     AString result;
     result += "<diary_entry id={} rel={:.2f}>\n"_format(entry.id, relatedness);
@@ -94,12 +305,74 @@ AFuture<std::valarray<double>> contextEmbedding(ALogger& logger, IOpenAIChat& op
 }   // namespace
 
 bool DiaryInjection::enabled() const {
-    return config().diaryInjectionMaxEntries != 0 && !mDiary.list().empty();
+    const auto& cfg = config();
+    return (cfg.diaryInjectionMaxEntries != 0 || cfg.diaryInjectionNames) && !mDiary.list().empty();
 }
+
+namespace {
+
+/**
+ * @brief The page cards of one build: the pages the incoming message names, with the guards applied
+ *       (already opened in the context, the note verbatim in the context, leaked tool-call markup,
+ *       cooldown ring), at most MAX_PAGE_CARDS.
+ */
+AString buildPageCards(
+    Diary& diary,
+    const IOpenAIChat::Session& recentMessages,
+    const IOpenAIChat::Message& incoming,
+    const ADeque<AString>& onCooldown,
+    ADeque<AString>& injectedNow,
+    std::size_t& cardCount) {
+    if (!config().diaryInjectionNames) {
+        return {};
+    }
+    const auto opened = context_dedup::openedNotes(recentMessages);
+    const auto maxChars = config().diaryInjectionNameChars;
+    // held alive here: the named pages point into the listing
+    const auto pages = diary.pages().list();
+    AString result;
+    for (const auto& named : namedPages(diary, pages, incoming.content)) {
+        if (cardCount >= MAX_PAGE_CARDS) {
+            break;
+        }
+        const auto& page = *named.page;
+        if (context_dedup::anyNameOpened(opened, [&] {
+                AVector<AString> names;
+                names << context_dedup::noteNameKey(page.title);
+                names << context_dedup::noteNameKey(page.fileName);
+                for (const auto& alias : page.aliases) {
+                    names << context_dedup::noteNameKey(alias);
+                }
+                return names;
+            }())) {
+            // a page_read result is already in the context: the card would repeat it
+            continue;
+        }
+        if (page.note.contains("｜")) {
+            // U+FF5C fullwidth vertical bar is leaked tool-call markup: never inject it
+            continue;
+        }
+        if (!page.note.empty() && ranges::any_of(recentMessages, [&](const IOpenAIChat::Message& m) {
+                return m.role != IOpenAIChat::Message::Role::SYSTEM_PROMPT && m.content.contains(page.note);
+            })) {
+            // the page's text is already in the context verbatim - including it again makes no sense
+            continue;
+        }
+        if (onCooldown.indexOf(pageCooldownKey(page)).hasValue()) {
+            continue;
+        }
+        result += pageCard(page, maxChars);
+        injectedNow << pageCooldownKey(page);
+        ++cardCount;
+    }
+    return result;
+}
+
+}   // namespace
 
 AFuture<AString> DiaryInjection::build(IOpenAIChat::Session recentMessages) {
     if (!enabled()) {
-        // the knob is 0 (or the diary is empty): no embedding request, context untouched
+        // every trigger is off (or the diary is empty): no embedding request, context untouched
         co_return "";
     }
 
@@ -120,12 +393,18 @@ AFuture<AString> DiaryInjection::build(IOpenAIChat::Session recentMessages) {
         co_return "";
     }
 
-    // query is the embedding of the last three messages' contents
-    auto queryVector = co_await contextEmbedding(mLogger, mOpenAI, tail);
-
-    // overfetch so that the cooldown window cannot starve the selection
     const auto cooldown = config().diaryInjectionCooldown;
-    auto candidates = co_await mDiary.query(queryVector, { .maxEntryCount = config().diaryInjectionMaxEntries + cooldown });
+    const auto maxEntries = config().diaryInjectionMaxEntries;
+
+    // the message probe: the query is the embedding of the last three messages' contents. The probe is
+    // off when maxEntries = 0 (even when another trigger is on): no embedding request is made then.
+    AVector<Diary::EntryExAndRelatedness> candidates;
+    if (maxEntries > 0) {
+        auto queryVector = co_await contextEmbedding(mLogger, mOpenAI, tail);
+
+        // overfetch so that the cooldown window cannot starve the selection
+        candidates = co_await mDiary.query(queryVector, { .maxEntryCount = maxEntries + cooldown });
+    }
 
     // snapshot of the cooldown ring: the proxy serves client requests on several threads, so the
     // ring can be mutated by a concurrent build while we select. The ring itself is only mutated
@@ -136,11 +415,20 @@ AFuture<AString> DiaryInjection::build(IOpenAIChat::Session recentMessages) {
     }();
 
     const auto maxChars = config().diaryInjectionMaxChars;
-    const auto budget = config().diaryInjectionMaxEntries * (maxChars + INJECTION_CARD_FIXED_OVERHEAD);
     AString cards;
     ADeque<AString> injectedNow;
+
+    // the pages the incoming message names go first: a page named by the message is the surest trigger
+    // there is (measured on production logs: 70% of such turns needed the memory, against 10% for the
+    // embedding probe). Their budget is additive to the entry-card budget.
+    std::size_t pageCardCount = 0;
+    cards += buildPageCards(mDiary, recentMessages, tail.last(), onCooldown, injectedNow, pageCardCount);
+
+    const auto budget = maxEntries * (maxChars + INJECTION_CARD_FIXED_OVERHEAD);
+    AString entryCards;
+    std::size_t messageCardCount = 0;
     for (const auto& [entry, relatedness] : candidates) {
-        if (injectedNow.size() >= config().diaryInjectionMaxEntries) {
+        if (messageCardCount >= maxEntries) {
             break;   // at most maxEntries cards
         }
         if (relatedness < double(config().diaryInjectionMinRelatedness)) {
@@ -161,12 +449,14 @@ AFuture<AString> DiaryInjection::build(IOpenAIChat::Session recentMessages) {
             continue;
         }
         auto card = diaryInjectionCard(*entry, relatedness, maxChars);
-        if (cards.length() + card.length() > budget) {
+        if (entryCards.length() + card.length() > budget) {
             break;
         }
-        cards += card;
+        entryCards += card;
         injectedNow << entry->id;
+        ++messageCardCount;
     }
+
     {
         std::unique_lock lock(mCooldownLock);
         for (auto& id : injectedNow) {
@@ -176,9 +466,11 @@ AFuture<AString> DiaryInjection::build(IOpenAIChat::Session recentMessages) {
             mRecentlyInjected.pop_front();
         }
     }
+    cards += entryCards;
     if (cards.empty()) {
         co_return "";
     }
-    mLogger.info(LOG_TAG) << "Diary injection: {} card(s); {} chars"_format(injectedNow.size(), cards.length());
+    mLogger.info(LOG_TAG) << "Diary injection: {} page card(s) (names), {} entry card(s) (embedding); {} chars"_format(
+        pageCardCount, messageCardCount, cards.length());
     co_return cards;
 }

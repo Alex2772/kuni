@@ -46,6 +46,14 @@ was good")
 **Solution for Kuni** LLM learning is expensive. Instead, we use a RAG to alter LLMs behavior by inserting relevant
 diary entries.
 
+The recall itself is mandatory and lives in code, not in a prompt: on every incoming message the diary is queried by
+the embedding of the conversation tail and the most related entries ride along as compact cards prepended to the last
+message, one turn each (`misc.diary_injection_*` — on by default, `misc.diary_injection_max_entries` cards). Two more
+default-off triggers feed the same cards block: `misc.diary_injection_names` injects a page whose title or alias the
+incoming message names as whole words, case-insensitively (at most two pages, before the entry cards, the excerpt
+bounded by `misc.diary_injection_name_chars`) — the trigger that measurably helps most often. A name standing in a tag
+attribute (a sender name) or inside a `<system_reminder>` never triggers.
+
 Kuni requires some RLHF to adopt for its human collaborators. Just chat with it, and it will learn what is acceptable
 and what is not.
 

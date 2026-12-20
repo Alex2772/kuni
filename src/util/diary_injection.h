@@ -25,13 +25,24 @@
  * what was remembered before (the query embeds the conversation tail) and be copied into the diary
  * as new entries by the dump.
  *
- * Knobs (misc.diary_injection_*) are read live from the config; the feature is on by default
- * (misc.diary_injection_max_entries = 2), and 0 turns it off: build() then returns an empty string
- * without touching the embedding endpoint. Usage counters and the diary cache are left untouched.
+ * Alex2772 (20 Dec 2026): the embedding of the conversation tail is the weakest trigger there is
+ * (measured on production logs: only ~10% of its cards clearly help the reply). Pages named in the
+ * incoming message are the strongest one (70% of the turns where memory was needed) - with
+ * misc.diary_injection_names (off by default) the page whose title or alias the message names is
+ * injected as a <diary_page> card first, before the entry cards. The cards block stays one block:
+ * every trigger feeds it, and the whole block is still prepended once per incoming message.
  *
- * One instance owns one cooldown ring (misc.diary_injection_cooldown): the same entry is not
- * injected again within this many consecutive injections. Share the instance per conversation
- * (Worker) or per server (proxy_server) to make the cooldown work across consecutive builds.
+ * Knobs (misc.diary_injection_*) are read live from the config; the message-embedding trigger is on
+ * by default (misc.diary_injection_max_entries = 2), and 0 turns it off. The name trigger is off by
+ * default (misc.diary_injection_names). enabled() is true when any trigger is on and the diary is
+ * not empty; when it is false, build() returns an empty string without touching the embedding
+ * endpoint. With max_entries = 0 and the name trigger on, only page cards are built and no
+ * message-embedding request is made. Usage counters and the diary cache are left untouched.
+ *
+ * One instance owns one cooldown ring (misc.diary_injection_cooldown): the same entry - or page,
+ * keyed so a page cannot collide with an entry id - is not injected again within this many
+ * consecutive injections. Share the instance per conversation (Worker) or per server (proxy_server)
+ * to make the cooldown work across consecutive builds.
  */
 class DiaryInjection {
 public:

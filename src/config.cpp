@@ -263,6 +263,22 @@ static const std::unordered_map<AStringView, AStringView> CONFIG_COMMENTS = {
       "Body excerpt length (in UTF-8 bytes) per injected diary card.",
     },
     {
+      "misc.diary_injection_names",
+      "When on, a page whose title or alias the incoming message names - whole words, case-insensitively,\n"
+      "Cyrillic included - is injected as a compact <diary_page> card (the beginning of the note and a\n"
+      "page_read pointer), at most two pages, in order of first occurrence, before the diary entry cards.\n"
+      "Off by default. The card is not a <page> block, so it never counts as an already opened page. A\n"
+      "name standing in a tag attribute (a sender name) or inside a <system_reminder> block never\n"
+      "triggers. With diary_injection_max_entries = 0 only page cards are built and no embedding request\n"
+      "is made.",
+    },
+    {
+      "misc.diary_injection_name_chars",
+      "Page card excerpt length (in UTF-8 bytes) for diary_injection_names: the beginning of the page's\n"
+      "note, cut on a UTF-8 boundary. The page cards are additive to the diary_injection_max_chars budget\n"
+      "and bounded by 2 x (diary_injection_name_chars + a fixed per-card overhead).",
+    },
+    {
       "misc.page_injection_max_chars",
       "Budget (in characters) for the pages injected when a chat is opened: the page of the chat itself, the pages\n"
       "of up to 3 distinct senders (in groups), and pages matched by name. Each note is truncated to the remaining\n"
@@ -651,7 +667,7 @@ namespace {
 struct ConfigError : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
-}
+}   // namespace
 
 static void scanUnaccessedValues(const toml::ordered_table& table) {
     for (const auto& [k, v] : table) {

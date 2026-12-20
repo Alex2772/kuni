@@ -21,7 +21,11 @@
 #include "Diary.h"
 #include "IOpenAIChat.h"
 #include "OpenAIMock.h"
+#include "Pages.h"
 #include "config.h"
+#include "util/await_synchronously.h"
+#include "util/context_dedup.h"
+#include "util/diary_injection.h"
 
 namespace {
 constexpr auto ID_A = "1700000001";
@@ -30,9 +34,7 @@ constexpr auto ID_C = "1700000003";
 
 // the mock embedding: entries crafted parallel to this vector are "related" (relatedness 1.0),
 // orthogonal - 0.9, opposite - 0.0.
-std::valarray<double> queryVector() {
-    return {1.0, 0.0, 0.0};
-}
+std::valarray<double> queryVector() { return { 1.0, 0.0, 0.0 }; }
 
 AArc<IOpenAIChat::StreamingResponse> makeToolCallResponse(AString name, AString arguments) {
     auto result = _new<IOpenAIChat::StreamingResponse>();
@@ -63,22 +65,21 @@ AArc<IOpenAIChat::StreamingResponse> makeToolCallResponse(AString name, AString 
     return result;
 }
 
-AArc<IOpenAIChat::StreamingResponse> makeWaitToolCallResponse() {
-    return makeToolCallResponse("wait", "{}");
-}
+AArc<IOpenAIChat::StreamingResponse> makeWaitToolCallResponse() { return makeToolCallResponse("wait", "{}"); }
 
 AArc<IOpenAIChat::StreamingResponse> makeTextResponse(AString content) {
     auto result = _new<IOpenAIChat::StreamingResponse>();
     IOpenAIChat::Response resp;
     resp.choices = {
-      IOpenAIChat::Response::Choice {
-        .index = 0,
-        .message = IOpenAIChat::Message {
-          .role = IOpenAIChat::Message::Role::ASSISTANT,
-          .content = std::move(content),
+        IOpenAIChat::Response::Choice {
+          .index = 0,
+          .message =
+              IOpenAIChat::Message {
+                .role = IOpenAIChat::Message::Role::ASSISTANT,
+                .content = std::move(content),
+              },
+          .finish_reason = "stop",
         },
-        .finish_reason = "stop",
-      },
     };
     result->response = std::move(resp);
     result->completed = AFuture<>::fromValue();
@@ -87,8 +88,7 @@ AArc<IOpenAIChat::StreamingResponse> makeTextResponse(AString content) {
 
 size_t occurrences(AStringView haystack, AStringView needle) {
     size_t count = 0;
-    for (auto pos = haystack.find(needle); pos != AStringView::npos;
-         pos = haystack.find(needle, pos + needle.length())) {
+    for (auto pos = haystack.find(needle); pos != AStringView::npos; pos = haystack.find(needle, pos + needle.length())) {
         ++count;
     }
     return count;
@@ -115,24 +115,25 @@ AString repeat(size_t count) {
 }
 }   // namespace
 
-class WorkerDiaryInjectionTest: public ::testing::Test {
+class WorkerDiaryInjectionTest : public ::testing::Test {
 protected:
     void SetUp() override {
-        mTestDir = APath("test_data_worker_diary_injection") /
-                   AString::number(std::chrono::duration_cast<std::chrono::milliseconds>(
-                                       std::chrono::system_clock::now().time_since_epoch())
-                                       .count());
+        mTestDir =
+            APath("test_data_worker_diary_injection") /
+            AString::number(
+                std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
+                    .count());
         mTestDir.removeFileRecursive();
         mOpenAI = _new<OpenAIMock>();
         // a fresh future per call: copies of one fromValue() future share the same value, which the
         // first co_await consumes, leaving the next caller with an empty vector
-        ON_CALL(*mOpenAI, embedding(testing::_, testing::_))
-            .WillByDefault([] { return AFuture<std::valarray<double>>::fromValue(queryVector()); });
-        ON_CALL(*mOpenAI, chatStreaming(testing::_, testing::_))
-            .WillByDefault([this](IOpenAIChat::Params, IOpenAIChat::Session session) {
-                mCaptured << CapturedRequest { .session = std::move(session) };
-                return makeWaitToolCallResponse();
-            });
+        ON_CALL(*mOpenAI, embedding(testing::_, testing::_)).WillByDefault([] {
+            return AFuture<std::valarray<double>>::fromValue(queryVector());
+        });
+        ON_CALL(*mOpenAI, chatStreaming(testing::_, testing::_)).WillByDefault([this](IOpenAIChat::Params, IOpenAIChat::Session session) {
+            mCaptured << CapturedRequest { .session = std::move(session) };
+            return makeWaitToolCallResponse();
+        });
         // AppBase is backed by the OpenAIMock above and keeps its diary inside the isolated test dir.
         mApp = _new<AppBase>(AppBase::Init {
           .workingDir = mTestDir,
@@ -158,12 +159,20 @@ protected:
         cfg.diaryInjectionMaxChars = maxChars;
     }
 
+    static void setNameKnobs(bool names, size_t nameChars) {
+        auto& cfg = const_cast<Config&>(config());
+        cfg.diaryInjectionNames = names;
+        cfg.diaryInjectionNameChars = nameChars;
+    }
+
     void saveKnobs() {
         const auto& cfg = config();
         mSavedMaxEntries = cfg.diaryInjectionMaxEntries;
         mSavedMinRelatedness = cfg.diaryInjectionMinRelatedness;
         mSavedCooldown = cfg.diaryInjectionCooldown;
         mSavedMaxChars = cfg.diaryInjectionMaxChars;
+        mSavedNames = cfg.diaryInjectionNames;
+        mSavedNameChars = cfg.diaryInjectionNameChars;
         mSavedRemindUseAsk = cfg.remindUseAsk;
         // the <system_reminder> appends would sit between the cards and the user's text: off, so
         // the tests below can assert the message contents byte-for-byte
@@ -176,6 +185,8 @@ protected:
         cfg.diaryInjectionMinRelatedness = mSavedMinRelatedness;
         cfg.diaryInjectionCooldown = mSavedCooldown;
         cfg.diaryInjectionMaxChars = mSavedMaxChars;
+        cfg.diaryInjectionNames = mSavedNames;
+        cfg.diaryInjectionNameChars = mSavedNameChars;
         cfg.remindUseAsk = mSavedRemindUseAsk;
     }
 
@@ -187,6 +198,21 @@ protected:
           },
           .freeformBody = body,
         });
+    }
+
+    void savePage(const AString& title, AStringVector aliases, const AString& note) {
+        mApp->diary().pages().save(Pages::Page {
+          .title = title,
+          .aliases = std::move(aliases),
+          .note = note,
+        });
+    }
+
+    // One fresh DiaryInjection per call: enough for a single build(). A test that needs the cooldown
+    // ring to persist across builds constructs the DiaryInjection itself.
+    AString buildInjection(const IOpenAIChat::Session& session) {
+        DiaryInjection injection({ .diary = mApp->diary(), .openAI = *mOpenAI });
+        return util::await_synchronously(injection.build(session));
     }
 
     void processNotification(const AString& message) {
@@ -209,7 +235,7 @@ protected:
     _<OpenAIMock> mOpenAI;
     _<AppBase> mApp;
     AEventLoop mLoop;
-    IEventLoop::Handle mLoopHandle{&mLoop};
+    IEventLoop::Handle mLoopHandle { &mLoop };
     AAsyncHolder mAsync;
     AVector<CapturedRequest> mCaptured;
 
@@ -217,6 +243,8 @@ protected:
     float mSavedMinRelatedness = 0;
     size_t mSavedCooldown = 0;
     size_t mSavedMaxChars = 0;
+    bool mSavedNames = false;
+    size_t mSavedNameChars = 0;
     bool mSavedRemindUseAsk = false;
 };
 
@@ -226,7 +254,7 @@ protected:
 // ---------------------------------------------------------------------------
 TEST_F(WorkerDiaryInjectionTest, DisabledWhenMaxEntriesIsZero) {
     setKnobs(0, 0.8f, 20, 500);
-    saveEntry(ID_A, "Canteen salad story\nWe were laughing about the salad incident the whole day.", {1.0, 0.0, 0.0});
+    saveEntry(ID_A, "Canteen salad story\nWe were laughing about the salad incident the whole day.", { 1.0, 0.0, 0.0 });
 
     EXPECT_CALL(*mOpenAI, embedding(testing::_, testing::_)).Times(0);
 
@@ -243,9 +271,9 @@ TEST_F(WorkerDiaryInjectionTest, DisabledWhenMaxEntriesIsZero) {
 // ---------------------------------------------------------------------------
 TEST_F(WorkerDiaryInjectionTest, InjectsSingleMostRelatedEntry) {
     setKnobs(1, 0.8f, 20, 500);
-    saveEntry(ID_A, "Canteen salad story\nWe were laughing about the salad incident the whole day.", {1.0, 0.0, 0.0});
-    saveEntry(ID_B, "Wrecking ball memory\nA wrecking ball ruined our old canteen last spring.", {0.8, 0.6, 0.0});
-    saveEntry(ID_C, "Unrelated note\nCompletely different topic about trains.", {-1.0, 0.0, 0.0});
+    saveEntry(ID_A, "Canteen salad story\nWe were laughing about the salad incident the whole day.", { 1.0, 0.0, 0.0 });
+    saveEntry(ID_B, "Wrecking ball memory\nA wrecking ball ruined our old canteen last spring.", { 0.8, 0.6, 0.0 });
+    saveEntry(ID_C, "Unrelated note\nCompletely different topic about trains.", { -1.0, 0.0, 0.0 });
 
     processNotification("я сегодня покушал салатик");
 
@@ -271,8 +299,8 @@ TEST_F(WorkerDiaryInjectionTest, InjectsSingleMostRelatedEntry) {
 // ---------------------------------------------------------------------------
 TEST_F(WorkerDiaryInjectionTest, CardsLiveOneTurn) {
     setKnobs(1, 0.8f, 20, 500);
-    saveEntry(ID_A, "Canteen salad story\nWe were laughing about the salad incident the whole day.", {1.0, 0.0, 0.0});
-    saveEntry(ID_B, "Wrecking ball memory\nA wrecking ball ruined our old canteen last spring.", {0.8, 0.6, 0.0});
+    saveEntry(ID_A, "Canteen salad story\nWe were laughing about the salad incident the whole day.", { 1.0, 0.0, 0.0 });
+    saveEntry(ID_B, "Wrecking ball memory\nA wrecking ball ruined our old canteen last spring.", { 0.8, 0.6, 0.0 });
 
     processNotification("я сегодня покушал салатик");
     processNotification("а теперь про наш сносимый дом");
@@ -309,17 +337,16 @@ TEST_F(WorkerDiaryInjectionTest, CardsLiveOneTurn) {
 // ---------------------------------------------------------------------------
 TEST_F(WorkerDiaryInjectionTest, CardsSurviveToolRounds) {
     setKnobs(1, 0.8f, 20, 500);
-    saveEntry(ID_A, "Canteen salad story\nWe were laughing about the salad incident the whole day.", {1.0, 0.0, 0.0});
+    saveEntry(ID_A, "Canteen salad story\nWe were laughing about the salad incident the whole day.", { 1.0, 0.0, 0.0 });
 
     // first LLM round calls a tool; the second answers with `wait`, ending the turn
-    ON_CALL(*mOpenAI, chatStreaming(testing::_, testing::_))
-        .WillByDefault([this](IOpenAIChat::Params, IOpenAIChat::Session session) {
-            mCaptured << CapturedRequest { .session = std::move(session) };
-            if (mCaptured.size() == 1) {
-                return makeToolCallResponse("entry_read", R"({"id": "1700000001"})");
-            }
-            return makeWaitToolCallResponse();
-        });
+    ON_CALL(*mOpenAI, chatStreaming(testing::_, testing::_)).WillByDefault([this](IOpenAIChat::Params, IOpenAIChat::Session session) {
+        mCaptured << CapturedRequest { .session = std::move(session) };
+        if (mCaptured.size() == 1) {
+            return makeToolCallResponse("entry_read", R"({"id": "1700000001"})");
+        }
+        return makeWaitToolCallResponse();
+    });
 
     processNotification("я сегодня покушал салатик");
 
@@ -341,7 +368,7 @@ TEST_F(WorkerDiaryInjectionTest, CardsSurviveToolRounds) {
 // ---------------------------------------------------------------------------
 TEST_F(WorkerDiaryInjectionTest, DumpNeverSeesCards) {
     setKnobs(1, 0.8f, 20, 500);
-    saveEntry(ID_A, "Canteen salad story\nWe were laughing about the salad incident the whole day.", {1.0, 0.0, 0.0});
+    saveEntry(ID_A, "Canteen salad story\nWe were laughing about the salad incident the whole day.", { 1.0, 0.0, 0.0 });
 
     processNotification("msg1");
     ASSERT_EQ(mCaptured.size(), 1u);
@@ -349,11 +376,10 @@ TEST_F(WorkerDiaryInjectionTest, DumpNeverSeesCards) {
 
     // the dump asks the LLM twice (diary save + working memory); answer with plain text. A short
     // answer produces no dump pieces, so no embedding request fires either.
-    ON_CALL(*mOpenAI, chatStreaming(testing::_, testing::_))
-        .WillByDefault([this](IOpenAIChat::Params, IOpenAIChat::Session session) {
-            mCaptured << CapturedRequest { .session = std::move(session) };
-            return makeTextResponse("empty");
-        });
+    ON_CALL(*mOpenAI, chatStreaming(testing::_, testing::_)).WillByDefault([this](IOpenAIChat::Params, IOpenAIChat::Session session) {
+        mCaptured << CapturedRequest { .session = std::move(session) };
+        return makeTextResponse("empty");
+    });
 
     auto dump = mApp->diaryDumpMessages();
     mAsync << dump;
@@ -396,7 +422,7 @@ TEST_F(WorkerDiaryInjectionTest, UserCardLookalikeIsNotTouched) {
 // ---------------------------------------------------------------------------
 TEST_F(WorkerDiaryInjectionTest, EntryBelowMinRelatednessIsNotInjected) {
     setKnobs(1, 0.8f, 20, 500);
-    saveEntry(ID_C, "Unrelated note\nCompletely different topic about trains.", {-1.0, 0.0, 0.0});
+    saveEntry(ID_C, "Unrelated note\nCompletely different topic about trains.", { -1.0, 0.0, 0.0 });
 
     // the lookup itself still runs (the embedding is requested), the filter drops the entry
     EXPECT_CALL(*mOpenAI, embedding(testing::_, testing::_)).Times(1);
@@ -415,8 +441,8 @@ TEST_F(WorkerDiaryInjectionTest, CooldownBlocksRepeatedInjection) {
     setKnobs(1, 0.8f, 1, 500);
     // long bodies: a card never contains the whole body verbatim, so the verbatim filter cannot
     // mask the cooldown behaviour
-    saveEntry(ID_A, AString("Canteen salad story\n") + repeat(800), {1.0, 0.0, 0.0});
-    saveEntry(ID_B, AString("Wrecking ball memory\n") + repeat(800), {0.8, 0.6, 0.0});
+    saveEntry(ID_A, AString("Canteen salad story\n") + repeat(800), { 1.0, 0.0, 0.0 });
+    saveEntry(ID_B, AString("Wrecking ball memory\n") + repeat(800), { 0.8, 0.6, 0.0 });
 
     processNotification("msg1");
     processNotification("msg2");
@@ -439,7 +465,7 @@ TEST_F(WorkerDiaryInjectionTest, CooldownBlocksRepeatedInjection) {
 TEST_F(WorkerDiaryInjectionTest, VerbatimEntryIsSkipped) {
     setKnobs(1, 0.8f, 20, 500);
     // short single-line body: the first card carries it verbatim
-    saveEntry(ID_A, "just a salad story", {1.0, 0.0, 0.0});
+    saveEntry(ID_A, "just a salad story", { 1.0, 0.0, 0.0 });
 
     // one embedding per notification: the lookup runs twice, the entry passes the second time only
     // through the verbatim filter
@@ -458,7 +484,7 @@ TEST_F(WorkerDiaryInjectionTest, VerbatimEntryIsSkipped) {
 // ---------------------------------------------------------------------------
 TEST_F(WorkerDiaryInjectionTest, UsageCountersAreUntouched) {
     setKnobs(1, 0.8f, 20, 500);
-    saveEntry(ID_A, "Canteen salad story\nWe were laughing about the salad incident the whole day.", {1.0, 0.0, 0.0});
+    saveEntry(ID_A, "Canteen salad story\nWe were laughing about the salad incident the whole day.", { 1.0, 0.0, 0.0 });
 
     processNotification("msg1");
 
@@ -479,7 +505,7 @@ TEST_F(WorkerDiaryInjectionTest, UsageCountersAreUntouched) {
 // ---------------------------------------------------------------------------
 TEST_F(WorkerDiaryInjectionTest, FullwidthVerticalBarEntryIsNotInjected) {
     setKnobs(1, 0.8f, 20, 500);
-    saveEntry(ID_A, "Canteen salad story\nWe were laughing ｜ about the salad incident.", {1.0, 0.0, 0.0});
+    saveEntry(ID_A, "Canteen salad story\nWe were laughing ｜ about the salad incident.", { 1.0, 0.0, 0.0 });
 
     EXPECT_CALL(*mOpenAI, embedding(testing::_, testing::_)).Times(1);
 
@@ -496,7 +522,7 @@ TEST_F(WorkerDiaryInjectionTest, FullwidthVerticalBarEntryIsNotInjected) {
 TEST_F(WorkerDiaryInjectionTest, CardIsBudgeted) {
     setKnobs(1, 0.8f, 20, 50);
     auto longBody = "Long story\n" + AString(repeat(1000));
-    saveEntry(ID_A, longBody, {1.0, 0.0, 0.0});
+    saveEntry(ID_A, longBody, { 1.0, 0.0, 0.0 });
 
     processNotification("msg1");
 
@@ -512,4 +538,251 @@ TEST_F(WorkerDiaryInjectionTest, CardIsBudgeted) {
     // 50 chars of body + the card furniture, matching INJECTION_CARD_FIXED_OVERHEAD in Worker.cpp
     EXPECT_LE(card.length(), 50u + 160u);
     EXPECT_FALSE(content.contains(longBody)) << "the whole entry must not leak into the context";
+}
+
+// ---------------------------------------------------------------------------
+// The page trigger (misc.diary_injection_names): a page named by its alias
+// and by its title (Cyrillic, case-insensitively) is injected as a
+// <diary_page> card. With max_entries = 0 only page cards are built and the
+// embedding endpoint is never touched.
+// ---------------------------------------------------------------------------
+TEST_F(WorkerDiaryInjectionTest, PageCardForNamedTitleAndAlias) {
+    setKnobs(0, 0.8f, 0, 500);
+    setNameKnobs(true, 300);
+    saveEntry(ID_A, "Canteen salad story\nWe were laughing about the salad incident the whole day.", { 1.0, 0.0, 0.0 });
+    savePage("Лиса Хитрюга", { "Рыжая бестия" }, "Соседка сверху. Кормит голубей с балкона.");
+
+    EXPECT_CALL(*mOpenAI, embedding(testing::_, testing::_)).Times(0);
+
+    // the alias triggers, the card carries the page title
+    processNotification("а что за Рыжая бестия опять шумит?");
+    ASSERT_EQ(mCaptured.size(), 1u);
+    const auto& first = capturedSession(0).last().content;
+    EXPECT_TRUE(first.startsWith("<diary_page title=\"Лиса Хитрюга\">")) << first;
+    EXPECT_TRUE(first.contains("Соседка сверху. Кормит голубей с балкона."));
+    EXPECT_TRUE(first.contains("page_read(\"Лиса Хитрюга\") opens the full page"));
+    EXPECT_TRUE(first.contains("</diary_page>"));
+    EXPECT_EQ(occurrences(first, "<diary_page title="), 1u);
+    EXPECT_EQ(occurrences(first, "<diary_entry id="), 0u);
+    // the original message is still there, right after the card
+    EXPECT_TRUE(first.contains("а что за Рыжая бестия опять шумит?"));
+
+    // the title triggers too, case-insensitively (Cyrillic)
+    processNotification("где сейчас ЛИСА ХИТРЮГА?");
+    ASSERT_EQ(mCaptured.size(), 2u);
+    const auto& second = capturedSession(1).last().content;
+    EXPECT_EQ(occurrences(second, "<diary_page title="), 1u);
+    EXPECT_TRUE(second.contains("<diary_page title=\"Лиса Хитрюга\">"));
+}
+
+// ---------------------------------------------------------------------------
+// A page name standing inside a longer word never triggers.
+// ---------------------------------------------------------------------------
+TEST_F(WorkerDiaryInjectionTest, PageNameInsideWordDoesNotTrigger) {
+    setKnobs(0, 0.8f, 0, 500);
+    setNameKnobs(true, 300);
+    saveEntry(ID_A, "Canteen salad story\nWe were laughing about the salad incident the whole day.", { 1.0, 0.0, 0.0 });
+    savePage("Салат", {}, "Оливье на ПМЖ.");
+
+    processNotification("я съел вкусный салатик");
+    ASSERT_EQ(mCaptured.size(), 1u);
+    EXPECT_EQ(occurrences(capturedSession(0).last().content, "<diary_page title="), 0u);
+
+    processNotification("а вот и салат");
+    ASSERT_EQ(mCaptured.size(), 2u);
+    EXPECT_EQ(occurrences(capturedSession(1).last().content, "<diary_page title="), 1u);
+}
+
+// ---------------------------------------------------------------------------
+// A name standing in a tag attribute (a sender name) or inside a
+// <system_reminder> never triggers; the same name said plainly does.
+// ---------------------------------------------------------------------------
+TEST_F(WorkerDiaryInjectionTest, TagAttributeAndReminderDoNotTrigger) {
+    setKnobs(0, 0.8f, 0, 500);
+    setNameKnobs(true, 300);
+    saveEntry(ID_A, "Canteen salad story\nWe were laughing about the salad incident the whole day.", { 1.0, 0.0, 0.0 });
+    savePage("Лиса Хитрюга", {}, "Соседка сверху.");
+
+    processNotification(
+        "<message sender=\"Лиса Хитрюга\">\nкак дела?\n</message>\n"
+        "<system_reminder>Лиса Хитрюга ждёт ответа</system_reminder>");
+    ASSERT_EQ(mCaptured.size(), 1u);
+    EXPECT_EQ(occurrences(capturedSession(0).last().content, "<diary_page title="), 0u) << capturedSession(0).last().content;
+
+    processNotification("видела Лиса Хитрюга вчера");
+    ASSERT_EQ(mCaptured.size(), 2u);
+    EXPECT_EQ(occurrences(capturedSession(1).last().content, "<diary_page title="), 1u);
+}
+
+// ---------------------------------------------------------------------------
+// At most two page cards, in order of first occurrence in the message.
+// ---------------------------------------------------------------------------
+TEST_F(WorkerDiaryInjectionTest, PageCardsCappedAtTwo) {
+    setKnobs(0, 0.8f, 0, 500);
+    setNameKnobs(true, 300);
+    saveEntry(ID_A, "Canteen salad story\nWe were laughing about the salad incident the whole day.", { 1.0, 0.0, 0.0 });
+    savePage("Лиса Хитрюга", {}, "Соседка сверху.");
+    savePage("Белка", {}, "Старшая сестра.");
+    savePage("Хорёк", {}, "Живёт в шкафу.");
+
+    processNotification("где Лиса Хитрюга, Белка и Хорёк?");
+
+    const auto& content = capturedSession(0).last().content;
+    EXPECT_EQ(occurrences(content, "<diary_page title="), 2u);
+    EXPECT_TRUE(content.startsWith("<diary_page title=\"Лиса Хитрюга\">")) << content;
+    EXPECT_TRUE(content.contains("<diary_page title=\"Белка\">"));
+    EXPECT_FALSE(content.contains("<diary_page title=\"Хорёк\">"));
+}
+
+// ---------------------------------------------------------------------------
+// One spelling claimed by several pages resolves the way page_find ranks its
+// matches: the page that the most notes link to wins.
+// ---------------------------------------------------------------------------
+TEST_F(WorkerDiaryInjectionTest, SharedNameResolvesToMostLinkedPage) {
+    setKnobs(0, 0.8f, 0, 500);
+    setNameKnobs(true, 300);
+    saveEntry(ID_A, "Canteen salad story\nWe were laughing about the salad incident the whole day.", { 1.0, 0.0, 0.0 });
+    savePage("Лиса Хитрюга", { "Рыжая бестия" }, "Соседка сверху.");
+    savePage("Белка", { "Рыжая бестия" }, "Старшая сестра.");
+    // a note links [[Лиса Хитрюга]]: her page is the main page about "Рыжая бестия", although "Белка"
+    // comes first in the pages folder (the listing is sorted by title)
+    saveEntry(ID_B, "[[Лиса Хитрюга]] опять кормит хорька", {});
+
+    processNotification("а что за Рыжая бестия?");
+
+    const auto& content = capturedSession(0).last().content;
+    EXPECT_EQ(occurrences(content, "<diary_page title="), 1u);
+    EXPECT_TRUE(content.contains("<diary_page title=\"Лиса Хитрюга\">")) << content;
+    EXPECT_FALSE(content.contains("<diary_page title=\"Белка\">"));
+}
+
+// ---------------------------------------------------------------------------
+// A page already opened in the context (a complete page_read result is there)
+// is skipped; a page whose text is in the context verbatim is skipped too.
+// ---------------------------------------------------------------------------
+TEST_F(WorkerDiaryInjectionTest, PageAlreadyInContextIsSkipped) {
+    setKnobs(0, 0.8f, 0, 500);
+    setNameKnobs(true, 300);
+    saveEntry(ID_A, "Canteen salad story\nWe were laughing about the salad incident the whole day.", { 1.0, 0.0, 0.0 });
+    savePage("Лиса Хитрюга", {}, "Соседка сверху.");
+
+    // a page_read round in the context: the call and its complete result (the result text is shortened
+    // on purpose, so the verbatim filter alone cannot explain the skip)
+    IOpenAIChat::Session session;
+    session << IOpenAIChat::Message {
+      .role = IOpenAIChat::Message::Role::ASSISTANT,
+      .content = "",
+      .tool_calls = {
+        IOpenAIChat::Message::ToolCall {
+          .id = "call_1",
+          .index = 0,
+          .type = "function",
+          .function = { .name = "page_read", .arguments = R"({"title": "Лиса Хитрюга"})" },
+        },
+      },
+    };
+    session << IOpenAIChat::Message {
+        .role = IOpenAIChat::Message::Role::TOOL,
+        .content = "<page title=\"Лиса Хитрюга\">\n(страница открыта ранее, сокращено)\n</page>",
+        .tool_call_id = "call_1",
+    };
+    session << IOpenAIChat::Message { .role = IOpenAIChat::Message::Role::USER, .content = "Лиса Хитрюга опять шумит" };
+    EXPECT_EQ(buildInjection(session), "");
+
+    // the page's text verbatim in the context (no page_read, just quoted): skipped as well
+    IOpenAIChat::Session quoted;
+    quoted << IOpenAIChat::Message { .role = IOpenAIChat::Message::Role::USER, .content = "Соседка сверху." };
+    quoted << IOpenAIChat::Message { .role = IOpenAIChat::Message::Role::USER, .content = "Лиса Хитрюга опять шумит" };
+    EXPECT_EQ(buildInjection(quoted), "");
+}
+
+// ---------------------------------------------------------------------------
+// The page card is cut to diary_injection_name_chars on a UTF-8 boundary.
+// ---------------------------------------------------------------------------
+TEST_F(WorkerDiaryInjectionTest, PageCardCutOnUtf8Boundary) {
+    setKnobs(0, 0.8f, 0, 500);
+    setNameKnobs(true, 7);   // 7 bytes cut into a run of two-byte characters
+    saveEntry(ID_A, "Canteen salad story\nWe were laughing about the salad incident the whole day.", { 1.0, 0.0, 0.0 });
+    savePage("Лиса Хитрюга", {}, "ёёёёёёёёёё");   // ten 'ё' = 20 bytes
+
+    IOpenAIChat::Session session;
+    session << IOpenAIChat::Message { .role = IOpenAIChat::Message::Role::USER, .content = "Лиса Хитрюга шумит" };
+    const auto cards = buildInjection(session);
+
+    // the excerpt holds whole characters only: 3 of the 10 'ё', never a partial sequence
+    EXPECT_TRUE(cards.contains("<diary_page title=\"Лиса Хитрюга\">\nёёё\npage_read")) << cards;
+    EXPECT_FALSE(cards.contains("ёёёё")) << cards;
+}
+
+// ---------------------------------------------------------------------------
+// The card is not recognised as an opened page by the context_dedup helpers:
+// it is not a <page> block, so a real page_read is never answered with "already
+// in the context above" because of it.
+// ---------------------------------------------------------------------------
+TEST_F(WorkerDiaryInjectionTest, PageCardIsNotAnOpenedPage) {
+    setKnobs(0, 0.8f, 0, 500);
+    setNameKnobs(true, 300);
+    saveEntry(ID_A, "Canteen salad story\nWe were laughing about the salad incident the whole day.", { 1.0, 0.0, 0.0 });
+    savePage("Лиса Хитрюга", {}, "Соседка сверху.");
+
+    IOpenAIChat::Session session;
+    session << IOpenAIChat::Message { .role = IOpenAIChat::Message::Role::USER, .content = "Лиса Хитрюга шумит" };
+    const auto cards = buildInjection(session);
+    ASSERT_FALSE(cards.empty());
+
+    EXPECT_FALSE(cards.contains("<page ")) << cards;
+    EXPECT_FALSE(cards.contains("</page>")) << cards;
+    IOpenAIChat::Session withCard;
+    withCard << IOpenAIChat::Message { .role = IOpenAIChat::Message::Role::USER, .content = cards + "и дальше что?" };
+    EXPECT_TRUE(context_dedup::openedNotes(withCard).empty());
+}
+
+// ---------------------------------------------------------------------------
+// Pages take part in the cooldown ring: the same page is not injected again
+// within the window.
+// ---------------------------------------------------------------------------
+TEST_F(WorkerDiaryInjectionTest, PageOnCooldown) {
+    setKnobs(0, 0.8f, 1, 500);
+    setNameKnobs(true, 300);
+    saveEntry(ID_A, "Canteen salad story\nWe were laughing about the salad incident the whole day.", { 1.0, 0.0, 0.0 });
+    savePage("Лиса Хитрюга", {}, "Соседка сверху.");
+
+    IOpenAIChat::Session session;
+    session << IOpenAIChat::Message { .role = IOpenAIChat::Message::Role::USER, .content = "Лиса Хитрюга шумит" };
+    DiaryInjection injection({ .diary = mApp->diary(), .openAI = *mOpenAI });
+    const auto first = util::await_synchronously(injection.build(session));
+    EXPECT_TRUE(first.contains("<diary_page title=\"Лиса Хитрюга\">")) << first;
+    const auto second = util::await_synchronously(injection.build(session));
+    EXPECT_EQ(second, "");
+}
+
+// ---------------------------------------------------------------------------
+// A page whose note carries leaked tool-call markup (U+FF5C) is never injected.
+// ---------------------------------------------------------------------------
+TEST_F(WorkerDiaryInjectionTest, FullwidthVerticalBarPageIsNotInjected) {
+    setKnobs(0, 0.8f, 0, 500);
+    setNameKnobs(true, 300);
+    saveEntry(ID_A, "Canteen salad story\nWe were laughing about the salad incident the whole day.", { 1.0, 0.0, 0.0 });
+    savePage("Лиса Хитрюга", {}, "Соседка сверху. ｜ Течёт с потолка.");
+
+    IOpenAIChat::Session session;
+    session << IOpenAIChat::Message { .role = IOpenAIChat::Message::Role::USER, .content = "Лиса Хитрюга шумит" };
+    EXPECT_EQ(buildInjection(session), "");
+}
+
+// ---------------------------------------------------------------------------
+// With the name trigger off (the default) a message naming a page injects no
+// page card; the usual embedding probe still works.
+// ---------------------------------------------------------------------------
+TEST_F(WorkerDiaryInjectionTest, PageTriggerOffByDefault) {
+    setKnobs(1, 0.8f, 20, 500);
+    saveEntry(ID_A, "Canteen salad story\nWe were laughing about the salad incident the whole day.", { 1.0, 0.0, 0.0 });
+    savePage("Лиса Хитрюга", {}, "Соседка сверху.");
+
+    processNotification("а что за Лиса Хитрюга шумит?");
+
+    const auto& content = capturedSession(0).last().content;
+    EXPECT_EQ(occurrences(content, "<diary_page title="), 0u);
+    EXPECT_EQ(occurrences(content, "<diary_entry id="), 1u);
+    EXPECT_TRUE(content.contains(ID_A));
 }

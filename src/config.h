@@ -26,6 +26,8 @@
   X(float, diaryInjectionMinRelatedness, 0.7f, "misc.diary_injection_min_relatedness") \
   X(size_t, diaryInjectionCooldown, 20, "misc.diary_injection_cooldown") \
   X(size_t, diaryInjectionMaxChars, 500, "misc.diary_injection_max_chars") \
+  X(bool, diaryInjectionNames, false, "misc.diary_injection_names") \
+  X(size_t, diaryInjectionNameChars, 300, "misc.diary_injection_name_chars") \
   X(int, pageInjectionMaxChars, 2000, "misc.page_injection_max_chars") \
   X(bool, linkifyPageAliases, false, "misc.linkify_page_aliases") \
   X(float, diaryPlagiarismThreshold, 0.97, "misc.diary_plagiarism_threshold") \
@@ -96,7 +98,7 @@
 
 struct Config {
     enum class LockdownMode {
-        NONE, // public
+        NONE,   // public
         CONTACTS_ONLY,
         PAPIK_ONLY,
     };
