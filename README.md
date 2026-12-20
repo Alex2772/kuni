@@ -46,18 +46,20 @@ was good")
 **Solution for Kuni** LLM learning is expensive. Instead, we use a RAG to alter LLMs behavior by inserting relevant
 diary entries.
 
-The recall itself is mandatory and lives in code, not in a prompt: on every incoming message the diary is queried by
+The recall itself lives in code, not in a prompt: when enabled, on every incoming message the diary is queried by
 the embedding of the conversation tail and the most related entries ride along as compact cards prepended to the last
-message, one turn each (`misc.diary_injection_*` — on by default, `misc.diary_injection_max_entries` cards). Two more
-default-off triggers feed the same cards block: `misc.diary_injection_names` injects a page whose title or alias the
-incoming message names as whole words, case-insensitively (at most two pages, before the entry cards, the excerpt
-bounded by `misc.diary_injection_name_chars`) — the trigger that measurably helps most often. A name standing in a tag
-attribute (a sender name), inside a `<system_reminder>` or inside a `<page>` block the chat-open injection puts into
-the message never triggers. `misc.diary_injection_reasoning` embeds the
-previous turn's own reasoning (the first assistant message with a reasoning between the previous user message and the
-incoming one) and adds at most one entry card before the message-probe cards; the reasoning never mixes into the
-message probe's query. `misc.diary_injection_max_age_days` (0, the default, meaning no limit) caps how old an injected
-entry card may be — the message probe's and the reasoning probe's; the page cards are unaffected.
+message, one turn each (`misc.diary_injection_*`; `misc.diary_injection_max_entries` cards — off by default: measured
+on replayed production turns, no injected trigger beat no injection and only about 3% of the entry cards helped the
+reply). Two more default-off triggers feed the same cards block: `misc.diary_injection_names` injects a page whose
+title or alias the incoming message names as whole words, case-insensitively (at most two pages, before the entry
+cards, the excerpt bounded by `misc.diary_injection_name_chars`); in the same A/B its page cards clearly helped 11% of
+the time and scored 49 : 50 against no injection. A name standing in a tag attribute (a sender name), inside a
+`<system_reminder>` or inside a `<page>` block the chat-open injection puts into the message never triggers.
+`misc.diary_injection_reasoning` embeds the previous turn's own reasoning (the first assistant message with a reasoning
+between the previous user message and the incoming one) and adds at most one entry card before the message-probe
+cards; the reasoning never mixes into the message probe's query. Its cards clearly helped 24% of the time, and against
+no injection they lost 58 : 40. `misc.diary_injection_max_age_days` (0, the default, meaning no limit) caps how old an
+injected entry card may be — the message probe's and the reasoning probe's; the page cards are unaffected.
 
 Kuni requires some RLHF to adopt for its human collaborators. Just chat with it, and it will learn what is acceptable
 and what is not.
@@ -641,7 +643,7 @@ Client  ──POST /v1/chat/completions──►  Proxy
                                           ├─ merge hidden messages (MessageInjector)
                                           ├─ prepend diary cards to the last message
                                           │    (mandatory injection, misc.diary_injection_*:
-                                          │     on by default, 2 cards; a card lives one request)
+                                          │     off by default; a card lives one request)
                                           ├─ append Kuni tools (OpenAITools)
                                           │
                                           └──► Upstream LLM

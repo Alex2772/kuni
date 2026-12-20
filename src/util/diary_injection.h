@@ -37,9 +37,10 @@
  * the message probe: see the comment in contextEmbedding. The cards block stays one block: every
  * trigger feeds it, and the whole block is still prepended once per incoming message.
  *
- * Knobs (misc.diary_injection_*) are read live from the config; the message-embedding trigger is on
- * by default (misc.diary_injection_max_entries = 2), and 0 turns it off. The name and the reasoning
- * triggers are off by default (misc.diary_injection_names, misc.diary_injection_reasoning). enabled()
+ * Knobs (misc.diary_injection_*) are read live from the config; every trigger is off by default:
+ * misc.diary_injection_max_entries = 0 turns the message-embedding trigger off, and the name and
+ * the reasoning triggers are off by default too (misc.diary_injection_names,
+ * misc.diary_injection_reasoning). enabled()
  * is true when any trigger is on and the diary is not empty; when it is false, build() returns an
  * empty string without touching the embedding
  * endpoint. With max_entries = 0 and the name trigger on, only page cards are built and no

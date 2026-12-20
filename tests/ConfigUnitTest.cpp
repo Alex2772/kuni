@@ -33,7 +33,7 @@ diary_injection_max_entries = 2
 
 TEST(ConfigTolerance, MissingKeysFallBackToDefaults) {
     auto cfg = configLoadFromString("");
-    EXPECT_EQ(cfg.diaryInjectionMaxEntries, 2u);
+    EXPECT_EQ(cfg.diaryInjectionMaxEntries, 0u);
     EXPECT_EQ(cfg.diaryInjectionCooldown, 20u);
     EXPECT_EQ(cfg.diaryInjectionMaxChars, 500u);
     EXPECT_FLOAT_EQ(cfg.diaryInjectionMinRelatedness, 0.7f);

@@ -237,7 +237,9 @@ static const std::unordered_map<AStringView, AStringView> CONFIG_COMMENTS = {
     {
       "misc.diary_injection_max_entries",
       "How many diary entry cards are injected into the context when a new message arrives\n"
-      "(\"what she suddenly remembers\"). Default is 2; 0 disables the injection.\n"
+      "(\"what she suddenly remembers\"). Default is 0 - the injection is off: in two A/B rounds on\n"
+      "replayed production turns no injected trigger beat no injection; with the entry cards the model\n"
+      "made about 38% fewer tool calls per turn, and only about 3% of the entry cards helped the reply.\n"
       "Each card is prepended to the last message of the context (never to the system prompt) and\n"
       "carries the entry id, the relatedness, the entry's first line, up to\n"
       "diary_injection_max_chars of the body and an entry_read pointer. A card lives exactly one\n"
@@ -269,8 +271,8 @@ static const std::unordered_map<AStringView, AStringView> CONFIG_COMMENTS = {
       "page_read pointer), at most two pages, in order of first occurrence, before the diary entry cards.\n"
       "Off by default. The card is not a <page> block, so it never counts as an already opened page. A\n"
       "name standing in a tag attribute (a sender name) or inside a <system_reminder> block never\n"
-      "triggers. With diary_injection_max_entries = 0 only page cards are built and no embedding request\n"
-      "is made.",
+      "triggers. With diary_injection_max_entries = 0 (the default) only page cards are built and no\n"
+      "embedding request is made.",
     },
     {
       "misc.diary_injection_name_chars",

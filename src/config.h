@@ -22,7 +22,7 @@
   X(float, randomlyGoSleepChance, 0.05f, "misc.randomly_go_sleep_chance") \
   X(float, toolReminderProbability, 0.02f, "misc.tool_reminder_probability") \
   X(size_t, diaryTokenCountTrigger, 40000, "misc.diary_token_count_trigger") \
-  X(size_t, diaryInjectionMaxEntries, 2, "misc.diary_injection_max_entries") \
+  X(size_t, diaryInjectionMaxEntries, 0, "misc.diary_injection_max_entries") \
   X(float, diaryInjectionMinRelatedness, 0.7f, "misc.diary_injection_min_relatedness") \
   X(size_t, diaryInjectionCooldown, 20, "misc.diary_injection_cooldown") \
   X(size_t, diaryInjectionMaxChars, 500, "misc.diary_injection_max_chars") \
