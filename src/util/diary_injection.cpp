@@ -81,9 +81,14 @@ AString pageCooldownKey(const Pages::Page& page) { return "page/{}"_format(page.
  *       with its text, so nothing but what was actually said can trigger a page card.
  * @details
  * Tags are well-formed in this codebase (`<message sender="…">`, `<chat … />`); a `<` with no `>` after
- * it drops the rest of the text, which only narrows the scan.
+ * it drops the rest of the text, which only narrows the scan. A <page> block rides inside the incoming
+ * message when the chat-open injection puts the chat's page there (see llmui::formatOpenChatPages): a
+ * page its text mentions was never measured to trigger, and the tag removal alone would leave its text
+ * standing - the block goes whole.
  */
 AString stripTags(AStringView message) {
+    constexpr std::string_view PAGE_OPEN = "<page ";
+    constexpr std::string_view PAGE_CLOSE = "</page>";
     constexpr std::string_view REMINDER_OPEN = "<system_reminder>";
     constexpr std::string_view REMINDER_CLOSE = "</system_reminder>";
     const auto bytes = message.bytes();
@@ -92,7 +97,11 @@ AString stripTags(AStringView message) {
     std::size_t copied = 0;
     for (std::size_t i = 0; i < bytes.size();) {
         const auto start = i;
-        if (bytes.substr(i).starts_with(REMINDER_OPEN)) {
+        if (bytes.substr(i).starts_with(PAGE_OPEN)) {
+            // a whole page block is injected context, not something that was said: the text goes with it
+            const auto close = bytes.find(PAGE_CLOSE, i);
+            i = close == std::string_view::npos ? bytes.size() : close + PAGE_CLOSE.length();
+        } else if (bytes.substr(i).starts_with(REMINDER_OPEN)) {
             // the whole block is scaffolding, not something that was said: the text goes with the tags
             const auto close = bytes.find(REMINDER_CLOSE, i);
             i = close == std::string_view::npos ? bytes.size() : close + REMINDER_CLOSE.length();
@@ -244,13 +253,17 @@ AVector<NamedPage> namedPages(Diary& diary, const AVector<Pages::Page>& pages, A
  * misc.tools_dedup (util/context_dedup.h) treat a complete <page> block in the context as a fully opened
  * page and would answer a real page_read with "already in the context above". <diary_page> is the
  * injection's own tag, unknown to the readers.
+ *
+ * Alex2772 (20 Dec 2026): the excerpt is entry_tools::excerpt - the same codepoint-budgeted formatter
+ * the chat-open page injection uses - not a byte clip: diary_injection_name_chars is measured and
+ * documented in characters.
  */
 AString pageCard(const Pages::Page& page, std::size_t maxChars) {
-    const auto excerpt = clipUtf8(AStringView(page.note.bytes()), maxChars);
+    const auto excerpt = entry_tools::excerpt(page.note, maxChars);
     AString result;
     result += "<diary_page title=\"{}\">\n"_format(page.title);
     if (!excerpt.empty()) {
-        result += AString(excerpt) + "\n";
+        result += excerpt + "\n";
     }
     result += "page_read(\"{}\") opens the full page\n"_format(page.title);
     result += "</diary_page>\n";

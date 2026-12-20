@@ -274,9 +274,10 @@ static const std::unordered_map<AStringView, AStringView> CONFIG_COMMENTS = {
     },
     {
       "misc.diary_injection_name_chars",
-      "Page card excerpt length (in UTF-8 bytes) for diary_injection_names: the beginning of the page's\n"
-      "note, cut on a UTF-8 boundary. The page cards are additive to the diary_injection_max_chars budget\n"
-      "and bounded by 2 x (diary_injection_name_chars + a fixed per-card overhead).",
+      "Page card excerpt length (in characters) for diary_injection_names: the beginning of the page's\n"
+      "note, cut to this many Unicode characters - the same codepoint-budgeted formatter the chat-open\n"
+      "page injection uses. The page cards are additive to the diary_injection_max_chars budget and\n"
+      "bounded by 2 x (diary_injection_name_chars + a fixed per-card overhead).",
     },
     {
       "misc.diary_injection_reasoning",

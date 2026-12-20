@@ -721,21 +721,46 @@ TEST_F(WorkerDiaryInjectionTest, PageAlreadyInContextIsSkipped) {
 }
 
 // ---------------------------------------------------------------------------
-// The page card is cut to diary_injection_name_chars on a UTF-8 boundary.
+// The page card is cut to diary_injection_name_chars characters - whole
+// characters, as the chat-open page injection cuts, never a partial UTF-8
+// sequence.
 // ---------------------------------------------------------------------------
-TEST_F(WorkerDiaryInjectionTest, PageCardCutOnUtf8Boundary) {
+TEST_F(WorkerDiaryInjectionTest, PageCardExcerptCutInCodepoints) {
     setKnobs(0, 0.8f, 0, 500);
-    setNameKnobs(true, 7);   // 7 bytes cut into a run of two-byte characters
+    setNameKnobs(true, 7);   // 7 codepoints cut into a run of ten two-byte characters
     saveEntry(ID_A, "Canteen salad story\nWe were laughing about the salad incident the whole day.", { 1.0, 0.0, 0.0 });
-    savePage("Лиса Хитрюга", {}, "ёёёёёёёёёё");   // ten 'ё' = 20 bytes
+    savePage("Лиса Хитрюга", {}, "ёёёёёёёёёё");   // ten 'ё'
 
     IOpenAIChat::Session session;
     session << IOpenAIChat::Message { .role = IOpenAIChat::Message::Role::USER, .content = "Лиса Хитрюга шумит" };
     const auto cards = buildInjection(session);
 
-    // the excerpt holds whole characters only: 3 of the 10 'ё', never a partial sequence
-    EXPECT_TRUE(cards.contains("<diary_page title=\"Лиса Хитрюга\">\nёёё\npage_read")) << cards;
-    EXPECT_FALSE(cards.contains("ёёёё")) << cards;
+    // the excerpt holds 7 of the 10 'ё' and the truncation mark - whole characters only
+    EXPECT_TRUE(cards.contains("<diary_page title=\"Лиса Хитрюга\">\nёёёёёёё…\npage_read")) << cards;
+    EXPECT_FALSE(cards.contains("ёёёёёёёё")) << cards;
+}
+
+// ---------------------------------------------------------------------------
+// A complete <page> block inside the incoming message (the chat-open injection
+// puts the chat's page there) never triggers: a page its text mentions is not
+// what was said. The same name in the message text does trigger.
+// ---------------------------------------------------------------------------
+TEST_F(WorkerDiaryInjectionTest, PageBlockInMessageDoesNotTrigger) {
+    setKnobs(0, 0.8f, 0, 500);
+    setNameKnobs(true, 300);
+    saveEntry(ID_A, "Canteen salad story\nWe were laughing about the salad incident the whole day.", { 1.0, 0.0, 0.0 });
+    savePage("Лиса Хитрюга", {}, "Соседка сверху.");
+    savePage("Белка", {}, "Старшая сестра.");
+
+    processNotification(
+        "<message sender=\"Кто-то\">\nВы открыли чат с Белкой\n</message>\n"
+        "<page title=\"Белка\">\nСтаршая сестра. А ещё тут упомянута Лиса Хитрюга.\n</page>");
+    ASSERT_EQ(mCaptured.size(), 1u);
+    EXPECT_EQ(occurrences(capturedSession(0).last().content, "<diary_page title="), 0u) << capturedSession(0).last().content;
+
+    processNotification("видела Лиса Хитрюга вчера");
+    ASSERT_EQ(mCaptured.size(), 2u);
+    EXPECT_EQ(occurrences(capturedSession(1).last().content, "<diary_page title=\"Лиса Хитрюга\">"), 1u);
 }
 
 // ---------------------------------------------------------------------------
