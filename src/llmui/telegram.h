@@ -3,6 +3,7 @@
 #include "AUI/Thread/AFuture.h"
 #include <Pages.h>
 #include <telegram/ITelegramClient.h>
+#include <util/page_injection.h>
 
 namespace llmui {
 [[nodiscard]]
@@ -27,32 +28,22 @@ formatChatList(ITelegramClient& telegram, AString& result, std::span<_<td::td_ap
 AString formatOpenChatLine(const td::td_api::chat& chat, int64_t chatId, int64_t myId);
 
 /**
- * @brief The pages injected into the open-chat tool result, plus the spoofing warning.
+ * @brief The page references the Telegram channel resolves when a chat opens, in the order the pages are
+ *       injected: the id of the account the chat is with (the peer's user_id in a private chat, the chat id
+ *       otherwise), then in groups and supergroups the ids of up to 3 distinct senders of the messages being
+ *       shown (a sender without an id, the peer itself and repeats are skipped), then the chat title as the
+ *       by-name fallback for pages without an id.
  * @details
- * Injected (each page carries its title, id, aliases, the note truncated to the remaining budget and a
- * #page_read pointer):
- * - the page whose id is the id of the account the chat is with (the peer's user_id in a private chat, the chat id
- *   otherwise);
- * - in groups and supergroups, also the pages of up to 3 distinct senders of the messages being shown;
- * - when no page has that id, a page whose alias equals the chat title or @username (by name — for pages without
- *   an id).
- *
- * The whole block is bounded by maxChars (0 disables the injection). The spoofing warning is independent of the
- * budget: when the chat's title matches an alias of a page that belongs to a different numeric id, the warning is
- * appended regardless.
- *
- * @return the block to append to the open-chat tool result; empty when there is nothing to inject.
+ * Alex2772 (20 Dec 2026): the channel only supplies the references; the pages are loaded and composed by the
+ * core injector (page_injection::injectPages) in the notification cycle. The spoofing guard is part of the
+ * loading: a title matching a page that belongs to a different id is warned about there.
  * @note
  * messages is taken as a non-const span because the TDLib objects are downcast (the codebase passes them around
  * by non-const references, see llmui::formatChatHistoryMessage).
  */
 [[nodiscard]]
-AString formatOpenChatPages(
-    const Pages& pages,
-    int64_t chatId,
-    const td::td_api::chat& chat,
-    std::span<td::td_api::object_ptr<td::td_api::message>> messages,
-    std::size_t maxChars);
+AVector<page_injection::PageReference> openChatPageReferences(
+    int64_t chatId, const td::td_api::chat& chat, std::span<td::td_api::object_ptr<td::td_api::message>> messages);
 
 [[nodiscard]]
 AFuture<AString> formatChatHistoryMessage(

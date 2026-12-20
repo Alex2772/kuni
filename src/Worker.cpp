@@ -10,7 +10,9 @@
 #include "NotificationManager.h"
 #include "AppBase.h"
 #include "IOpenAIChat.h"
+#include "util/page_injection.h"
 
+#include <algorithm>
 #include <random>
 
 static constexpr auto LOG_TAG = "Worker";
@@ -76,12 +78,18 @@ static AFuture<> processShortcutOpen(NotificationManager::Notification& notifica
             // Also, this greatly fits in the current architecture, because we can't change notification
             // text at runtime, BUT we can provide more recent data by giving the notification code
             // control by calling "open()".
+            page_injection::OpenChatInjection openChat;
             notification.message = co_await action.handler({
               .tools = notification.actions,
               .args = AJson {},
               .temporaryContext = temporaryContext,
               .allToolCalls = {},
+              .openChatInjection = &openChat,
             });
+            // Alex2772 (20 Dec 2026): the chat-open handler reports what the conversation is about (the header
+            // line and the page references); the user message is composed from it in handleNotification.
+            notification.header = std::move(openChat.header);
+            notification.pageReferences = std::move(openChat.pageReferences);
         }
     }
 }
@@ -133,6 +141,30 @@ AFuture<> Worker::handleNotification(std::shared_ptr<bool> alive, NotificationMa
         stripDiaryCards();
 
         co_await processShortcutOpen(notification, mTemporaryContext);
+
+        // Alex2772 (20 Dec 2026): the chat-open page injection lives in the notification cycle: the channel
+        // supplies the header line and the page references in the notification; the pages are loaded here by
+        // the core injector and the message is composed with the exact separators the Telegram path glued the
+        // open-chat text with before. This text is persistent context: it is not a one-turn card - no
+        // stripCards, no cooldown, no dedup against the context.
+        if (notification.header || !notification.pageReferences.empty()) {
+            const auto maxChars = std::size_t(std::max(0, config().pageInjectionMaxChars));
+            AString composed;
+            if (notification.header) {
+                composed += *notification.header;
+            }
+            if (!notification.pageReferences.empty()) {
+                auto pages = page_injection::injectPages(mApp.diary().pages(), notification.pageReferences, maxChars);
+                if (!pages.empty()) {
+                    if (!composed.empty()) {
+                        composed += "\n";
+                    }
+                    composed += std::move(pages);
+                }
+            }
+            composed += std::move(notification.message);
+            notification.message = std::move(composed);
+        }
 
         mLogger.info(LOG_TAG) << "Processing notification: " << notification.message;
 

@@ -197,8 +197,10 @@ formats, no chat records, no conversations, nothing decided by the sign of a num
 them into the dump pieces (`ID:`, `Users:`, page properties), the diary stores, matches and prints them like any
 property, and what they denote is not the diary's business. The knowledge of what an id means — which chat is
 which page, where the numbers in a dumped context come from — lives in the application (`llmui/`, `AppBase`,
-`App`): it collects the ids of a dumped context and hands them to the save path as a plain set of numbers, and it
-injects the right page when a chat opens. Kuni herself is the application's part that knows both.
+`App`): it collects the ids of a dumped context and hands them to the save path as a plain set of numbers, and
+when a chat opens it only resolves the page references (the chat's id, the senders', the title) — the pages are
+loaded and composed into the message by the notification cycle itself (`page_injection::injectPages`), whatever
+the channel is. Kuni herself is the application's part that knows both.
 
 The model reaches all of it through tools that hand over the raw notes — `entry_search`, `entry_read`, `entry_grep`,
 `page_find`, `page_read`, `digest_overview`, `digest_read` — next to the summarising `ask`. `entry_grep` is the one

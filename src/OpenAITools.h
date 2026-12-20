@@ -6,6 +6,10 @@
 #include "IOpenAIChat.h"
 #include "MetricsBreadcumbs.h"
 
+namespace page_injection {
+struct OpenChatInjection;
+}
+
 /**
  * @brief The default tool-call context: an empty conversation.
  * @note Alex2772 (14 Dec 2026): a named object with static storage, not a `{}` default argument on purpose: a
@@ -21,6 +25,16 @@ struct OpenAITools {
         AJson args;
         const IOpenAIChat::Session& temporaryContext;
         const AVector<IOpenAIChat::Message::ToolCall>& allToolCalls;
+
+        /**
+         * @brief Where the chat-open handler reports what the conversation is about: the header line and the
+         *       page references it resolved.
+         * @details
+         * Set only when the handler runs as a notification's shortcut open (see processShortcutOpen): the
+         * handler fills it and the notification cycle composes the message around the returned body. A plain
+         * tool call passes null and composes its own result text.
+         */
+        page_injection::OpenChatInjection* openChatInjection = nullptr;
     };
     using Handler = std::function<AFuture<AString>(Ctx ctx)>;
 

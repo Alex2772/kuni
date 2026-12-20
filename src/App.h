@@ -53,6 +53,7 @@
 #include "tools/forward_message.h"
 #include "ui/debug/KuniDebugWindow.h"
 #include "util/is_accessible_from_lockdown.h"
+#include "util/page_injection.h"
 #include "util/post_message.h"
 
 #include <range/v3/action/reverse.hpp>
@@ -494,7 +495,8 @@ private:
                 .name = "open",
                 .description = "Open \"{}\" chat. Use this if you'd like to reply or see messages."_format(chat->title_),
                 .handler = [this, chatId = chat->id_](OpenAITools::Ctx ctx) -> AFuture<AString> {
-                    return llmuiOpenTelegramChat(ctx.logger, ctx.tools, chatId, ctx.temporaryContext);
+                    return llmuiOpenTelegramChat(
+                        ctx.logger, ctx.tools, chatId, ctx.temporaryContext, false, ctx.openChatInjection);
                 },
               },
             },
@@ -516,7 +518,13 @@ private:
 
 
 public:
-    AFuture<AString> llmuiOpenTelegramChat(ALogger& logger, OpenAITools& tools, int64_t chatId, const IOpenAIChat::Session& temporaryContext, bool isChannelComments = false) {
+    AFuture<AString> llmuiOpenTelegramChat(
+        ALogger& logger,
+        OpenAITools& tools,
+        int64_t chatId,
+        const IOpenAIChat::Session& temporaryContext,
+        bool isChannelComments = false,
+        page_injection::OpenChatInjection* openChatInjection = nullptr) {
         // Check lockdown mode - only allow PAPIK_CHAT_ID if lockdown is enabled
         if (!co_await util::isAccessibleFromLockdown(*telegram(), chatId)) {
             logger.err(LOG_TAG) << "Error: Lockdown mode is enabled. You can only open chat with ID {} (PAPIK_CHAT_ID)."_format(
@@ -688,14 +696,25 @@ public:
                 chat->unread_mention_count_ = 0;
             }
 
-            auto prefix = llmui::formatOpenChatLine(*chat, chatId, mTelegram->myId());
-
-            // Alex2772 (10 Dec 2026): the page of the current chat is injected mandatorily when the chat opens: the
-            // model must know whom she is talking to, and the identity is the numeric id.
-            if (auto injectedPages = llmui::formatOpenChatPages(diary().pages(), chatId, *chat, messages,
-                                                                std::size_t(std::max(0, config().pageInjectionMaxChars)));
-                !injectedPages.empty()) {
-                prefix += "\n" + std::move(injectedPages);
+            // Alex2772 (20 Dec 2026): the chat-open page injection moved into the notification cycle: this path
+            // only resolves what the conversation is about - the header line and the page references (the peer
+            // id, the senders, the title) - and the notification carries them; the Worker loads the pages and
+            // composes the message (Worker::handleNotification). A plain tool call has no notification to carry
+            // them, so its result is still composed here, through the same core injector.
+            const auto pageBudget = std::size_t(std::max(0, config().pageInjectionMaxChars));
+            auto openChatHeader = llmui::formatOpenChatLine(*chat, chatId, mTelegram->myId());
+            auto openChatReferences = llmui::openChatPageReferences(chatId, *chat, messages);
+            if (openChatInjection != nullptr) {
+                openChatInjection->header = std::move(openChatHeader);
+                openChatInjection->pageReferences = std::move(openChatReferences);
+                result = " You see last messages:\n" + result;
+            } else {
+                AString prefix = std::move(openChatHeader);
+                auto injectedPages = page_injection::injectPages(diary().pages(), openChatReferences, pageBudget);
+                if (!injectedPages.empty()) {
+                    prefix += "\n" + std::move(injectedPages);
+                }
+                result = prefix + " You see last messages:\n" + result;
             }
 
             // Alex2772 (Sep 1 2026):
@@ -714,9 +733,6 @@ public:
             //         }
             //     }
             // }
-
-            prefix += " You see last messages:\n";
-            result = prefix + result;
 
             // Mirror the official Telegram client behavior: if you open a group chat/channel you haven't joined,
             // you only see a "Join" button (plus the ability to react to messages) instead of a text field.

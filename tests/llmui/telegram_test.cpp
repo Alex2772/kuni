@@ -9,6 +9,7 @@
 #include "AUI/Thread/AEventLoop.h"
 #include "telegram/ITelegramClient.h"
 #include "util/await_synchronously.h"
+#include "util/page_injection.h"
 
 #include <gmock/gmock.h>
 
@@ -838,21 +839,14 @@ TEST(TelegramTest, FormatOpenChatLine_ChannelHasNoPeerUserId) {
 }
 
 // ===========================================================================
-// formatOpenChatPages – pages injected when a chat opens, and the spoofing
-// guard (identity is the numeric id; names are aliases and can be spoofed).
+// openChatPageReferences – what the Telegram channel resolves when a chat
+// opens: the peer id, the senders' ids (groups), the chat title as the by-name
+// fallback (identity is the numeric id; names are aliases and can be spoofed).
+// The pages are loaded from these references by the core injector, see
+// tests/PageInjectionUnitTest.cpp.
 // ===========================================================================
 
 namespace {
-
-APath makePagesTestDir(AStringView name) {
-    auto dir = APath("test_data") / AString(name);
-    if (dir.isDirectoryExists()) {
-        dir.removeDirContentsRecursive();
-    } else {
-        dir.makeDirs();
-    }
-    return dir;
-}
 
 td::td_api::object_ptr<td::td_api::chatTypePrivate> makePrivateType(int64_t userId) {
     auto type = td::td_api::make_object<td::td_api::chatTypePrivate>();
@@ -862,35 +856,22 @@ td::td_api::object_ptr<td::td_api::chatTypePrivate> makePrivateType(int64_t user
 
 }   // namespace
 
-TEST(TelegramTest, FormatOpenChatPages_PrivateChatInjectsPageById) {
-    Pages pages({ .diaryDir = makePagesTestDir("open_chat_pages_private") });
-    pages.save(Pages::Page {
-      .title = "Лиса",
-      .aliases = AStringVector { "Пётр Смирнов", "FoxRunner" },
-      .properties = { Pages::Property { .key = "id", .value = "200" } },
-      .note = "Соседка сверху, любит кошек.",
-    });
-
+TEST(TelegramTest, OpenChatPageReferences_PrivateChatCarriesPeerIdAndTitle) {
     td::td_api::chat chat;
     chat.id_ = 200;
     chat.title_ = "Пётр Смирнов";
     chat.type_ = makePrivateType(200);
 
-    const auto result = llmui::formatOpenChatPages(pages, 200, chat, {}, 2000);
+    const auto references = llmui::openChatPageReferences(200, chat, {});
 
-    EXPECT_TRUE(result.contains("<page title=\"Лиса\" id=\"200\" aliases=\"Пётр Смирнов, FoxRunner\">")) << result;
-    EXPECT_TRUE(result.contains("Соседка сверху, любит кошек.")) << result;
-    EXPECT_TRUE(result.contains("Use #page_read to open this page in full.")) << result;
-    EXPECT_FALSE(result.contains("spoof_warning")) << result;
+    const AVector<page_injection::PageReference> expected = {
+        page_injection::PageById { 200 },
+        page_injection::PageByName { "Пётр Смирнов" },
+    };
+    EXPECT_EQ(references, expected);
 }
 
-TEST(TelegramTest, FormatOpenChatPages_GroupInjectsChatAndSenderPages) {
-    Pages pages({ .diaryDir = makePagesTestDir("open_chat_pages_group") });
-    pages.save(Pages::Page { .title = "Группа Котов", .properties = { Pages::Property { .key = "id", .value = "-300" } }, .note = "Группа про соседских котов." });
-    pages.save(Pages::Page { .title = "Барсик", .properties = { Pages::Property { .key = "id", .value = "400" } }, .note = "Кот Андрея, рыжий." });
-    pages.save(Pages::Page { .title = "Мурзик", .properties = { Pages::Property { .key = "id", .value = "500" } }, .note = "Кот с первого этажа." });
-    pages.save(Pages::Page { .title = "Лиса", .properties = { Pages::Property { .key = "id", .value = "600" } }, .note = "Хорька не имеет, в группе не пишет." });
-
+TEST(TelegramTest, OpenChatPageReferences_GroupCarriesDistinctSenderIds) {
     td::td_api::chat chat;
     chat.id_ = -300;
     chat.title_ = "Группа Котов";
@@ -901,87 +882,51 @@ TEST(TelegramTest, FormatOpenChatPages_GroupInjectsChatAndSenderPages) {
     messages.push_back(makeIdsTextMessage(2, -300, 500, "мур"));
     messages.push_back(makeIdsTextMessage(3, -300, 400, "мррр"));
 
-    const auto result = llmui::formatOpenChatPages(pages, -300, chat, messages, 2000);
+    const auto references = llmui::openChatPageReferences(-300, chat, messages);
 
-    // the chat page first, then the distinct senders' pages; the third sender (400) is not distinct anymore
-    EXPECT_TRUE(result.contains("<page title=\"Группа Котов\" id=\"-300\">")) << result;
-    EXPECT_TRUE(result.contains("<page title=\"Барсик\" id=\"400\">")) << result;
-    EXPECT_TRUE(result.contains("<page title=\"Мурзик\" id=\"500\">")) << result;
-    EXPECT_FALSE(result.contains("Лиса")) << result;
+    // the chat itself first, then the distinct senders in order of first appearance; the third message's
+    // sender (400) is not distinct anymore
+    const AVector<page_injection::PageReference> expected = {
+        page_injection::PageById { -300 },
+        page_injection::PageById { 400 },
+        page_injection::PageById { 500 },
+        page_injection::PageByName { "Группа Котов" },
+    };
+    EXPECT_EQ(references, expected);
 }
 
-TEST(TelegramTest, FormatOpenChatPages_BudgetTruncatesAndStops) {
-    Pages pages({ .diaryDir = makePagesTestDir("open_chat_pages_budget") });
-    pages.save(Pages::Page {
-      .title = "Лиса",
-      .properties = { Pages::Property { .key = "id", .value = "200" } },
-      .note = "Соседка сверху, любит кошек и очень громко слушает музыку по вечерам и выходным дням.",
-    });
-    pages.save(Pages::Page { .title = "Барсик", .properties = { Pages::Property { .key = "id", .value = "201" } }, .note = "Рыжий кот соседей." });
-
+TEST(TelegramTest, OpenChatPageReferences_SecretChatSkipsSenders) {
     td::td_api::chat chat;
-    chat.id_ = 200;
-    chat.title_ = "Пётр Смирнов";
-    chat.type_ = makePrivateType(200);
+    chat.id_ = -800;
+    chat.title_ = "Secret Chat";
+    chat.type_ = td::td_api::make_object<td::td_api::chatTypeSecret>();
 
-    const auto result = llmui::formatOpenChatPages(pages, 200, chat, {}, 60);
+    td::td_api::array<td::td_api::object_ptr<td::td_api::message>> messages;
+    messages.push_back(makeIdsTextMessage(1, -800, 400, "psst"));
 
-    // the first page's note is truncated to the budget, the second page does not fit anymore
-    EXPECT_TRUE(result.contains("Соседка сверху, любит кошек")) << result;
-    EXPECT_TRUE(result.contains("…")) << result;
-    EXPECT_FALSE(result.contains("Барсик")) << result;
+    const auto references = llmui::openChatPageReferences(-800, chat, messages);
+
+    // like a private chat: the peer id and the title only, no senders
+    const AVector<page_injection::PageReference> expected = {
+        page_injection::PageById { -800 },
+        page_injection::PageByName { "Secret Chat" },
+    };
+    EXPECT_EQ(references, expected);
 }
 
-TEST(TelegramTest, FormatOpenChatPages_SwitchedOff) {
-    Pages pages({ .diaryDir = makePagesTestDir("open_chat_pages_off") });
-    pages.save(Pages::Page { .title = "Лиса", .properties = { Pages::Property { .key = "id", .value = "200" } }, .note = "Соседка сверху, любит кошек." });
-
-    td::td_api::chat chat;
-    chat.id_ = 200;
-    chat.title_ = "Пётр Смирнов";
-    chat.type_ = makePrivateType(200);
-
-    // 0 = off: no injection at all, and no spoof warning either (the id matches)
-    const auto result = llmui::formatOpenChatPages(pages, 200, chat, {}, 0);
-    EXPECT_TRUE(result.empty()) << result;
-}
-
-TEST(TelegramTest, FormatOpenChatPages_NameMatchFallbackForPageWithoutId) {
-    Pages pages({ .diaryDir = makePagesTestDir("open_chat_pages_name") });
-    pages.save(Pages::Page { .title = "Курсы английского", .note = "Ходить по вторникам после работы." });
-
-    td::td_api::chat chat;
-    chat.id_ = -700;
-    chat.title_ = "курсы английского";   // names are matched case-insensitively
-    chat.type_ = td::td_api::make_object<td::td_api::chatTypeBasicGroup>();
-
-    const auto result = llmui::formatOpenChatPages(pages, -700, chat, {}, 2000);
-
-    EXPECT_TRUE(result.contains("<page title=\"Курсы английского\">")) << result;
-}
-
-TEST(TelegramTest, FormatOpenChatPages_SpoofWarning) {
-    Pages pages({ .diaryDir = makePagesTestDir("open_chat_pages_spoof") });
-    pages.save(Pages::Page {
-      .title = "Лиса",
-      .aliases = AStringVector { "Пётр Смирнов", "FoxRunner" },
-      .properties = { Pages::Property { .key = "id", .value = "200" } },
-      .note = "Соседка сверху, любит кошек.",
-    });
-
-    // the chat's title matches the page's alias, but the account behind the chat is someone else
+TEST(TelegramTest, OpenChatPageReferences_SpoofingTitleCarriedAsName) {
+    // the chat's title matches the page's alias, but the account behind the chat is someone else (456):
+    // the title still rides as the by-name reference, and the guard fires in the injector
     td::td_api::chat chat;
     chat.id_ = 456;
     chat.title_ = "Пётр Смирнов";
     chat.type_ = makePrivateType(456);
 
-    const auto result = llmui::formatOpenChatPages(pages, 456, chat, {}, 2000);
+    const auto references = llmui::openChatPageReferences(456, chat, {});
 
-    // no page injected (no page with id 456; name matching is for pages without an id), but the warning is
-    EXPECT_FALSE(result.contains("<page ")) << result;
-    EXPECT_TRUE(result.contains("<spoof_warning>")) << result;
-    EXPECT_TRUE(result.contains("page \"Лиса\"")) << result;
-    EXPECT_TRUE(result.contains("belongs to id 200")) << result;
-    EXPECT_TRUE(result.contains("this chat's id is 456")) << result;
-    EXPECT_TRUE(result.contains("different account")) << result;
+    const AVector<page_injection::PageReference> expected = {
+        page_injection::PageById { 456 },
+        page_injection::PageByName { "Пётр Смирнов" },
+    };
+    EXPECT_EQ(references, expected);
 }

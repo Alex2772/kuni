@@ -82,7 +82,7 @@ AString pageCooldownKey(const Pages::Page& page) { return "page/{}"_format(page.
  * @details
  * Tags are well-formed in this codebase (`<message sender="…">`, `<chat … />`); a `<` with no `>` after
  * it drops the rest of the text, which only narrows the scan. A <page> block rides inside the incoming
- * message when the chat-open injection puts the chat's page there (see llmui::formatOpenChatPages): a
+ * message when the chat-open injection puts the chat's page there (see page_injection::injectPages): a
  * page its text mentions was never measured to trigger, and the tag removal alone would leave its text
  * standing - the block goes whole.
  */

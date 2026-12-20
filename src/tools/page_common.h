@@ -200,7 +200,7 @@ inline AVector<Pages::Page> pagesNamedBy(Diary& diary, AStringView query, std::s
  * @details
  * By-name matching is for pages without a numeric key; names are aliases and two different things can share one,
  * which is why a numeric key always takes precedence where the application knows one (the app side decides when
- * that matters, see llmui::formatOpenChatPages).
+ * that matters, see page_injection::injectPages).
  */
 inline bool matchesByName(const Pages::Page& page, AStringView name) {
     const auto folded = foldName(name);

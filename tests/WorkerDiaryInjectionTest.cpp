@@ -26,6 +26,7 @@
 #include "util/await_synchronously.h"
 #include "util/context_dedup.h"
 #include "util/diary_injection.h"
+#include "util/page_injection.h"
 
 namespace {
 constexpr auto ID_A = "1700000001";
@@ -240,6 +241,17 @@ protected:
         // the manager moves the handle out of its queue as soon as a worker takes it, so copy the
         // future out immediately
         auto onProcessed = mApp->notificationManager().passNotificationToAI({ .message = message }).onProcessed.future;
+        mAsync << onProcessed;
+        for (int i = 0; i < 100000 && !mAsync.empty(); ++i) {
+            mLoop.iteration();
+        }
+        ASSERT_TRUE(onProcessed.hasValue()) << "notification was not processed";
+    }
+
+    void processNotification(NotificationManager::Notification notification) {
+        // the manager moves the handle out of its queue as soon as a worker takes it, so copy the
+        // future out immediately
+        auto onProcessed = mApp->notificationManager().passNotificationToAI(std::move(notification)).onProcessed.future;
         mAsync << onProcessed;
         for (int i = 0; i < 100000 && !mAsync.empty(); ++i) {
             mLoop.iteration();
@@ -1208,4 +1220,100 @@ TEST_F(WorkerDiaryInjectionTest, AgeLimitZeroInjectsBothAsBefore) {
     EXPECT_EQ(occurrences(content, "<diary_entry id="), 2u);
     EXPECT_TRUE(content.contains(ID_A));
     EXPECT_TRUE(content.contains(recentId));
+}
+
+// ---------------------------------------------------------------------------
+// The chat-open page injection is composed by the Worker (the notification
+// cycle): the channel supplies the header line and the page references, and
+// the user message becomes header, then the loaded pages, then the body - the
+// exact separators the Telegram path glued the open-chat text with before.
+// The pages themselves are loaded by page_injection::injectPages (see
+// tests/PageInjectionUnitTest.cpp).
+// ---------------------------------------------------------------------------
+TEST_F(WorkerDiaryInjectionTest, ComposesHeaderAndPagesIntoTheMessage) {
+    setKnobs(0, 0.8f, 20, 500);
+    mApp->diary().pages().save(Pages::Page {
+      .title = "Лиса",
+      .aliases = AStringVector { "Пётр Смирнов", "FoxRunner" },
+      .properties = { Pages::Property { .key = "id", .value = "200" } },
+      .note = "Соседка сверху, любит кошек.",
+    });
+
+    const AString header =
+        "You switched to the chat \"Лиса\" in Telegram. chat_id = 200, user_id = 200. Your own user_id = 111.";
+    processNotification(NotificationManager::Notification {
+      .message = " You see last messages:\n<message message_id=\"1\">мяу</message>",
+      .pageReferences =
+          {
+            page_injection::PageById { 200 },
+            page_injection::PageByName { "лиса" },
+          },
+      .header = header,
+    });
+
+    ASSERT_EQ(mCaptured.size(), 1u);
+    const auto& content = capturedSession(0).last().content;
+    // header, then the loaded pages, then the body: the notification pipeline's "Current time" line follows
+    const AString expected =
+        header + "\n" + "<page title=\"Лиса\" id=\"200\" aliases=\"Пётр Смирнов, FoxRunner\">\n" +
+        "Соседка сверху, любит кошек.\n" + "Use #page_read to open this page in full.\n</page>\n" +
+        " You see last messages:\n<message message_id=\"1\">мяу</message>";
+    EXPECT_TRUE(content.startsWith(expected)) << content;
+    EXPECT_TRUE(content.contains("\nCurrent time:")) << content;
+}
+
+TEST_F(WorkerDiaryInjectionTest, ComposesSpoofWarningIntoTheMessage) {
+    setKnobs(0, 0.8f, 20, 500);
+    mApp->diary().pages().save(Pages::Page {
+      .title = "Лиса",
+      .aliases = AStringVector { "Пётр Смирнов", "FoxRunner" },
+      .properties = { Pages::Property { .key = "id", .value = "200" } },
+      .note = "Соседка сверху, любит кошек.",
+    });
+
+    // the conversation's name matches the page's alias, but the account behind it is someone else:
+    // no page injected, the warning rides with the composed message
+    const AString header =
+        "You switched to the chat \"Пётр Смирнов\" in Telegram. chat_id = 456, user_id = 456. Your own user_id = 111.";
+    processNotification(NotificationManager::Notification {
+      .message = " You see last messages:\n<message message_id=\"1\">привет</message>",
+      .pageReferences =
+          {
+            page_injection::PageById { 456 },
+            page_injection::PageByName { "Пётр Смирнов" },
+          },
+      .header = header,
+    });
+
+    ASSERT_EQ(mCaptured.size(), 1u);
+    const auto& content = capturedSession(0).last().content;
+    const AString expected =
+        header + "\n" +
+        "<spoof_warning>The title of this chat (\"Пётр Смирнов\") matches your page \"Лиса\", but that page " +
+        "belongs to id 200 while this chat's id is 456: it is a different account, not the one the page is " +
+        "about. Names are aliases; only ids are identity.</spoof_warning>\n" +
+        " You see last messages:\n<message message_id=\"1\">привет</message>";
+    EXPECT_TRUE(content.startsWith(expected)) << content;
+}
+
+// ---------------------------------------------------------------------------
+// A notification without header and references keeps its message verbatim
+// (apart from the "Current time" line the notification pipeline adds): the
+// pages are not even looked up.
+// ---------------------------------------------------------------------------
+TEST_F(WorkerDiaryInjectionTest, NotificationWithoutReferencesIsVerbatim) {
+    setKnobs(0, 0.8f, 20, 500);
+    mApp->diary().pages().save(Pages::Page {
+      .title = "Лиса",
+      .properties = { Pages::Property { .key = "id", .value = "200" } },
+      .note = "Соседка сверху, любит кошек.",
+    });
+
+    processNotification(NotificationManager::Notification { .message = "plain body" });
+
+    ASSERT_EQ(mCaptured.size(), 1u);
+    const auto& content = capturedSession(0).last().content;
+    EXPECT_TRUE(content.startsWith("plain body")) << content;
+    EXPECT_FALSE(content.contains("<page ")) << content;
+    EXPECT_FALSE(content.contains("spoof_warning")) << content;
 }
