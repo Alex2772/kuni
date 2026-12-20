@@ -11,6 +11,7 @@
 #include <range/v3/all.hpp>
 
 #include "config.h"
+#include "PageLifecycle.h"
 #include "tools/page_common.h"
 #include "util/context_dedup.h"
 
@@ -509,6 +510,26 @@ AFuture<AString> DiaryInjection::build(IOpenAIChat::Session recentMessages) {
     }
 
     const auto budget = maxEntries * (maxChars + INJECTION_CARD_FIXED_OVERHEAD);
+
+    // the age limit (misc.diary_injection_max_age_days, 0 = no limit) works like the cooldown rule: a
+    // filtered candidate is skipped, not a stop, so a younger lower-ranked entry can take its place (the
+    // overfetch already exists). An entry dated in the future passes; one whose date cannot be
+    // determined is left out. Page cards are unaffected.
+    constexpr std::int64_t SECONDS_PER_DAY = 86'400;
+    const auto maxAgeDays = std::int64_t(config().diaryInjectionMaxAgeDays);
+    const auto now =
+        std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+    const auto entryTooOld = [&](const Diary::EntryEx& entry) {
+        if (maxAgeDays == 0) {
+            return false;
+        }
+        const auto date = page_lifecycle::entryDateUnix(entry);
+        if (!date) {
+            return true;
+        }
+        return (now - *date) / SECONDS_PER_DAY > maxAgeDays;
+    };
+
     AString entryCards;
     std::size_t messageCardCount = 0;
     for (const auto& [entry, relatedness] : candidates) {
@@ -520,6 +541,9 @@ AFuture<AString> DiaryInjection::build(IOpenAIChat::Session recentMessages) {
             break;
         }
         if (cooldown > 0 && onCooldown.indexOf(entry->id).hasValue()) {
+            continue;
+        }
+        if (entryTooOld(*entry)) {
             continue;
         }
         if (entry->freeformBody.contains("｜")) {
@@ -561,6 +585,9 @@ AFuture<AString> DiaryInjection::build(IOpenAIChat::Session recentMessages) {
             }
             if (injectedNow.indexOf(entry->id).hasValue()) {
                 continue;   // the message probe already selected this entry
+            }
+            if (entryTooOld(*entry)) {
+                continue;
             }
             if (entry->freeformBody.contains("｜")) {
                 // U+FF5C fullwidth vertical bar is leaked tool-call markup: never inject it

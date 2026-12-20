@@ -294,6 +294,15 @@ static const std::unordered_map<AStringView, AStringView> CONFIG_COMMENTS = {
       "unit as diary_injection_min_relatedness.",
     },
     {
+      "misc.diary_injection_max_age_days",
+      "When not 0, an entry card of the mandatory diary injection (the message probe and the reasoning\n"
+      "probe; page cards are unaffected) is built only for an entry whose age is at most this many days.\n"
+      "The entry's date is the one its note name carries (the YYYY-MM-DD HH-MM-SS prefix, else the numeric\n"
+      "id as unix seconds); an entry dated in the future passes, an entry whose date cannot be determined\n"
+      "is left out. 0 (the default) means no limit. A filtered candidate is skipped, not a stop: a younger\n"
+      "lower-ranked entry can take its place.",
+    },
+    {
       "misc.page_injection_max_chars",
       "Budget (in characters) for the pages injected when a chat is opened: the page of the chat itself, the pages\n"
       "of up to 3 distinct senders (in groups), and pages matched by name. Each note is truncated to the remaining\n"

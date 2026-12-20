@@ -55,7 +55,8 @@ bounded by `misc.diary_injection_name_chars`) — the trigger that measurably he
 attribute (a sender name) or inside a `<system_reminder>` never triggers. `misc.diary_injection_reasoning` embeds the
 previous turn's own reasoning (the first assistant message with a reasoning between the previous user message and the
 incoming one) and adds at most one entry card before the message-probe cards; the reasoning never mixes into the
-message probe's query.
+message probe's query. `misc.diary_injection_max_age_days` (0, the default, meaning no limit) caps how old an injected
+entry card may be — the message probe's and the reasoning probe's; the page cards are unaffected.
 
 Kuni requires some RLHF to adopt for its human collaborators. Just chat with it, and it will learn what is acceptable
 and what is not.

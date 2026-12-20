@@ -43,7 +43,9 @@
  * is true when any trigger is on and the diary is not empty; when it is false, build() returns an
  * empty string without touching the embedding
  * endpoint. With max_entries = 0 and the name trigger on, only page cards are built and no
- * message-embedding request is made. Usage counters and the diary cache are left untouched.
+ * message-embedding request is made. misc.diary_injection_max_age_days (0, the default, meaning no
+ * limit) caps how old an entry card may be - the entry cards of both probes; the page cards are
+ * unaffected. Usage counters and the diary cache are left untouched.
  *
  * One instance owns one cooldown ring (misc.diary_injection_cooldown): the same entry - or page,
  * keyed so a page cannot collide with an entry id - is not injected again within this many

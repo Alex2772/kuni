@@ -176,6 +176,10 @@ protected:
         cfg.diaryInjectionReasoningMinRelatedness = minRelatedness;
     }
 
+    static void setAgeKnob(std::size_t maxAgeDays) {
+        const_cast<Config&>(config()).diaryInjectionMaxAgeDays = maxAgeDays;
+    }
+
     void saveKnobs() {
         const auto& cfg = config();
         mSavedMaxEntries = cfg.diaryInjectionMaxEntries;
@@ -186,6 +190,7 @@ protected:
         mSavedNameChars = cfg.diaryInjectionNameChars;
         mSavedReasoning = cfg.diaryInjectionReasoning;
         mSavedReasoningMinRelatedness = cfg.diaryInjectionReasoningMinRelatedness;
+        mSavedMaxAgeDays = cfg.diaryInjectionMaxAgeDays;
         mSavedRemindUseAsk = cfg.remindUseAsk;
         // the <system_reminder> appends would sit between the cards and the user's text: off, so
         // the tests below can assert the message contents byte-for-byte
@@ -202,6 +207,7 @@ protected:
         cfg.diaryInjectionNameChars = mSavedNameChars;
         cfg.diaryInjectionReasoning = mSavedReasoning;
         cfg.diaryInjectionReasoningMinRelatedness = mSavedReasoningMinRelatedness;
+        cfg.diaryInjectionMaxAgeDays = mSavedMaxAgeDays;
         cfg.remindUseAsk = mSavedRemindUseAsk;
     }
 
@@ -262,6 +268,7 @@ protected:
     size_t mSavedNameChars = 0;
     bool mSavedReasoning = false;
     float mSavedReasoningMinRelatedness = 0;
+    size_t mSavedMaxAgeDays = 0;
     bool mSavedRemindUseAsk = false;
 };
 
@@ -1110,4 +1117,70 @@ TEST_F(WorkerDiaryInjectionTest, ReasoningCardEndToEnd) {
     EXPECT_TRUE(content.contains(ID_A));
     ASSERT_EQ(embedded.size(), 3u);   // turn 1 message probe, turn 2 message probe, turn 2 reasoning probe
     EXPECT_EQ(embedded[2], reasoningText);
+}
+
+// ---------------------------------------------------------------------------
+// The age limit (misc.diary_injection_max_age_days): an old entry is skipped and
+// a recent one is injected in its place; an entry dated in the future passes; an
+// entry whose date cannot be determined is left out.
+// ---------------------------------------------------------------------------
+TEST_F(WorkerDiaryInjectionTest, AgeLimitSkipsOldEntryInjectsRecent) {
+    setKnobs(2, 0.8f, 20, 500);
+    setAgeKnob(30);
+    // the old entry: the id is unix seconds of a long past day, the note name carries its date
+    saveEntry(ID_A, "Canteen salad story\nWe were laughing about the salad incident the whole day.", { 1.0, 0.0, 0.0 });
+    // the recent entry: its id is the current unix time, so its note name dates it to now
+    const auto recentId = AString::number(
+        std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count());
+    saveEntry(recentId, "Wrecking ball memory\nA wrecking ball ruined our old canteen last spring.", { 1.0, 0.0, 0.0 });
+    // an entry whose date cannot be determined (no timestamp in the name, the id is no unix time)
+    saveEntry("undated note", "Completely different topic about trains.", { 1.0, 0.0, 0.0 });
+
+    processNotification("msg1");
+
+    ASSERT_EQ(mCaptured.size(), 1u);
+    const auto& content = capturedSession(0).last().content;
+    EXPECT_EQ(occurrences(content, "<diary_entry id="), 1u);
+    EXPECT_TRUE(content.contains(recentId));
+    EXPECT_FALSE(content.contains(ID_A));
+    EXPECT_FALSE(content.contains("Completely different topic"));
+}
+
+TEST_F(WorkerDiaryInjectionTest, AgeLimitFutureDatedEntryPasses) {
+    setKnobs(2, 0.8f, 20, 500);
+    setAgeKnob(30);
+    saveEntry(ID_A, "Canteen salad story\nWe were laughing about the salad incident the whole day.", { 1.0, 0.0, 0.0 });
+    // dated two days into the future: the age is negative, it passes
+    const auto futureId = AString::number(
+        std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count() + 2 * 86'400);
+    saveEntry(futureId, "Wrecking ball memory\nA wrecking ball ruined our old canteen last spring.", { 1.0, 0.0, 0.0 });
+
+    processNotification("msg1");
+
+    ASSERT_EQ(mCaptured.size(), 1u);
+    const auto& content = capturedSession(0).last().content;
+    EXPECT_EQ(occurrences(content, "<diary_entry id="), 1u);
+    EXPECT_TRUE(content.contains(futureId));
+    EXPECT_FALSE(content.contains(ID_A));
+}
+
+// ---------------------------------------------------------------------------
+// With the knob at 0 (the default) there is no age limit: both entries are
+// injected as before.
+// ---------------------------------------------------------------------------
+TEST_F(WorkerDiaryInjectionTest, AgeLimitZeroInjectsBothAsBefore) {
+    setKnobs(2, 0.8f, 20, 500);
+    setAgeKnob(0);
+    saveEntry(ID_A, "Canteen salad story\nWe were laughing about the salad incident the whole day.", { 1.0, 0.0, 0.0 });
+    const auto recentId = AString::number(
+        std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count());
+    saveEntry(recentId, "Wrecking ball memory\nA wrecking ball ruined our old canteen last spring.", { 1.0, 0.0, 0.0 });
+
+    processNotification("msg1");
+
+    ASSERT_EQ(mCaptured.size(), 1u);
+    const auto& content = capturedSession(0).last().content;
+    EXPECT_EQ(occurrences(content, "<diary_entry id="), 2u);
+    EXPECT_TRUE(content.contains(ID_A));
+    EXPECT_TRUE(content.contains(recentId));
 }
