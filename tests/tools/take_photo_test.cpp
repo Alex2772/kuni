@@ -42,8 +42,8 @@ TEST(TakePhotoTest, MissingPhotoDescThrows) {
         util::await_synchronously(tool.handler({
             .tools = tools,
             .args = AJson::Object{},  // empty args, no "photo_desc"
-            .temporaryContext = {},
-            .allToolCalls = {},
+            .temporaryContext = emptySession(),
+            .allToolCalls = noToolCalls(),
         })),
         AException
     );
@@ -66,8 +66,8 @@ TEST(TakePhotoTest, PhotoDescNotStringThrows) {
         util::await_synchronously(tool.handler({
             .tools = tools,
             .args = AJson::Object{{"photo_desc", 123}},
-            .temporaryContext = {},
-            .allToolCalls = {},
+            .temporaryContext = emptySession(),
+            .allToolCalls = noToolCalls(),
         })),
         AException
     );
@@ -80,8 +80,8 @@ TEST(TakePhotoIntegrationTest, Basic) {
     auto result = util::await_synchronously(tool.handler({
             .tools = tools,
             .args = AJson::Object{{"photo_desc", "Kuni makes a selfie"}},
-            .temporaryContext = {},
-            .allToolCalls = {},
+            .temporaryContext = emptySession(),
+            .allToolCalls = noToolCalls(),
         }));
     ASSERT_FALSE(result.empty());
 }

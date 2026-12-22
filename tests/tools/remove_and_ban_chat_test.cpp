@@ -45,8 +45,8 @@ TEST(RemoveAndBanChatTest, PapikChatIdReturnsFailed) {
     auto result = util::await_synchronously(tool.handler({
         .tools = tools,
         .args = AJson::Object{{"chat_id", config().papikChatId}},
-        .temporaryContext = {},
-        .allToolCalls = {},
+        .temporaryContext = emptySession(),
+        .allToolCalls = noToolCalls(),
     }));
 
     EXPECT_EQ(result, "Failed");
@@ -87,8 +87,8 @@ TEST(RemoveAndBanChatTest, BasicGroupCallsLeaveChat) {
     auto result = util::await_synchronously(tool.handler({
         .tools = tools,
         .args = AJson::Object{{"chat_id", CHAT_ID}},
-        .temporaryContext = {},
-        .allToolCalls = {},
+        .temporaryContext = emptySession(),
+        .allToolCalls = noToolCalls(),
     }));
 
     EXPECT_THAT(result, testing::HasSubstr("left chat"));
@@ -127,8 +127,8 @@ TEST(RemoveAndBanChatTest, SupergroupCallsLeaveChat) {
     auto result = util::await_synchronously(tool.handler({
         .tools = tools,
         .args = AJson::Object{{"chat_id", CHAT_ID}},
-        .temporaryContext = {},
-        .allToolCalls = {},
+        .temporaryContext = emptySession(),
+        .allToolCalls = noToolCalls(),
     }));
 
     EXPECT_THAT(result, testing::HasSubstr("left chat"));
@@ -149,8 +149,8 @@ TEST(RemoveAndBanChatTest, MissingChatIdThrows) {
         util::await_synchronously(tool.handler({
             .tools = tools,
             .args = AJson::Object{},  // empty args, no "chat_id"
-            .temporaryContext = {},
-            .allToolCalls = {},
+            .temporaryContext = emptySession(),
+            .allToolCalls = noToolCalls(),
         })),
         AException
     );
@@ -209,8 +209,8 @@ TEST(RemoveAndBanChatTest, PrivateChatBlocksNonDestructively) {
     auto result = util::await_synchronously(tool.handler({
         .tools = tools,
         .args = AJson::Object{{"chat_id", USER_ID}},
-        .temporaryContext = {},
-        .allToolCalls = {},
+        .temporaryContext = emptySession(),
+        .allToolCalls = noToolCalls(),
     }));
 
     EXPECT_THAT(result, testing::HasSubstr("@vasyan"));
@@ -253,8 +253,8 @@ TEST(RemoveAndBanChatTest, UnbanPrivateChat) {
     auto result = util::await_synchronously(tool.handler({
         .tools = tools,
         .args = AJson::Object{{"chat_id", USER_ID}},
-        .temporaryContext = {},
-        .allToolCalls = {},
+        .temporaryContext = emptySession(),
+        .allToolCalls = noToolCalls(),
     }));
 
     EXPECT_TRUE(unblocked);

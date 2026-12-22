@@ -18,8 +18,8 @@ TEST(SearchPhotoInGalleryIntegrationTest, BasicTest) {
         auto response = co_await tools::searchPhotoInGallery(openAI, {}).handler(OpenAITools::Ctx {
           .tools = tools,
           .args = AJson::Object { { "photo_desc", "Close-up portrait of anime girl with cat ears against starry background." } },
-          .temporaryContext = {},
-          .allToolCalls = {},
+          .temporaryContext = emptySession(),
+          .allToolCalls = noToolCalls(),
         });
         ALogger::info(LOG_TAG) << "Response: " << response;
         EXPECT_FALSE(response.empty());

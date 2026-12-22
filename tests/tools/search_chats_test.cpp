@@ -45,8 +45,8 @@ TEST(SearchChatsTest, MissingQueryThrows) {
         util::await_synchronously(tool.handler({
             .tools = tools,
             .args = AJson::Object{},  // empty args, no "query"
-            .temporaryContext = {},
-            .allToolCalls = {},
+            .temporaryContext = emptySession(),
+            .allToolCalls = noToolCalls(),
         })),
         AException
     );
@@ -83,8 +83,8 @@ TEST(SearchChatsTest, NoResults) {
     auto result = util::await_synchronously(tool.handler({
         .tools = tools,
         .args = AJson::Object{{"query", "nonexistent_chat"}},
-        .temporaryContext = {},
-        .allToolCalls = {},
+        .temporaryContext = emptySession(),
+        .allToolCalls = noToolCalls(),
     }));
 
     EXPECT_TRUE(result.contains("No chats found")) << "result = " << result;
@@ -135,8 +135,8 @@ TEST(SearchChatsTest, WithResults) {
     auto result = util::await_synchronously(tool.handler({
         .tools = tools,
         .args = AJson::Object{{"query", "test_chat"}},
-        .temporaryContext = {},
-        .allToolCalls = {},
+        .temporaryContext = emptySession(),
+        .allToolCalls = noToolCalls(),
     }));
 
     EXPECT_TRUE(result.contains("Found Chat")) << "result = " << result;
@@ -178,8 +178,8 @@ TEST(SearchChatsTest, AtPrefixStripped) {
     auto result = util::await_synchronously(tool.handler({
         .tools = tools,
         .args = AJson::Object{{"query", "@username"}},
-        .temporaryContext = {},
-        .allToolCalls = {},
+        .temporaryContext = emptySession(),
+        .allToolCalls = noToolCalls(),
     }));
 
     EXPECT_TRUE(result.contains("No chats found")) << "result = " << result;

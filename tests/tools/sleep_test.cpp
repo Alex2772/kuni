@@ -98,8 +98,8 @@ OpenAITools::Ctx ctxFor(OpenAITools& tools) {
     return OpenAITools::Ctx {
       .tools = tools,
       .args = {},
-      .temporaryContext = {},
-      .allToolCalls = {},
+      .temporaryContext = emptySession(),
+      .allToolCalls = noToolCalls(),
     };
 }
 

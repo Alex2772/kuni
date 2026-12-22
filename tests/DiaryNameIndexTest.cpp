@@ -54,8 +54,8 @@ OpenAITools::Ctx ctxFor(OpenAITools& tools, AJson args) {
     return OpenAITools::Ctx {
       .tools = tools,
       .args = std::move(args),
-      .temporaryContext = {},
-      .allToolCalls = {},
+      .temporaryContext = emptySession(),
+      .allToolCalls = noToolCalls(),
     };
 }
 

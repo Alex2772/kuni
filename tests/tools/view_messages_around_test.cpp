@@ -61,8 +61,8 @@ TEST(ViewMessagesAroundTest, LockdownBlocksInaccessibleChat) {
     auto result = util::await_synchronously(tool.handler({
         .tools = tools,
         .args = AJson::Object{{"chat_id", config().papikChatId + 1}, {"message_id", 1}},
-        .temporaryContext = {},
-        .allToolCalls = {},
+        .temporaryContext = emptySession(),
+        .allToolCalls = noToolCalls(),
     }));
 
     EXPECT_TRUE(result.contains("not accessible")) << "result = " << result;
@@ -90,8 +90,8 @@ TEST(ViewMessagesAroundTest, MessageNotFound) {
     auto result = util::await_synchronously(tool.handler({
         .tools = tools,
         .args = AJson::Object{{"chat_id", chatId}, {"message_id", 42}},
-        .temporaryContext = {},
-        .allToolCalls = {},
+        .temporaryContext = emptySession(),
+        .allToolCalls = noToolCalls(),
     }));
 
     EXPECT_TRUE(result.contains("not found")) << "result = " << result;
@@ -142,8 +142,8 @@ TEST(ViewMessagesAroundTest, ReturnsSurroundingMessages) {
     auto result = util::await_synchronously(tool.handler({
         .tools = tools,
         .args = AJson::Object{{"chat_id", chatId}, {"message_id", targetId}, {"before", 1}, {"after", 1}},
-        .temporaryContext = {},
-        .allToolCalls = {},
+        .temporaryContext = emptySession(),
+        .allToolCalls = noToolCalls(),
     }));
 
     EXPECT_TRUE(result.contains("before")) << "result = " << result;

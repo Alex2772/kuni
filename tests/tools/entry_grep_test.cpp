@@ -51,8 +51,8 @@ OpenAITools::Ctx ctxFor(OpenAITools& tools, AJson args) {
     return OpenAITools::Ctx {
       .tools = tools,
       .args = std::move(args),
-      .temporaryContext = {},
-      .allToolCalls = {},
+      .temporaryContext = emptySession(),
+      .allToolCalls = noToolCalls(),
     };
 }
 
@@ -1872,7 +1872,7 @@ namespace {
           .tools = tools,
           .args = std::move(args),
           .temporaryContext = context,
-          .allToolCalls = {},
+          .allToolCalls = noToolCalls(),
         };
     }
 

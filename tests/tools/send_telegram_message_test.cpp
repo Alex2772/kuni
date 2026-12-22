@@ -130,8 +130,8 @@ TEST(SendTelegramMessageTest, SuccessSimpleText) {
     auto result = util::await_synchronously(tool.handler({
         .tools = tools,
         .args = AJson::Object{{"text", "Hello!"}},
-        .temporaryContext = {},
-        .allToolCalls = {},
+        .temporaryContext = emptySession(),
+        .allToolCalls = noToolCalls(),
     }));
 
     EXPECT_TRUE(result.contains("sent successfully")) << "result = " << result;
@@ -164,8 +164,8 @@ TEST(SendTelegramMessageTest, WrongChatId) {
     auto result = util::await_synchronously(tool.handler({
         .tools = tools,
         .args = AJson::Object{{"text", "Hello!"}, {"chat_id", 99999}},
-        .temporaryContext = {},
-        .allToolCalls = {},
+        .temporaryContext = emptySession(),
+        .allToolCalls = noToolCalls(),
     }));
 
     EXPECT_TRUE(result.contains("Error")) << "result = " << result;
@@ -200,8 +200,8 @@ TEST(SendTelegramMessageTest, MissingAllContent) {
     auto result = util::await_synchronously(tool.handler({
         .tools = tools,
         .args = AJson::Object{},  // empty args
-        .temporaryContext = {},
-        .allToolCalls = {},
+        .temporaryContext = emptySession(),
+        .allToolCalls = noToolCalls(),
     }));
 
     EXPECT_TRUE(result.contains("Error")) << "result = " << result;
@@ -240,8 +240,8 @@ TEST(SendTelegramMessageTest, BothPhotoAndAudioError) {
             {"photo_filename", "photo.jpg"},
             {"audio_filename", "audio.ogg"},
         },
-        .temporaryContext = {},
-        .allToolCalls = {},
+        .temporaryContext = emptySession(),
+        .allToolCalls = noToolCalls(),
     }));
 
     EXPECT_TRUE(result.contains("Error")) << "result = " << result;
@@ -283,8 +283,8 @@ TEST(SendTelegramMessageTest, ReplyToMessageFromAnotherChatReturnsError) {
             {"text", "Hello!"},
             {"reply_to_message_id", 42},
         },
-        .temporaryContext = {},
-        .allToolCalls = {},
+        .temporaryContext = emptySession(),
+        .allToolCalls = noToolCalls(),
     }));
 
     EXPECT_TRUE(result.contains("another chat")) << "result = " << result;
@@ -322,8 +322,8 @@ TEST(SendTelegramMessageTest, ReplyToExistingMessage) {
             {"text", "Hello!"},
             {"reply_to_message_id", 42},
         },
-        .temporaryContext = {},
-        .allToolCalls = {},
+        .temporaryContext = emptySession(),
+        .allToolCalls = noToolCalls(),
     }));
 
     EXPECT_TRUE(result.contains("sent successfully")) << "result = " << result;
@@ -359,8 +359,8 @@ TEST(SendTelegramMessageTest, TooManyMessagesInRowThrows) {
             auto result = util::await_synchronously(tool.handler({
                 .tools = tools,
                 .args = AJson::Object{{"text", "msg{}"_format(i)}},
-                .temporaryContext = {},
-                .allToolCalls = {},
+                .temporaryContext = emptySession(),
+                .allToolCalls = noToolCalls(),
             }));
             EXPECT_TRUE(result.contains("sent successfully")) << "at iteration " << i << ": " << result;
         }
@@ -398,8 +398,8 @@ TEST(SendTelegramMessageTest, MultiLineMessageGetsSplit) {
     auto result = util::await_synchronously(tool.handler({
         .tools = tools,
         .args = AJson::Object{{"text", "line1\nline2\nline3"}},
-        .temporaryContext = {},
-        .allToolCalls = {},
+        .temporaryContext = emptySession(),
+        .allToolCalls = noToolCalls(),
     }));
 
     EXPECT_TRUE(result.contains("sent successfully")) << "result = " << result;
@@ -435,8 +435,8 @@ TEST(SendTelegramMessageTest, InvalidPhotoFilenameSlash) {
                 {"text", "hello"},
                 {"photo_filename", "subdir/photo.jpg"},
             },
-            .temporaryContext = {},
-            .allToolCalls = {},
+            .temporaryContext = emptySession(),
+            .allToolCalls = noToolCalls(),
         })),
         AException
     );
@@ -472,8 +472,8 @@ TEST(SendTelegramMessageTest, InvalidPhotoFilenameDotDot) {
                 {"text", "hello"},
                 {"photo_filename", "../photo.jpg"},
             },
-            .temporaryContext = {},
-            .allToolCalls = {},
+            .temporaryContext = emptySession(),
+            .allToolCalls = noToolCalls(),
         })),
         AException
     );
@@ -508,8 +508,8 @@ TEST(SendTelegramMessageTest, InvalidAudioFilenameSlash) {
             .args = AJson::Object{
                 {"audio_filename", "subdir/audio.ogg"},
             },
-            .temporaryContext = {},
-            .allToolCalls = {},
+            .temporaryContext = emptySession(),
+            .allToolCalls = noToolCalls(),
         })),
         AException
     );
@@ -543,8 +543,8 @@ TEST(SendTelegramMessageTest, InvalidAudioFilenameDotDot) {
             .args = AJson::Object{
                 {"audio_filename", "../audio.ogg"},
             },
-            .temporaryContext = {},
-            .allToolCalls = {},
+            .temporaryContext = emptySession(),
+            .allToolCalls = noToolCalls(),
         })),
         AException
     );
@@ -589,8 +589,8 @@ TEST(SendTelegramMessageTest, RepeatDetectionThrows) {
         util::await_synchronously(tool.handler({
             .tools = tools,
             .args = AJson::Object{{"text", "Hello there!"}},
-            .temporaryContext = {},
-            .allToolCalls = {},
+            .temporaryContext = emptySession(),
+            .allToolCalls = noToolCalls(),
         })),
         AException
     );
@@ -623,8 +623,8 @@ TEST(SendTelegramMessageTest, FirstMessageEncouragesFollowUp) {
     auto result = util::await_synchronously(tool.handler({
         .tools = tools,
         .args = AJson::Object{{"text", "Hi!"}},
-        .temporaryContext = {},
-        .allToolCalls = {},
+        .temporaryContext = emptySession(),
+        .allToolCalls = noToolCalls(),
     }));
 
     EXPECT_TRUE(result.contains("follow-up")) << "result = " << result;
