@@ -26,12 +26,12 @@
   X(float, diaryInjectionMinRelatedness, 0.7f, "misc.diary_injection_min_relatedness") \
   X(size_t, diaryInjectionCooldown, 20, "misc.diary_injection_cooldown") \
   X(size_t, diaryInjectionMaxChars, 500, "misc.diary_injection_max_chars") \
-  X(bool, diaryInjectionNames, false, "misc.diary_injection_names") \
+  X(bool, diaryInjectionNames, true, "misc.diary_injection_names") \
   X(size_t, diaryInjectionNameChars, 300, "misc.diary_injection_name_chars") \
   X(bool, diaryInjectionReasoning, false, "misc.diary_injection_reasoning") \
   X(float, diaryInjectionReasoningMinRelatedness, 0.75f, "misc.diary_injection_reasoning_min_relatedness") \
   X(size_t, diaryInjectionMaxAgeDays, 0, "misc.diary_injection_max_age_days") \
-  X(bool, diaryInjectionShortAliases, false, "misc.diary_injection_short_aliases") \
+  X(bool, diaryInjectionShortAliases, true, "misc.diary_injection_short_aliases") \
   X(size_t, diaryInjectionShortAliasTopK, 10, "misc.diary_injection_short_alias_top_k") \
   X(int, pageInjectionMaxChars, 2000, "misc.page_injection_max_chars") \
   X(bool, linkifyPageAliases, false, "misc.linkify_page_aliases") \
@@ -40,8 +40,8 @@
   X(float, diaryLexicalWeight, 0.5f, "misc.diary_lexical_weight") \
   X(int, grepColinesCap, 0, "misc.grep_colines_cap") \
   X(bool, grepTruncationHint, false, "misc.grep_truncation_hint") \
-  X(bool, toolsDedup, false, "misc.tools_dedup") \
-  X(bool, searchInflection, false, "misc.search_inflection") \
+  X(bool, toolsDedup, true, "misc.tools_dedup") \
+  X(bool, searchInflection, true, "misc.search_inflection") \
   X(int, searchCardLines, 3, "misc.search_card_lines") \
   X(int, searchCardChars, 400, "misc.search_card_chars") \
   X(int, searchPageHeadChars, 0, "misc.search_page_head_chars") \

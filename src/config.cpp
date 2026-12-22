@@ -266,13 +266,13 @@ static const std::unordered_map<AStringView, AStringView> CONFIG_COMMENTS = {
     },
     {
       "misc.diary_injection_names",
-      "When on, a page whose title or alias the incoming message names - whole words, case-insensitively,\n"
-      "Cyrillic included - is injected as a compact <diary_page> card (the beginning of the note and a\n"
-      "page_read pointer), at most two pages, in order of first occurrence, before the diary entry cards.\n"
-      "Off by default. The card is not a <page> block, so it never counts as an already opened page. A\n"
-      "name standing in a tag attribute (a sender name) or inside a <system_reminder> block never\n"
-      "triggers. With diary_injection_max_entries = 0 (the default) only page cards are built and no\n"
-      "embedding request is made.",
+      "When on (the default), a page whose title or alias the incoming message names - whole words,\n"
+      "case-insensitively, Cyrillic included - is injected as a compact <diary_page> card (the beginning of\n"
+      "the note and a page_read pointer), at most two pages, in order of first occurrence, before the diary\n"
+      "entry cards. Set it to false to turn the trigger off. The card is not a <page> block, so it never\n"
+      "counts as an already opened page. A name standing in a tag attribute (a sender name) or inside a\n"
+      "<system_reminder> block never triggers. With diary_injection_max_entries = 0 (the default) only page\n"
+      "cards are built and no embedding request is made.",
     },
     {
       "misc.diary_injection_name_chars",
@@ -307,16 +307,19 @@ static const std::unordered_map<AStringView, AStringView> CONFIG_COMMENTS = {
     },
     {
       "misc.diary_injection_short_aliases",
-      "When on, a page whose title or alias of 3-4 characters (codepoints) the incoming message names - whole\n"
-      "words, case-insensitively, Cyrillic included - is injected as a <diary_page> card too, but only when the\n"
-      "page also ranks inside the diary_injection_short_alias_top_k closest pages to the message by the embedding\n"
-      "similarity. A short ordinary word matched alone is wrong about 40% of the time (measured on 300 real\n"
-      "turns: 12 of 31 alias turns read the word in its ordinary meaning); the ranking gate is what separates a\n"
-      "nickname reading from an ordinary-word one. Names shorter than 3 characters never match. Off by default:\n"
-      "with the flag off no embedding request is made and no page vector is written. The ranking needs the\n"
-      "vector of every page of the vault (stored in the embedding sidecar, invalidated when the page is edited);\n"
-      "a turn never waits for the whole set: while the page vectors are warming up in the background, the\n"
-      "confirmation is skipped for the turn.",
+      "When on (the default), a page whose title or alias of 3-4 characters (codepoints) the incoming message\n"
+      "names - whole words, case-insensitively, Cyrillic included - is injected as a <diary_page> card too,\n"
+      "but only when the page also ranks inside the diary_injection_short_alias_top_k closest pages to the\n"
+      "message by the embedding similarity. A short ordinary word matched alone is wrong about 40% of the\n"
+      "time (measured on 300 real turns: 12 of 31 alias turns read the word in its ordinary meaning); the\n"
+      "ranking gate is what separates a nickname reading from an ordinary-word one, and with the gate the\n"
+      "measured precision was 1.00 at k = 10 (17 of 17 pairs) and the recall 36% of the genuine nickname\n"
+      "mentions. Names shorter than 3 characters never match. It costs one embedding request on about 10% of\n"
+      "the turns (the turns that carry a short name) and a one-time background warm-up of the page vectors.\n"
+      "With the flag off no embedding request is made and no page vector is written (byte-identical\n"
+      "behaviour). The ranking needs the vector of every page of the vault (stored in the embedding sidecar,\n"
+      "invalidated when the page is edited); a turn never waits for the whole set: while the page vectors are\n"
+      "warming up in the background, the confirmation is skipped for the turn.",
     },
     {
       "misc.diary_injection_short_alias_top_k",
@@ -368,21 +371,25 @@ static const std::unordered_map<AStringView, AStringView> CONFIG_COMMENTS = {
     },
     {
       "misc.tools_dedup",
-      "When true, the diary tools do not repeat what the conversation context already holds: a reader\n"
-      "(entry_read, page_read, digest_read) called for a note whose complete content an earlier read already\n"
-      "put into the context answers with a one-line reference instead of the content, an identical repeat of a\n"
-      "marked tool call (the diary readers and searches) is answered by a stub naming the tool, and a hit card\n"
-      "of an already opened note in entry_grep or entry_search shrinks to its heading and one reference line\n"
-      "(the dated index is untouched). Off by default: every tool output stays byte-identical to the ungated one.",
+      "When on (the default), the diary tools do not repeat what the conversation context already holds: a\n"
+      "reader (entry_read, page_read, digest_read) called for a note whose complete content an earlier read\n"
+      "already put into the context answers with a one-line reference instead of the content, an identical\n"
+      "repeat of a marked tool call (the diary readers and searches) is answered by a stub naming the tool,\n"
+      "and a hit card of an already opened note in entry_grep or entry_search shrinks to its heading and one\n"
+      "reference line (the dated index is untouched) - hundreds of tokens saved a turn. Set it to false and\n"
+      "every tool output stays byte-identical to the ungated one.",
     },
     {
       "misc.search_inflection",
-      "Exact-text search matches a term as it is spelled. True also matches inflected forms in entry_grep and\n"
-      "in the passages of entry_search: a letters-only term of at least 5 codepoints (in any script) also\n"
-      "matches its stems - the term without its last 1 or 2 codepoints, at least 4 remaining - as the\n"
-      "beginning of a longer word (\"картотека\" finds \"картотеку\"). Terms shorter than 5 codepoints and terms\n"
-      "carrying a digit or a separator never get stems; the exact spelling keeps matching either way. With\n"
-      "the flag on, the lexical boost of Diary::query matches the inflected forms of the query's words too.",
+      "Exact-text search matches a term as it is spelled and (on by default) also its inflected forms in\n"
+      "entry_grep and in the passages of entry_search: a letters-only term of at least 5 codepoints (in any\n"
+      "script) also matches its stems - the term without its last 1 or 2 codepoints, at least 4 remaining -\n"
+      "as the beginning of a longer word (\"картотека\" finds \"картотеку\"). Terms shorter than 5 codepoints and\n"
+      "terms carrying a digit or a separator never get stems; the exact spelling keeps matching either way.\n"
+      "The lexical boost of Diary::query matches the inflected forms of the query's words too. Measured: with\n"
+      "the inflection the four carriers of a reference fact sit at ranks 1, 2, 9 and 16 of the search results\n"
+      "where one of them was first; it costs about 0.1 s per call. Set it to false to match the exact spelling\n"
+      "only.",
     },
     {
       "misc.search_card_lines",

@@ -335,11 +335,13 @@ protected:
 };
 
 // ---------------------------------------------------------------------------
-// With diaryInjectionMaxEntries = 0 the injection is really off: no embedding
-// request, context untouched.
+// With every trigger off (maxEntries = 0 and both page triggers off) the
+// injection is really off: no embedding request, context untouched.
 // ---------------------------------------------------------------------------
 TEST_F(WorkerDiaryInjectionTest, DisabledWhenMaxEntriesIsZero) {
     setKnobs(0, 0.8f, 20, 500);
+    setNameKnobs(false, 300);   // off by default no more: the OFF behaviour is asserted explicitly
+    setShortAliasKnobs(false, 10);
     saveEntry(ID_A, "Canteen salad story\nWe were laughing about the salad incident the whole day.", { 1.0, 0.0, 0.0 });
 
     EXPECT_CALL(*mOpenAI, embedding(testing::_, testing::_)).Times(0);
@@ -932,11 +934,14 @@ TEST_F(WorkerDiaryInjectionTest, FullwidthVerticalBarPageIsNotInjected) {
 }
 
 // ---------------------------------------------------------------------------
-// With the name trigger off (the default) a message naming a page injects no
-// page card; the usual embedding probe still works.
+// With the name trigger off (set explicitly: on by default since 22 Dec 2026)
+// a message naming a page injects no page card; the usual embedding probe
+// still works.
 // ---------------------------------------------------------------------------
-TEST_F(WorkerDiaryInjectionTest, PageTriggerOffByDefault) {
+TEST_F(WorkerDiaryInjectionTest, PageTriggerOffInjectsNoPageCards) {
     setKnobs(1, 0.8f, 20, 500);
+    setNameKnobs(false, 300);
+    setShortAliasKnobs(false, 10);
     saveEntry(ID_A, "Canteen salad story\nWe were laughing about the salad incident the whole day.", { 1.0, 0.0, 0.0 });
     savePage("Лиса Хитрюга", {}, "Соседка сверху.");
 
@@ -1332,6 +1337,12 @@ TEST_F(WorkerDiaryInjectionTest, AgeLimitZeroInjectsBothAsBefore) {
 // ---------------------------------------------------------------------------
 TEST_F(WorkerDiaryInjectionTest, ComposesHeaderAndPagesIntoTheMessage) {
     setKnobs(0, 0.8f, 20, 500);
+    // the fixture entry makes the injection run at all (enabled() needs a non-empty diary); the entry probe
+    // is off, so the entry is never carded
+    saveEntry(ID_A, "Canteen salad story\nWe were laughing about the salad incident the whole day.", {});
+    // the names trigger at its production default (on): the chat-open header names the page, and the turn
+    // still carries the composed content only - the page rides in the message as a <page> block (the block
+    // guard keeps the names trigger out) and the short-alias gate is skipped while the vectors warm up
     mApp->diary().pages().save(Pages::Page {
       .title = "Лиса",
       .aliases = AStringVector { "Пётр Смирнов", "FoxRunner" },
@@ -1364,6 +1375,14 @@ TEST_F(WorkerDiaryInjectionTest, ComposesHeaderAndPagesIntoTheMessage) {
 
 TEST_F(WorkerDiaryInjectionTest, ComposesSpoofWarningIntoTheMessage) {
     setKnobs(0, 0.8f, 20, 500);
+    // the fixture entry makes the injection run at all (enabled() needs a non-empty diary); the entry probe
+    // is off, so the entry is never carded
+    saveEntry(ID_A, "Canteen salad story\nWe were laughing about the salad incident the whole day.", {});
+    // the names trigger at its production default (on): the chat-open header names the page's alias in
+    // plain text, so the anti-spoofing mechanism and the trigger act on their own levels - the chat-open
+    // injection puts no <page> block into the message (ids differ), the warning rides with the composed
+    // message, and the trigger cards the page
+    setNameKnobs(true, 300);
     mApp->diary().pages().save(Pages::Page {
       .title = "Лиса",
       .aliases = AStringVector { "Пётр Смирнов", "FoxRunner" },
@@ -1372,7 +1391,7 @@ TEST_F(WorkerDiaryInjectionTest, ComposesSpoofWarningIntoTheMessage) {
     });
 
     // the conversation's name matches the page's alias, but the account behind it is someone else:
-    // no page injected, the warning rides with the composed message
+    // no page block injected, the warning rides with the composed message
     const AString header =
         "You switched to the chat \"Пётр Смирнов\" in Telegram. chat_id = 456, user_id = 456. Your own user_id = 111.";
     processNotification(NotificationManager::Notification {
@@ -1393,7 +1412,11 @@ TEST_F(WorkerDiaryInjectionTest, ComposesSpoofWarningIntoTheMessage) {
         "belongs to id 200 while this chat's id is 456: it is a different account, not the one the page is " +
         "about. Names are aliases; only ids are identity.</spoof_warning>\n" +
         " You see last messages:\n<message message_id=\"1\">привет</message>";
-    EXPECT_TRUE(content.startsWith(expected)) << content;
+    // the trigger's card sits in front of the composed content: contains, not startsWith
+    EXPECT_TRUE(content.contains(expected)) << content;
+    // the chat-open injection put no page block into the message; the names trigger carded the named page
+    EXPECT_EQ(occurrences(content, "<page "), 0u) << content;
+    EXPECT_EQ(occurrences(content, "<diary_page title=\"Лиса\">"), 1u) << content;
 }
 
 // ---------------------------------------------------------------------------
@@ -1403,6 +1426,11 @@ TEST_F(WorkerDiaryInjectionTest, ComposesSpoofWarningIntoTheMessage) {
 // ---------------------------------------------------------------------------
 TEST_F(WorkerDiaryInjectionTest, NotificationWithoutReferencesIsVerbatim) {
     setKnobs(0, 0.8f, 20, 500);
+    // the fixture entry makes the injection run at all (enabled() needs a non-empty diary); the entry probe
+    // is off, so the entry is never carded
+    saveEntry(ID_A, "Canteen salad story\nWe were laughing about the salad incident the whole day.", {});
+    // the page triggers at their production default (on): "plain body" names nothing, so the composed
+    // message stays verbatim
     mApp->diary().pages().save(Pages::Page {
       .title = "Лиса",
       .properties = { Pages::Property { .key = "id", .value = "200" } },
@@ -1437,11 +1465,14 @@ IOpenAIChat::Session sessionWith(AString message) {
 constexpr auto FOX_INPUT = "Лиса Хитрюга\nСоседка сверху. Кормит голубей с балкона.";
 
 // ---------------------------------------------------------------------------
-// With the knob off (the default) nothing happens at all: no embedding request,
-// no card.
+// With the knob off (set explicitly: on by default since 22 Dec 2026) nothing
+// happens at all: no embedding request, no card - although the names trigger
+// is on and the message does carry a short name.
 // ---------------------------------------------------------------------------
-TEST_F(WorkerDiaryInjectionTest, ShortAliasOffByDefault) {
+TEST_F(WorkerDiaryInjectionTest, ShortAliasOffNoEmbeddingNoCard) {
     setKnobs(0, 0.8f, 0, 500);
+    setNameKnobs(true, 300);
+    setShortAliasKnobs(false, 10);
     saveEntry(ID_A, "Canteen salad story\nWe were laughing about the salad incident the whole day.", {});
     savePage("Лиса Хитрюга", { "лис" }, "Соседка сверху. Кормит голубей с балкона.");
 

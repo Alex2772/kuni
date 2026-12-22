@@ -41,6 +41,29 @@ TEST(ConfigTolerance, MissingKeysFallBackToDefaults) {
     EXPECT_FALSE(cfg.linkifyPageAliases);
 }
 
+// The defaults the owner pinned on 22 Dec 2026 ("Да, включай верхние четыре"): the page triggers and the
+// two search/repeat rules are on out of the box; the entry cards and the reasoning probe stay off (the
+// entry cards cut her own digging; the reasoning probe lost 58 : 40 pairwise). These four rows are the
+// measured switches - a flipped default here must be a deliberate decision, not an accident.
+TEST(ConfigTolerance, MeasuredSwitchesAreOnByDefault) {
+    auto cfg = configLoadFromString("");
+    EXPECT_TRUE(cfg.diaryInjectionNames);
+    EXPECT_TRUE(cfg.diaryInjectionShortAliases);
+    EXPECT_TRUE(cfg.searchInflection);
+    EXPECT_TRUE(cfg.toolsDedup);
+}
+
+TEST(ConfigTolerance, OffByDecisionSwitchesStayOffByDefault) {
+    auto cfg = configLoadFromString("");
+    // the entry cards cut her own digging (the owner's decision)
+    EXPECT_EQ(cfg.diaryInjectionMaxEntries, 0u);
+    // the reasoning probe lost 58 : 40 pairwise against no injection
+    EXPECT_FALSE(cfg.diaryInjectionReasoning);
+    EXPECT_FALSE(cfg.grepTruncationHint);
+    EXPECT_EQ(cfg.grepColinesCap, 0);
+    EXPECT_FALSE(cfg.linkifyPageAliases);
+}
+
 TEST(ConfigTolerance, LinkifyPageAliasesIsRead) {
     auto cfg = configLoadFromString("[misc]\nlinkify_page_aliases = true\n");
     EXPECT_TRUE(cfg.linkifyPageAliases);

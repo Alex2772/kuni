@@ -46,26 +46,29 @@ was good")
 **Solution for Kuni** LLM learning is expensive. Instead, we use a RAG to alter LLMs behavior by inserting relevant
 diary entries.
 
-The recall itself lives in code, not in a prompt: when enabled, on every incoming message the diary is queried by
-the embedding of the conversation tail and the most related entries ride along as compact cards prepended to the last
-message, one turn each (`misc.diary_injection_*`; `misc.diary_injection_max_entries` cards — off by default: measured
-on replayed production turns, no injected trigger beat no injection and only about 3% of the entry cards helped the
-reply). Two more default-off triggers feed the same cards block: `misc.diary_injection_names` injects a page whose
-title or alias the incoming message names as whole words, case-insensitively (at most two pages, before the entry
-cards, the excerpt bounded by `misc.diary_injection_name_chars`); in the same A/B its page cards clearly helped 11% of
-the time and scored 49 : 50 against no injection. A name standing in a tag attribute (a sender name), inside a
-`<system_reminder>` or inside a `<page>` block the chat-open injection puts into the message never triggers, and a
-page the chat-open injection already put into the message as a block is not carded again.
-`misc.diary_injection_short_aliases` (off by default) extends the same page cards to names of 3–4 codepoints — short
-nicknames like «Лис» the 5-codepoint floor ignores — but fires only when the aliased page ranks inside the top-k
-(`misc.diary_injection_short_alias_top_k`, 10) of the message-vs-page cosine ranking, which needs a vector for every
-page (kept in the embedding sidecar, invalidated when the page is edited): while those vectors warm up in the
-background, a turn skips the confirmation instead of waiting.
-`misc.diary_injection_reasoning` embeds the previous turn's own reasoning (the first assistant message with a reasoning
-between the previous user message and the incoming one) and adds at most one entry card before the message-probe
-cards; the reasoning never mixes into the message probe's query. Its cards clearly helped 24% of the time, and against
-no injection they lost 58 : 40. `misc.diary_injection_max_age_days` (0, the default, meaning no limit) caps how old an
-injected entry card may be — the message probe's and the reasoning probe's; the page cards are unaffected.
+The recall itself lives in code, not in a prompt: on every incoming message the diary may be queried by the embedding
+of the conversation tail and the most related entries ride along as compact cards prepended to the last message, one
+turn each (`misc.diary_injection_*`). What the default configuration does after a fresh start: the page triggers are
+on — `misc.diary_injection_names` injects a page whose title or alias the incoming message names as whole words,
+case-insensitively (at most two pages, before the entry cards, the excerpt bounded by `misc.diary_injection_name_chars`;
+in the A/B its page cards clearly helped 11% of the time and scored 49 : 50 against no injection, and with the new
+epilogue line her use of the page's knowledge went from 3 of 17 to 7 of 12 in the replay) — and
+`misc.diary_injection_short_aliases` extends the same page cards to names of 3–4 codepoints — short nicknames like
+«Лис» the 5-codepoint floor ignores — but fires only when the aliased page ranks inside the top-k
+(`misc.diary_injection_short_alias_top_k`, 10) of the message-vs-page cosine ranking (precision 1.00 at k = 10 on 300
+real turns, recall 36% of the genuine nickname mentions), which needs a vector for every page (kept in the embedding
+sidecar, invalidated when the page is edited): while those vectors warm up in the background, a turn skips the
+confirmation instead of waiting. The entry cards and the reasoning probe are off by default: `misc.diary_injection_max_entries`
+cards — measured on replayed production turns, no injected trigger beat no injection and only about 3% of the entry
+cards helped the reply — and `misc.diary_injection_reasoning`, whose cards clearly helped 24% of the time but against
+no injection lost 58 : 40. A name standing in a tag attribute (a sender name), inside a `<system_reminder>` or inside
+a `<page>` block the chat-open injection puts into the message never triggers, and a page the chat-open injection
+already put into the message as a block is not carded again. The reasoning probe
+(`misc.diary_injection_reasoning`) embeds the previous turn's own reasoning when turned on (the first assistant message
+with a reasoning between the previous user message and the incoming one) and adds at most one entry card before the
+message-probe cards; the reasoning never mixes into the message probe's query.
+`misc.diary_injection_max_age_days` (0, the default, meaning no limit) caps how old an injected entry card may be —
+the message probe's and the reasoning probe's; the page cards are unaffected.
 
 Kuni requires some RLHF to adopt for its human collaborators. Just chat with it, and it will learn what is acceptable
 and what is not.
@@ -237,12 +240,14 @@ about 400 codepoints per card — the budgets of `misc.search_card_lines` and `m
 below 1 meaning those defaults of 3 and 400 (a page's attached-entries tail stays at one line, about 200); an
 entry none of the words
 occurs in falls back to the beginning of the entry — what a purely semantic hit has to offer. Both tools match a
-term as it is spelled; `misc.search_inflection` lets them also match inflected forms: a letters-only term of at
+term as it is spelled and, on by default (`misc.search_inflection`; measured: with it the four carriers of a
+reference fact sit at ranks 1, 2, 9 and 16 of the results where one of them was first, at about 0.1 s per call),
+also match inflected forms: a letters-only term of at
 least five codepoints (in any script) also matches its stems — the term without its last one or two codepoints,
 at least four remaining — as the beginning of a longer word («картотека» finds «картотеку»), and a stem the note
 uses is bolded the way a prefix match is. The flag reaches into the lexical boost of `Diary::query` — the
 keyword re-ranking under `entry_search` and `ask` — so a query word in one form boosts an entry holding another
-form of the same word. The page head itself answers to `misc.search_page_head_chars` (default 0, the whole note
+form of the same word. Set it to false to match the exact spelling only. The page head itself answers to `misc.search_page_head_chars` (default 0, the whole note
 as before): a value of 1 or more shows a page named by the query as a compact card — the heading, its aliases
 and the passage of the page's lines around the query's words within the budget, then an open hint. The per-page
 tail answers to `misc.search_page_tail_cards` (default 10, as before; a negative value means the default, 0
@@ -251,7 +256,8 @@ ends with a «часть дайджеста» line listing the digests that cite
 digests listing's source map, the sources of every digest resolved once per listing and dropped with it (the same
 map the link bonus builds on), never written into the entry. The reason is the same one sentence that governs the
 page ordering: everything here works like an adult search engine — relevance first, links only a small bonus.
-When the model asks for a note the conversation already holds, `misc.tools_dedup` (off by default) stops the
+When the model asks for a note the conversation already holds, `misc.tools_dedup` (on by default; hundreds of
+tokens saved a turn) stops the
 repeat: a reader called for a note whose complete text an earlier read already put into the context answers with a
 one-line reference naming the note and the tool that opened it, an identical repeat of a diary reader's or search's
 call is answered by a stub instead of running again, and a hit card of an already opened note in `entry_grep` or
@@ -649,7 +655,8 @@ Client  ──POST /v1/chat/completions──►  Proxy
                                           ├─ merge hidden messages (MessageInjector)
                                           ├─ prepend diary cards to the last message
                                           │    (mandatory injection, misc.diary_injection_*:
-                                          │     off by default; a card lives one request)
+                                          │     the page triggers on by default, the entry
+                                          │     cards off; a card lives one request)
                                           ├─ append Kuni tools (OpenAITools)
                                           │
                                           └──► Upstream LLM
