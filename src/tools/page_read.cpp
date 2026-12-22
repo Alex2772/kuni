@@ -62,7 +62,13 @@ OpenAITools::Tool tools::pageRead(Diary& diary) {
                 // misc.tools_dedup rule 2: the page is already fully in the context (opened by its title, an
                 // alias or the file name).
                 AVector<AString> names { title, page->title, page->fileName };
-                names.insertAll(page->aliases);
+                // Alex2772 (23 Dec 2026): no insertAll on purpose: for a non-const lvalue its forwarding overload
+                // is the better match and it moves the elements out (AVector::insertAll(OtherContainer&&) inserts
+                // through make_move_iterator), and the page is rendered in full below - its aliases must stay in
+                // place. An element-wise shift copies.
+                for (const auto& alias : page->aliases) {
+                    names << alias;
+                }
                 if (auto openedWith = context_dedup::noteOpenedInContext(ctx.temporaryContext, names)) {
                     co_return "[[{}]] is already in the context above (opened with #{}); not repeated."_format(
                         title, *openedWith);

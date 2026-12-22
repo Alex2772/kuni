@@ -9,6 +9,7 @@
 
 #include "OpenAIMock.h"
 #include "../common.h"
+#include "config.h"
 #include "util/await_synchronously.h"
 
 #include <AUI/IO/AFileOutputStream.h>
@@ -41,6 +42,18 @@ OpenAITools::Ctx ctxFor(OpenAITools& tools, AJson args) {
       .allToolCalls = noToolCalls(),
     };
 }
+
+/**
+ * @brief Sets misc.tools_dedup for the scope of the object: config() is a process-wide singleton shared by all
+ *        suites, so the previous value is restored when the guard dies.
+ */
+struct ToolsDedupGuard {
+    explicit ToolsDedupGuard(bool value) : saved(config().toolsDedup) {
+        const_cast<Config&>(config()).toolsDedup = value;
+    }
+    ~ToolsDedupGuard() { const_cast<Config&>(config()).toolsDedup = saved; }
+    bool saved;
+};
 
 struct Fixture {
     APath diaryDir = makePageToolsDiaryDir("page_tools_diary");
@@ -164,6 +177,10 @@ TEST(PageReadTest, ToolMetadata) {
 }
 
 TEST(PageReadTest, OpensPageInFullWithLinksAndAttachedEntries) {
+    // misc.tools_dedup on: rule 2 collects the page's names before the render - the path that used to move the
+    // aliases out of the page (AVector::insertAll's forwarding overload). Pinned so the test fails on the old
+    // code whatever the working directory's config.toml says.
+    const ToolsDedupGuard dedupOn(true);
     Fixture f;
     f.savePage({ .title = "Лиса", .aliases = AStringVector { "Пётр Смирнов" }, .properties = { Pages::Property { .key = "id", .value = "123456789" } },
                  .note = "Соседка сверху. См. [[Курсы английского]] и [[Барсик]]." });
@@ -524,20 +541,9 @@ namespace {
 
     // =====================================================================
     // misc.tools_dedup, rule 2 for #page_read: a read of a page whose complete content the context already holds
-    // answers with a one-line reference instead of the content.
+    // answers with a one-line reference instead of the content. The ToolsDedupGuard is the one shared with the
+    // whole file (declared next to the Fixture above).
     // =====================================================================
-
-    /**
-     * @brief Sets misc.tools_dedup for the scope of the object: config() is a process-wide singleton shared by all
-     *        suites, so the previous value is restored when the guard dies.
-     */
-    struct ToolsDedupGuard {
-        explicit ToolsDedupGuard(bool value) : saved(config().toolsDedup) {
-            const_cast<Config&>(config()).toolsDedup = value;
-        }
-        ~ToolsDedupGuard() { const_cast<Config&>(config()).toolsDedup = saved; }
-        bool saved;
-    };
 
     /**
      * @brief An assistant reader call and its result - the shape one read sits in the context in.

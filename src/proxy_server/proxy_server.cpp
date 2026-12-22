@@ -345,7 +345,11 @@ struct ProxyServerImpl : AObject, proxy_server::IProxyServer {
                         // Build the assistant message with tool_calls that triggered this round.
                         IOpenAIChat::Message assistantMsg;
                         assistantMsg.role = IOpenAIChat::Message::Role::ASSISTANT;
-                        for (auto& choice : lastChoices) {
+                        // Alex2772 (23 Dec 2026): const on purpose: for a non-const lvalue insertAll's forwarding
+                        // overload is a better match and it moves the tool_calls out of the choice - harmless
+                        // today (nothing reads them afterwards), but the choices are read field by field here and
+                        // a future read of tool_calls would silently see an empty list.
+                        for (const auto& choice : lastChoices) {
                             assistantMsg.tool_calls.insertAll(choice.message.tool_calls);
                             if (!choice.message.content.empty()) {
                                 assistantMsg.content = choice.message.content;
