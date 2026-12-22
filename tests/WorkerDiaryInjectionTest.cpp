@@ -16,6 +16,7 @@
 
 #include "AUI/Thread/AAsyncHolder.h"
 #include "AUI/Thread/AEventLoop.h"
+#include "AUI/Thread/AThread.h"
 
 #include "AppBase.h"
 #include "Diary.h"
@@ -177,8 +178,18 @@ protected:
         cfg.diaryInjectionReasoningMinRelatedness = minRelatedness;
     }
 
+    static void setShortAliasKnobs(bool shortAliases, std::size_t topK) {
+        auto& cfg = const_cast<Config&>(config());
+        cfg.diaryInjectionShortAliases = shortAliases;
+        cfg.diaryInjectionShortAliasTopK = topK;
+    }
+
     static void setAgeKnob(std::size_t maxAgeDays) {
         const_cast<Config&>(config()).diaryInjectionMaxAgeDays = maxAgeDays;
+    }
+
+    static void setPageInjectionBudget(int budget) {
+        const_cast<Config&>(config()).pageInjectionMaxChars = budget;
     }
 
     void saveKnobs() {
@@ -192,6 +203,9 @@ protected:
         mSavedReasoning = cfg.diaryInjectionReasoning;
         mSavedReasoningMinRelatedness = cfg.diaryInjectionReasoningMinRelatedness;
         mSavedMaxAgeDays = cfg.diaryInjectionMaxAgeDays;
+        mSavedPageInjectionBudget = cfg.pageInjectionMaxChars;
+        mSavedShortAliases = cfg.diaryInjectionShortAliases;
+        mSavedShortAliasTopK = cfg.diaryInjectionShortAliasTopK;
         mSavedRemindUseAsk = cfg.remindUseAsk;
         // the <system_reminder> appends would sit between the cards and the user's text: off, so
         // the tests below can assert the message contents byte-for-byte
@@ -209,6 +223,9 @@ protected:
         cfg.diaryInjectionReasoning = mSavedReasoning;
         cfg.diaryInjectionReasoningMinRelatedness = mSavedReasoningMinRelatedness;
         cfg.diaryInjectionMaxAgeDays = mSavedMaxAgeDays;
+        cfg.pageInjectionMaxChars = mSavedPageInjectionBudget;
+        cfg.diaryInjectionShortAliases = mSavedShortAliases;
+        cfg.diaryInjectionShortAliasTopK = mSavedShortAliasTopK;
         cfg.remindUseAsk = mSavedRemindUseAsk;
     }
 
@@ -228,6 +245,36 @@ protected:
           .aliases = std::move(aliases),
           .note = note,
         });
+    }
+
+    // The embedding mock keyed by the exact input text: an input found in vectorsByInput gets its vector,
+    // anything else an orthogonal fallback. Every embedded input is recorded in mEmbedded.
+    AVector<AString> mEmbedded;
+    void embedByInput(AMap<AString, std::valarray<double>> vectorsByInput) {
+        ON_CALL(*mOpenAI, embedding(testing::_, testing::_))
+            .WillByDefault([this, vectorsByInput = std::move(vectorsByInput)](const IOpenAIChat::Params&, AString input) {
+                mEmbedded << input;
+                if (auto it = vectorsByInput.find(input); it != vectorsByInput.end()) {
+                    return AFuture<std::valarray<double>>::fromValue(it->second);
+                }
+                return AFuture<std::valarray<double>>::fromValue(std::valarray<double> { 0.0, 1.0, 0.0 });
+            });
+    }
+
+    // How many times this exact embedding input was requested.
+    [[nodiscard]]
+    int embeddedCount(AStringView input) const {
+        return int(std::count(mEmbedded.begin(), mEmbedded.end(), AString(input)));
+    }
+
+    // Lets a detached coroutine (the page-vector warm-up) resume until the predicate holds: its
+    // continuation is enqueued onto the current thread's message queue. AThread::processMessages() never
+    // blocks; AEventLoop::iteration() would - it waits for an event once the queues run dry.
+    template <typename Pred>
+    void spinUntil(Pred&& predicate, int iterations = 10000) {
+        for (int i = 0; i < iterations && !predicate(); ++i) {
+            AThread::processMessages();
+        }
     }
 
     // One fresh DiaryInjection per call: enough for a single build(). A test that needs the cooldown
@@ -281,6 +328,9 @@ protected:
     bool mSavedReasoning = false;
     float mSavedReasoningMinRelatedness = 0;
     size_t mSavedMaxAgeDays = 0;
+    int mSavedPageInjectionBudget = 0;
+    bool mSavedShortAliases = false;
+    size_t mSavedShortAliasTopK = 0;
     bool mSavedRemindUseAsk = false;
 };
 
@@ -773,6 +823,56 @@ TEST_F(WorkerDiaryInjectionTest, PageBlockInMessageDoesNotTrigger) {
     processNotification("видела Лиса Хитрюга вчера");
     ASSERT_EQ(mCaptured.size(), 2u);
     EXPECT_EQ(occurrences(capturedSession(1).last().content, "<diary_page title=\"Лиса Хитрюга\">"), 1u);
+}
+
+// ---------------------------------------------------------------------------
+// A page the chat-open injection has already put into the message as a <page>
+// block is never carded, whatever the note's length: the block of a long note
+// is truncated by misc.page_injection_max_chars (or shares its budget with
+// another page), so the verbatim-note guard cannot catch it - and the chat-open
+// header names the very page in plain text. With the names trigger on (the
+// production default) the turn carries the block once and no card; the same
+// page named by a later message with no block in it is carded as usual.
+// ---------------------------------------------------------------------------
+TEST_F(WorkerDiaryInjectionTest, PageInTheMessageBlockIsNotCarded) {
+    setKnobs(0, 0.8f, 0, 500);
+    setNameKnobs(true, 300);
+    // the injection is enabled only over a non-empty diary: the fixture entry (never carded - the entry
+    // probe is off) plus the page under test
+    saveEntry(ID_A, "Canteen salad story\nWe were laughing about the salad incident the whole day.", {});
+    // a small chat-open budget: the note is truncated in the <page> block, so the verbatim-note guard
+    // cannot explain the absence of the card - only the block guard can
+    setPageInjectionBudget(30);
+    const AString longNote =
+      "Соседка сверху. Кормит голубей с балкона. Течёт с потолка. Чинит телефон по вечерам и поёт.";
+    mApp->diary().pages().save(Pages::Page {
+      .title = "Лиса Хитрюга",
+      .properties = { Pages::Property { .key = "id", .value = "200" } },
+      .note = longNote,
+    });
+
+    const AString header =
+      "You switched to the chat \"Лиса Хитрюга\" in Telegram. chat_id = 200, user_id = 200. Your own user_id = 111.";
+    processNotification(NotificationManager::Notification {
+      .message = " You see last messages:\n<message message_id=\"1\">мяу</message>",
+      .pageReferences =
+          {
+            page_injection::PageById { 200 },
+          },
+      .header = header,
+    });
+    ASSERT_EQ(mCaptured.size(), 1u);
+    const auto& content = capturedSession(0).last().content;
+    // the block is there, the note in it truncated: the verbatim guard does not hold, the block guard does
+    EXPECT_TRUE(content.contains("<page title=\"Лиса Хитрюга\"")) << content;
+    EXPECT_FALSE(content.contains(longNote)) << content;
+    EXPECT_EQ(occurrences(content, "<diary_page title="), 0u) << content;
+
+    // the same page named by a later message with no block in it: the card comes as usual
+    processNotification("где сейчас ЛИСА ХИТРЮГА?");
+    ASSERT_EQ(mCaptured.size(), 2u);
+    EXPECT_EQ(occurrences(capturedSession(1).last().content, "<diary_page title=\"Лиса Хитрюга\">"), 1u)
+        << capturedSession(1).last().content;
 }
 
 // ---------------------------------------------------------------------------
@@ -1316,4 +1416,420 @@ TEST_F(WorkerDiaryInjectionTest, NotificationWithoutReferencesIsVerbatim) {
     EXPECT_TRUE(content.startsWith("plain body")) << content;
     EXPECT_FALSE(content.contains("<page ")) << content;
     EXPECT_FALSE(content.contains("spoof_warning")) << content;
+}
+
+// ---------------------------------------------------------------------------
+// The short-alias trigger (misc.diary_injection_short_aliases). A name of 3-4
+// codepoints is too short for the names trigger; here it fires only when the
+// aliased page ranks inside diary_injection_short_alias_top_k of the
+// message-vs-page cosine ranking (every page ranked by the cosine between the
+// message embedding and the page's title+note vector from the sidecar). The
+// cast is the fixture's fictional one: Лиса Хитрюга (the fox neighbour) carries
+// the 3-codepoint alias "лис", Белка (the squirrel sister) is the filler page.
+// ---------------------------------------------------------------------------
+
+IOpenAIChat::Session sessionWith(AString message) {
+    IOpenAIChat::Session session;
+    session << IOpenAIChat::Message { .role = IOpenAIChat::Message::Role::USER, .content = std::move(message) };
+    return session;
+}
+
+constexpr auto FOX_INPUT = "Лиса Хитрюга\nСоседка сверху. Кормит голубей с балкона.";
+
+// ---------------------------------------------------------------------------
+// With the knob off (the default) nothing happens at all: no embedding request,
+// no card.
+// ---------------------------------------------------------------------------
+TEST_F(WorkerDiaryInjectionTest, ShortAliasOffByDefault) {
+    setKnobs(0, 0.8f, 0, 500);
+    saveEntry(ID_A, "Canteen salad story\nWe were laughing about the salad incident the whole day.", {});
+    savePage("Лиса Хитрюга", { "лис" }, "Соседка сверху. Кормит голубей с балкона.");
+
+    EXPECT_CALL(*mOpenAI, embedding(testing::_, testing::_)).Times(0);
+
+    EXPECT_EQ(buildInjection(sessionWith("Лис у стены опять шумит")), "");
+}
+
+// ---------------------------------------------------------------------------
+// The alias fires when the page ranks inside the top-k. The first turn only
+// warms the page vectors (the confirmation is skipped for a turn instead of
+// waiting for the whole set); the record is written once - the second turn
+// fires without re-embedding the page.
+// ---------------------------------------------------------------------------
+TEST_F(WorkerDiaryInjectionTest, ShortAliasFiresWhenPageRanksInsideTopK) {
+    setKnobs(0, 0.8f, 0, 500);
+    setShortAliasKnobs(true, 10);
+    saveEntry(ID_A, "Canteen salad story\nWe were laughing about the salad incident the whole day.", {});
+    savePage("Лиса Хитрюга", { "лис" }, "Соседка сверху. Кормит голубей с балкона.");
+    savePage("Белка", {}, "Старшая сестра.");
+
+    const AString message = "Лис у стены опять шумит";
+    embedByInput({
+      { message, { 1.0, 0.0, 0.0 } },
+      { FOX_INPUT, { 1.0, 0.0, 0.0 } },   // the candidate outranks the filler
+    });
+
+    DiaryInjection injection({ .diary = mApp->diary(), .openAI = *mOpenAI });
+
+    // turn 1: the page vectors are not warm yet - no card
+    EXPECT_EQ(util::await_synchronously(injection.build(sessionWith(message))), "");
+    // the warm-up filled the gaps: one embedding request per page, never twice
+    EXPECT_EQ(embeddedCount(FOX_INPUT), 1);
+
+    // turn 2: warm - the alias fires, the card is in the names trigger's format
+    const auto second = util::await_synchronously(injection.build(sessionWith(message)));
+    EXPECT_TRUE(second.startsWith("<diary_page title=\"Лиса Хитрюга\">")) << second;
+    EXPECT_TRUE(second.contains("Соседка сверху. Кормит голубей с балкона.")) << second;
+    EXPECT_TRUE(second.contains("page_read(\"Лиса Хитрюга\") opens the full page")) << second;
+    EXPECT_TRUE(second.contains("</diary_page>")) << second;
+    EXPECT_EQ(occurrences(second, "<diary_entry id="), 0u);
+    // the page was embedded exactly once across both turns
+    EXPECT_EQ(embeddedCount(FOX_INPUT), 1);
+}
+
+// ---------------------------------------------------------------------------
+// The gate suppresses the alias when the page ranks outside the top-k: an
+// ordinary-word reading of the name loads nothing.
+// ---------------------------------------------------------------------------
+TEST_F(WorkerDiaryInjectionTest, ShortAliasSuppressedWhenPageRanksOutsideTopK) {
+    setKnobs(0, 0.8f, 0, 500);
+    setShortAliasKnobs(true, 1);   // only the very top page may fire
+    saveEntry(ID_A, "Canteen salad story\nWe were laughing about the salad incident the whole day.", {});
+    savePage("Лиса Хитрюга", { "лис" }, "Соседка сверху.");
+    savePage("Белка", {}, "Старшая сестра.");
+
+    const AString message = "Лис у стены опять шумит";
+    // the message is about Белка's affairs, not the fox's: the filler page takes rank 1
+    embedByInput({
+      { message, { 1.0, 0.0, 0.0 } },
+      { "Белка\nСтаршая сестра.", { 1.0, 0.0, 0.0 } },   // the fox takes the orthogonal fallback, rank 2
+    });
+
+    DiaryInjection injection({ .diary = mApp->diary(), .openAI = *mOpenAI });
+    EXPECT_EQ(util::await_synchronously(injection.build(sessionWith(message))), "");   // warm-up turn
+    const auto second = util::await_synchronously(injection.build(sessionWith(message)));
+    EXPECT_EQ(occurrences(second, "<diary_page title="), 0u) << second;
+}
+
+// ---------------------------------------------------------------------------
+// The whole-word rule of the names trigger applies unchanged: the alias inside
+// a longer word never fires, the same alias capitalised at the start of a
+// sentence does (Cyrillic case-folded).
+// ---------------------------------------------------------------------------
+TEST_F(WorkerDiaryInjectionTest, ShortAliasWholeWordOnlyCaseFolded) {
+    setKnobs(0, 0.8f, 0, 500);
+    setShortAliasKnobs(true, 10);
+    saveEntry(ID_A, "Canteen salad story\nWe were laughing about the salad incident the whole day.", {});
+    savePage("Лиса Хитрюга", { "лис" }, "Соседка сверху. Кормит голубей с балкона.");
+
+    embedByInput({
+      { "Лис у стены опять шумит", { 1.0, 0.0, 0.0 } },
+      { "ЛИС У СТЕНЫ ОПЯТЬ ШУМИТ", { 1.0, 0.0, 0.0 } },
+    });
+
+    DiaryInjection injection({ .diary = mApp->diary(), .openAI = *mOpenAI });
+
+    // turn 1 warms the set (the alias is a whole word here)
+    EXPECT_EQ(util::await_synchronously(injection.build(sessionWith("Лис у стены опять шумит"))), "");
+    EXPECT_EQ(embeddedCount(FOX_INPUT), 1);
+
+    // "лисичка" carries the alias as a prefix of a longer word: no candidate, no message embedding at all
+    const auto embeddedBefore = int(mEmbedded.size());
+    const auto noCandidate = util::await_synchronously(injection.build(sessionWith("Лисичка пробежала мимо")));
+    EXPECT_EQ(occurrences(noCandidate, "<diary_page title="), 0u);
+    EXPECT_EQ(int(mEmbedded.size()), embeddedBefore);
+
+    // capitalised at the start of a sentence: the same alias fires (case-folded)
+    const auto folded = util::await_synchronously(injection.build(sessionWith("ЛИС У СТЕНЫ ОПЯТЬ ШУМИТ")));
+    EXPECT_EQ(occurrences(folded, "<diary_page title=\"Лиса Хитрюга\">"), 1u) << folded;
+    EXPECT_EQ(embeddedCount(FOX_INPUT), 1);
+}
+
+// ---------------------------------------------------------------------------
+// The sidecar record of a page vector is written once and invalidated when the
+// note changes (an edit made in Obsidian): the next turn re-embeds the page and
+// the following one cards the new text.
+// ---------------------------------------------------------------------------
+TEST_F(WorkerDiaryInjectionTest, ShortAliasPageVectorInvalidatedOnNoteChange) {
+    setKnobs(0, 0.8f, 0, 500);
+    setShortAliasKnobs(true, 10);
+    saveEntry(ID_A, "Canteen salad story\nWe were laughing about the salad incident the whole day.", {});
+    savePage("Лиса Хитрюга", { "лис" }, "Соседка сверху.");
+
+    const AString message = "Лис у стены опять шумит";
+    embedByInput({
+      { message, { 1.0, 0.0, 0.0 } },
+      { "Лиса Хитрюга\nСоседка сверху.", { 1.0, 0.0, 0.0 } },
+    });
+
+    DiaryInjection injection({ .diary = mApp->diary(), .openAI = *mOpenAI });
+
+    EXPECT_EQ(util::await_synchronously(injection.build(sessionWith(message))), "");   // warm-up turn
+    const auto second = util::await_synchronously(injection.build(sessionWith(message)));
+    EXPECT_TRUE(second.contains("Соседка сверху.")) << second;
+    EXPECT_EQ(embeddedCount("Лиса Хитрюга\nСоседка сверху."), 1);
+
+    // the hand edit in Obsidian: the page replaced, its vector invalidated by the fingerprint
+    mApp->diary().pages().save(Pages::Page {
+      .title = "Лиса Хитрюга",
+      .aliases = { "лис" },
+      .note = "Соседка сверху. Уехала к морю.",
+    });
+
+    // the stale vector is not used: the confirmation skips and the warm-up re-embeds the new text
+    EXPECT_EQ(util::await_synchronously(injection.build(sessionWith(message))), "");
+    EXPECT_EQ(embeddedCount("Лиса Хитрюга\nСоседка сверху."), 1);   // the old input was not re-requested
+    EXPECT_EQ(embeddedCount("Лиса Хитрюга\nСоседка сверху. Уехала к морю."), 1);
+
+    // warm again: the card carries the new note
+    const auto fourth = util::await_synchronously(injection.build(sessionWith(message)));
+    EXPECT_TRUE(fourth.contains("Уехала к морю")) << fourth;
+    EXPECT_EQ(embeddedCount("Лиса Хитрюга\nСоседка сверху. Уехала к морю."), 1);
+}
+
+// ---------------------------------------------------------------------------
+// A turn never waits for the whole set: while a page-vector request is in
+// flight, a second turn neither blocks on it nor schedules a duplicate warm-up;
+// once the vector arrives the next turn fires without a new request.
+// ---------------------------------------------------------------------------
+TEST_F(WorkerDiaryInjectionTest, ShortAliasWarmupNoDuplicateWhileInFlight) {
+    setKnobs(0, 0.8f, 0, 500);
+    setShortAliasKnobs(true, 10);
+    saveEntry(ID_A, "Canteen salad story\nWe were laughing about the salad incident the whole day.", {});
+    savePage("Лиса Хитрюга", { "лис" }, "Соседка сверху. Кормит голубей с балкона.");
+
+    const AString message = "Лис у стены опять шумит";
+    // the message embedding answers instantly, the page vector is held by the test until supplied
+    AVector<AFuture<std::valarray<double>>::Resolver> held;
+    ON_CALL(*mOpenAI, embedding(testing::_, testing::_)).WillByDefault([&](const IOpenAIChat::Params&, AString input) {
+        mEmbedded << input;
+        if (input == message) {
+            return AFuture<std::valarray<double>>::fromValue(std::valarray<double> { 1.0, 0.0, 0.0 });
+        }
+        return AFuture<std::valarray<double>>::create([&held](AFuture<std::valarray<double>>::Resolver resolver) {
+            held << std::move(resolver);
+        });
+    });
+
+    DiaryInjection injection({ .diary = mApp->diary(), .openAI = *mOpenAI });
+
+    // turn 1: the confirmation is skipped, the warm-up starts and waits for the page vector
+    EXPECT_EQ(util::await_synchronously(injection.build(sessionWith(message))), "");
+    ASSERT_EQ(held.size(), 1u);
+
+    // turn 2 while the warm-up is in flight: no duplicate page-vector request, still no card
+    EXPECT_EQ(util::await_synchronously(injection.build(sessionWith(message))), "");
+    EXPECT_EQ(held.size(), 1u);
+
+    // the vector arrives: the warm-up stores the record
+    held.first().supplyValue(std::valarray<double> { 1.0, 0.0, 0.0 });
+    const auto foxPage = mApp->diary().pages().list().front();
+    spinUntil([&] { return mApp->diary().pageVector(foxPage, 3).hasValue(); });
+    ASSERT_TRUE(mApp->diary().pageVector(foxPage, 3).hasValue());
+
+    // turn 3 fires with the stored vector, no new page request
+    const auto third = util::await_synchronously(injection.build(sessionWith(message)));
+    EXPECT_EQ(occurrences(third, "<diary_page title=\"Лиса Хитрюга\">"), 1u) << third;
+    EXPECT_EQ(embeddedCount(FOX_INPUT), 1);
+}
+
+// ---------------------------------------------------------------------------
+// The guards of the names trigger apply to the short-alias fires as they are:
+// a page already opened in the context, a page whose note is in the context
+// verbatim, and a note carrying leaked tool-call markup are never carded.
+// ---------------------------------------------------------------------------
+TEST_F(WorkerDiaryInjectionTest, ShortAliasSharedGuardsApply) {
+    setKnobs(0, 0.8f, 0, 500);
+    setShortAliasKnobs(true, 10);
+    saveEntry(ID_A, "Canteen salad story\nWe were laughing about the salad incident the whole day.", {});
+    savePage("Лиса Хитрюга", { "лис" }, "Соседка сверху. Кормит голубей с балкона.");
+
+    embedByInput({
+      { "Лис у стены опять шумит", { 1.0, 0.0, 0.0 } },
+    });
+
+    DiaryInjection injection({ .diary = mApp->diary(), .openAI = *mOpenAI });
+    EXPECT_EQ(util::await_synchronously(injection.build(sessionWith("Лис у стены опять шумит"))), "");   // warm-up
+
+    // a complete page_read result is in the context: no card
+    IOpenAIChat::Session opened;
+    opened << IOpenAIChat::Message {
+      .role = IOpenAIChat::Message::Role::ASSISTANT,
+      .content = "",
+      .tool_calls = {
+        IOpenAIChat::Message::ToolCall {
+          .id = "call_1",
+          .index = 0,
+          .type = "function",
+          .function = { .name = "page_read", .arguments = R"({"title": "Лиса Хитрюга"})" },
+        },
+      },
+    };
+    opened << IOpenAIChat::Message {
+        .role = IOpenAIChat::Message::Role::TOOL,
+        .content = "<page title=\"Лиса Хитрюга\">\nСоседка сверху. Кормит голубей с балкона.\n</page>",
+        .tool_call_id = "call_1",
+    };
+    opened << IOpenAIChat::Message { .role = IOpenAIChat::Message::Role::USER, .content = "Лис у стены опять шумит" };
+    EXPECT_EQ(util::await_synchronously(injection.build(opened)), "");
+
+    // the note verbatim in the context: no card
+    IOpenAIChat::Session quoted;
+    quoted << IOpenAIChat::Message { .role = IOpenAIChat::Message::Role::USER,
+                                     .content = "Соседка сверху. Кормит голубей с балкона." };
+    quoted << IOpenAIChat::Message { .role = IOpenAIChat::Message::Role::USER,
+                                     .content = "Лис у стены опять шумит" };
+    EXPECT_EQ(util::await_synchronously(injection.build(quoted)), "");
+}
+
+TEST_F(WorkerDiaryInjectionTest, ShortAliasLeakedMarkupNoteIsSkipped) {
+    setKnobs(0, 0.8f, 0, 500);
+    setShortAliasKnobs(true, 10);
+    saveEntry(ID_A, "Canteen salad story\nWe were laughing about the salad incident the whole day.", {});
+    savePage("Лиса Хитрюга", { "лис" }, "Соседка сверху. ｜ Течёт с потолка.");
+
+    embedByInput({
+      { "Лис у стены опять шумит", { 1.0, 0.0, 0.0 } },
+    });
+
+    DiaryInjection injection({ .diary = mApp->diary(), .openAI = *mOpenAI });
+    EXPECT_EQ(util::await_synchronously(injection.build(sessionWith("Лис у стены опять шумит"))), "");   // warm-up
+    EXPECT_EQ(util::await_synchronously(injection.build(sessionWith("Лис у стены опять шумит"))), "");
+}
+
+// ---------------------------------------------------------------------------
+// The cooldown ring is shared: a page injected through a short alias does not
+// come back within the window.
+// ---------------------------------------------------------------------------
+TEST_F(WorkerDiaryInjectionTest, ShortAliasRespectsCooldown) {
+    setKnobs(0, 0.8f, 1, 500);
+    setShortAliasKnobs(true, 10);
+    saveEntry(ID_A, "Canteen salad story\nWe were laughing about the salad incident the whole day.", {});
+    savePage("Лиса Хитрюга", { "лис" }, "Соседка сверху. Кормит голубей с балкона.");
+
+    const AString message = "Лис у стены опять шумит";
+    embedByInput({
+      { message, { 1.0, 0.0, 0.0 } },
+    });
+
+    DiaryInjection injection({ .diary = mApp->diary(), .openAI = *mOpenAI });
+    EXPECT_EQ(util::await_synchronously(injection.build(sessionWith(message))), "");   // warm-up turn
+    const auto second = util::await_synchronously(injection.build(sessionWith(message)));
+    EXPECT_EQ(occurrences(second, "<diary_page title="), 1u);
+    const auto third = util::await_synchronously(injection.build(sessionWith(message)));
+    EXPECT_EQ(occurrences(third, "<diary_page title="), 0u);
+}
+
+// ---------------------------------------------------------------------------
+// The card budget is shared with the names trigger: two long-name pages take
+// both slots of one build, the short-alias candidate goes away empty-handed.
+// ---------------------------------------------------------------------------
+TEST_F(WorkerDiaryInjectionTest, ShortAliasSharesCardBudgetWithNamesTrigger) {
+    setKnobs(0, 0.8f, 0, 500);
+    setNameKnobs(true, 300);
+    setShortAliasKnobs(true, 10);
+    saveEntry(ID_A, "Canteen salad story\nWe were laughing about the salad incident the whole day.", {});
+    savePage("Лиса Хитрюга", {}, "Соседка сверху.");
+    savePage("Белка", {}, "Старшая сестра.");
+    savePage("Хорёк", { "хорь" }, "Живёт в шкафу.");
+
+    const AString message = "Лиса Хитрюга, Белка и хорь";
+    embedByInput({
+      { message, { 1.0, 0.0, 0.0 } },   // every page takes the fallback vector: all inside the top-k
+    });
+
+    DiaryInjection injection({ .diary = mApp->diary(), .openAI = *mOpenAI });
+
+    // turn 1: the names trigger does not need the page vectors - it takes both slots at once, and the
+    // short-alias confirmation is skipped anyway (the set is not warm yet)
+    const auto first = util::await_synchronously(injection.build(sessionWith(message)));
+    EXPECT_EQ(occurrences(first, "<diary_page title="), 2u) << first;
+    EXPECT_TRUE(first.contains("<diary_page title=\"Лиса Хитрюга\">")) << first;
+    EXPECT_TRUE(first.contains("<diary_page title=\"Белка\">")) << first;
+    EXPECT_FALSE(first.contains("<diary_page title=\"Хорёк\">")) << first;
+
+    // turn 2: warm - the budget is still spent on the names trigger's cards: Хорёк stays out
+    const auto second = util::await_synchronously(injection.build(sessionWith(message)));
+    EXPECT_EQ(occurrences(second, "<diary_page title="), 2u) << second;
+    EXPECT_TRUE(second.contains("<diary_page title=\"Лиса Хитрюга\">")) << second;
+    EXPECT_TRUE(second.contains("<diary_page title=\"Белка\">")) << second;
+    EXPECT_FALSE(second.contains("<diary_page title=\"Хорёк\">")) << second;
+}
+
+// ---------------------------------------------------------------------------
+// The gate's query is the embedding of the incoming message alone - its own
+// request, never the message probe's three-message vector: the measured rule
+// ranks with the message, the three-message join is a different, unmeasured
+// query. With the entry probe on, both requests are visible in the mock and
+// carry different inputs.
+// ---------------------------------------------------------------------------
+TEST_F(WorkerDiaryInjectionTest, ShortAliasGateEmbedsTheMessageAlone) {
+    setKnobs(1, 0.8f, 0, 500);   // the entry probe is on
+    setShortAliasKnobs(true, 10);
+    saveEntry(ID_A, "Canteen salad story\nWe were laughing about the salad incident the whole day.", {});
+    savePage("Лиса Хитрюга", { "лис" }, "Соседка сверху. Кормит голубей с балкона.");
+
+    // a three-message conversation: the entry probe embeds the joined tail, the gate embeds the last
+    // message alone - two different inputs
+    IOpenAIChat::Session session;
+    session << IOpenAIChat::Message { .role = IOpenAIChat::Message::Role::USER, .content = "вчера был салат" };
+    session << IOpenAIChat::Message { .role = IOpenAIChat::Message::Role::USER, .content = "а сегодня как" };
+    session << IOpenAIChat::Message { .role = IOpenAIChat::Message::Role::USER, .content = "Лис у стены опять шумит" };
+
+    const AString message = "Лис у стены опять шумит";
+    const AString joinedTail = "вчера был салат\n\n---\n\nа сегодня как\n\n---\n\n" + message;
+    embedByInput({
+      { message, { 1.0, 0.0, 0.0 } },
+      { FOX_INPUT, { 1.0, 0.0, 0.0 } },
+      // the entry takes the opposite of the fallback vector the joined tail gets: the entry probe's
+      // relatedness lands at 0.5, under the bar, so only the gate's cards are asserted below
+      { "Canteen salad story\nWe were laughing about the salad incident the whole day.", { -1.0, 0.0, 0.0 } },
+    });
+
+    DiaryInjection injection({ .diary = mApp->diary(), .openAI = *mOpenAI });
+
+    // turn 1: both probes requested - the entry probe's tail and the gate's message alone; the page
+    // vectors are warmed up in the background, the entry probe stays under its relatedness bar
+    EXPECT_EQ(util::await_synchronously(injection.build(session)), "");
+    EXPECT_EQ(embeddedCount(message), 1);      // the gate's own request, exactly the incoming message
+    EXPECT_EQ(embeddedCount(joinedTail), 1);   // the entry probe's tail, a different input
+    EXPECT_EQ(embeddedCount(FOX_INPUT), 1);
+
+    // turn 2: warm - the gate fires on its own message vector, no entry cards around it
+    const auto second = util::await_synchronously(injection.build(session));
+    EXPECT_EQ(occurrences(second, "<diary_page title=\"Лиса Хитрюга\">"), 1u) << second;
+    EXPECT_EQ(occurrences(second, "<diary_entry id="), 0u) << second;
+    EXPECT_EQ(embeddedCount(message), 2);
+    EXPECT_EQ(embeddedCount(joinedTail), 2);
+    EXPECT_EQ(embeddedCount(FOX_INPUT), 1);   // the page was never re-embedded
+}
+
+// ---------------------------------------------------------------------------
+// A failed gate request must not lose the turn: the build answers without the
+// confirmation and without throwing. With the entry probe off the gate's
+// request is the only embedding call, so the mock sees exactly one failed
+// request per turn - and no page-vector warm-up is started off a failed gate.
+// ---------------------------------------------------------------------------
+TEST_F(WorkerDiaryInjectionTest, ShortAliasGateRequestFailureSkipsTheTurn) {
+    setKnobs(0, 0.8f, 0, 500);
+    setShortAliasKnobs(true, 10);
+    saveEntry(ID_A, "Canteen salad story\nWe were laughing about the salad incident the whole day.", {});
+    savePage("Лиса Хитрюга", { "лис" }, "Соседка сверху. Кормит голубей с балкона.");
+
+    const AString message = "Лис у стены опять шумит";
+    // the provider fails mid-request: the future completes with an exception
+    ON_CALL(*mOpenAI, embedding(testing::_, testing::_)).WillByDefault([this](const IOpenAIChat::Params&, AString input) {
+        mEmbedded << input;
+        return AFuture<std::valarray<double>>::fromException(
+          std::make_exception_ptr(AException("embedding endpoint is down")));
+    });
+
+    DiaryInjection injection({ .diary = mApp->diary(), .openAI = *mOpenAI });
+    EXPECT_EQ(util::await_synchronously(injection.build(sessionWith(message))), "");
+    EXPECT_EQ(util::await_synchronously(injection.build(sessionWith(message))), "");
+
+    // one failed request per turn, nothing else: no card, no warm-up, no throw
+    ASSERT_EQ(mEmbedded.size(), 2u);
+    EXPECT_EQ(mEmbedded[0], message);
+    EXPECT_EQ(mEmbedded[1], message);
 }

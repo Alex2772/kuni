@@ -14,6 +14,7 @@
 #include "PageLifecycle.h"
 #include "tools/page_common.h"
 #include "util/context_dedup.h"
+#include "util/cosine_similarity.h"
 
 static constexpr auto LOG_TAG = "DiaryInjection";
 
@@ -68,6 +69,14 @@ constexpr size_t MAX_PAGE_CARDS = 2;
  *       match half of the dictionary (the same guard linkifyCandidates applies).
  */
 constexpr std::size_t MIN_TRIGGER_NAME_CODEPOINTS = 5;
+
+/**
+ * @brief A page name of this many codepoints and up to {@link MIN_TRIGGER_NAME_CODEPOINTS} - 1 (so 3-4) can
+ *       still fire a page card - through the page-rank confirmation of the short-alias trigger, never
+ *       outright: a 3-4 codepoint ordinary word matched alone reads as the person's name only about 60% of
+ *       the time. Below this many codepoints the whole-word scan drowns in ordinary words of the language.
+ */
+constexpr std::size_t MIN_SHORT_ALIAS_CODEPOINTS = 3;
 
 /**
  * @brief The cooldown-ring key of a page: the `page/` prefix a file stem (and so an entry id) can never
@@ -146,21 +155,49 @@ std::size_t findWholeWord(std::string_view foldedText, std::string_view foldedNa
 struct NamedPage {
     const Pages::Page* page = nullptr;
     std::size_t position = 0;
+
+    /**
+     * @brief The matching name is 3-4 codepoints long: a candidate of the page-rank confirmation, never an
+     *       outright fire of the names trigger.
+     */
+    bool shortAlias = false;
+};
+
+/**
+ * @brief The pages of the listing the message names, split by the length window of the matching name.
+ */
+struct NamedPages {
+    /**
+     * @brief Pages named by a title or alias of at least {@link MIN_TRIGGER_NAME_CODEPOINTS} codepoints: the
+     *       names trigger fires for these outright.
+     */
+    AVector<NamedPage> regular;
+
+    /**
+     * @brief Pages named only by a title or alias of {@link MIN_SHORT_ALIAS_CODEPOINTS}..
+     *       {@link MIN_TRIGGER_NAME_CODEPOINTS} - 1 codepoints: the candidates of the short-alias
+     *       confirmation. A page the message also names by a long name stays out - the names trigger has
+     *       already got it.
+     */
+    AVector<NamedPage> shortAliases;
 };
 
 /**
  * @brief The pages of the listing the message names, in order of first occurrence, one entry per page.
  * @details
- * Titles and aliases of at least {@link MIN_TRIGGER_NAME_CODEPOINTS} codepoints are matched whole-word
- * and case-insensitively over the message with the tags stripped. When several pages claim one spelling,
- * the page that the most notes link to wins - the page_find ordering; a tie keeps the pages-folder order.
- * The returned pointers point into `pages`: the caller holds the listing alive while it reads them.
+ * Titles and aliases of at least {@link MIN_SHORT_ALIAS_CODEPOINTS} codepoints are matched whole-word
+ * and case-insensitively over the message with the tags stripped; matches of at least {@link
+ * MIN_TRIGGER_NAME_CODEPOINTS} codepoints land in {@link NamedPages::regular}, the shorter ones (3-4
+ * codepoints) in {@link NamedPages::shortAliases}. When several pages claim one spelling, the page that
+ * the most notes link to wins - the page_find ordering; a tie keeps the pages-folder order. The returned
+ * pointers point into `pages`: the caller holds the listing alive while it reads them.
  */
-AVector<NamedPage> namedPages(Diary& diary, const AVector<Pages::Page>& pages, AStringView message) {
+NamedPages namedPages(Diary& diary, const AVector<Pages::Page>& pages, AStringView message) {
     struct Occurrence {
         const Pages::Page* page;
         std::size_t position;
         AString foldedName;
+        bool shortAlias;
     };
 
     const auto foldedText = util::foldCase(stripTags(message));
@@ -168,7 +205,8 @@ AVector<NamedPage> namedPages(Diary& diary, const AVector<Pages::Page>& pages, A
     for (const auto& page : pages) {
         ASet<AString> seen;   // one occurrence per spelling of this page's names
         auto consider = [&](AStringView name) {
-            if (entry_tools::codepointLength(name) < MIN_TRIGGER_NAME_CODEPOINTS) {
+            const auto length = entry_tools::codepointLength(name);
+            if (length < MIN_SHORT_ALIAS_CODEPOINTS) {
                 return;
             }
             const auto foldedName = util::foldCase(name);
@@ -176,7 +214,10 @@ AVector<NamedPage> namedPages(Diary& diary, const AVector<Pages::Page>& pages, A
                 return;
             }
             if (auto pos = findWholeWord(foldedText.bytes(), foldedName.bytes()); pos != std::string_view::npos) {
-                occurrences << Occurrence { .page = &page, .position = pos, .foldedName = std::move(foldedName) };
+                occurrences << Occurrence { .page = &page,
+                                            .position = pos,
+                                            .foldedName = std::move(foldedName),
+                                            .shortAlias = length < MIN_TRIGGER_NAME_CODEPOINTS };
             }
         };
         consider(page.title);
@@ -235,13 +276,22 @@ AVector<NamedPage> namedPages(Diary& diary, const AVector<Pages::Page>& pages, A
     std::stable_sort(occurrences.begin(), occurrences.end(), [](const Occurrence& a, const Occurrence& b) {
         return a.position < b.position;
     });
-    AVector<NamedPage> result;
+    NamedPages result;
     ASet<const Pages::Page*> taken;
     for (const auto& occurrence : occurrences) {
+        if (occurrence.shortAlias) {
+            continue;   // the long names go first: a page named by both never short-fires
+        }
         if (!taken.insert(occurrence.page).second) {
             continue;   // the page is named through several spellings: the first occurrence counts
         }
-        result << NamedPage { .page = occurrence.page, .position = occurrence.position };
+        result.regular << NamedPage { .page = occurrence.page, .position = occurrence.position };
+    }
+    for (const auto& occurrence : occurrences) {
+        if (!occurrence.shortAlias || !taken.insert(occurrence.page).second) {
+            continue;
+        }
+        result.shortAliases << NamedPage { .page = occurrence.page, .position = occurrence.position };
     }
     return result;
 }
@@ -382,48 +432,72 @@ struct PageCards {
 };
 
 /**
- * @brief The page cards of one build: the pages the incoming message names, with the guards applied
- *       (already opened in the context, the note verbatim in the context, leaked tool-call markup,
- *       cooldown ring), at most MAX_PAGE_CARDS.
+ * @brief Whether a page may be carded now: the guards the page triggers share - the incoming message does not
+ *       already carry the page as a <page> block, not already opened in the context (a complete page_read
+ *       result is there), no leaked tool-call markup in the note, the note not in the context verbatim, not on
+ *       cooldown.
+ */
+bool pageCardAllowed(
+    const Pages::Page& page,
+    AStringView incoming,
+    const AMap<AString, AString>& opened,
+    const IOpenAIChat::Session& recentMessages,
+    const ADeque<AString>& onCooldown) {
+    if (incoming.contains("<page title=\"{}\""_format(page.title))) {
+        // Alex2772 (22 Dec 2026): the chat-open injection has already put this page into the message as a
+        // <page> block (the block is written unescaped, see page_injection::injectPages): a card of the same
+        // page would repeat it, and the verbatim-note guard below does not catch a block truncated by
+        // misc.page_injection_max_chars or sharing its budget with another page - in production that is
+        // every turn of such a chat.
+        return false;
+    }
+    if (context_dedup::anyNameOpened(opened, [&] {
+            AVector<AString> names;
+            names << context_dedup::noteNameKey(page.title);
+            names << context_dedup::noteNameKey(page.fileName);
+            for (const auto& alias : page.aliases) {
+                names << context_dedup::noteNameKey(alias);
+            }
+            return names;
+        }())) {
+        // a page_read result is already in the context: the card would repeat it
+        return false;
+    }
+    if (page.note.contains("｜")) {
+        // U+FF5C fullwidth vertical bar is leaked tool-call markup: never inject it
+        return false;
+    }
+    if (!page.note.empty() && ranges::any_of(recentMessages, [&](const IOpenAIChat::Message& m) {
+            return m.role != IOpenAIChat::Message::Role::SYSTEM_PROMPT && m.content.contains(page.note);
+        })) {
+        // the page's text is already in the context verbatim - including it again makes no sense
+        return false;
+    }
+    if (onCooldown.indexOf(pageCooldownKey(page)).hasValue()) {
+        return false;
+    }
+    return true;
+}
+
+/**
+ * @brief The page cards of the names trigger: the pages the incoming message names by a long name, with the
+ *       guards applied ({@link pageCardAllowed}), at most MAX_PAGE_CARDS.
  */
 PageCards buildPageCards(
-    Diary& diary, const IOpenAIChat::Session& recentMessages, const IOpenAIChat::Message& incoming, const ADeque<AString>& onCooldown) {
+    const NamedPages& named, AStringView incoming, const IOpenAIChat::Session& recentMessages,
+    const ADeque<AString>& onCooldown) {
     if (!config().diaryInjectionNames) {
         return {};
     }
     const auto opened = context_dedup::openedNotes(recentMessages);
     const auto maxChars = config().diaryInjectionNameChars;
-    // held alive here: the named pages point into the listing
-    const auto pages = diary.pages().list();
     PageCards result;
-    for (const auto& named : namedPages(diary, pages, incoming.content)) {
+    for (const auto& longNamed : named.regular) {
         if (result.count >= MAX_PAGE_CARDS) {
             break;
         }
-        const auto& page = *named.page;
-        if (context_dedup::anyNameOpened(opened, [&] {
-                AVector<AString> names;
-                names << context_dedup::noteNameKey(page.title);
-                names << context_dedup::noteNameKey(page.fileName);
-                for (const auto& alias : page.aliases) {
-                    names << context_dedup::noteNameKey(alias);
-                }
-                return names;
-            }())) {
-            // a page_read result is already in the context: the card would repeat it
-            continue;
-        }
-        if (page.note.contains("｜")) {
-            // U+FF5C fullwidth vertical bar is leaked tool-call markup: never inject it
-            continue;
-        }
-        if (!page.note.empty() && ranges::any_of(recentMessages, [&](const IOpenAIChat::Message& m) {
-                return m.role != IOpenAIChat::Message::Role::SYSTEM_PROMPT && m.content.contains(page.note);
-            })) {
-            // the page's text is already in the context verbatim - including it again makes no sense
-            continue;
-        }
-        if (onCooldown.indexOf(pageCooldownKey(page)).hasValue()) {
+        const auto& page = *longNamed.page;
+        if (!pageCardAllowed(page, incoming, opened, recentMessages, onCooldown)) {
             continue;
         }
         result.cards += pageCard(page, maxChars);
@@ -437,8 +511,32 @@ PageCards buildPageCards(
 
 bool DiaryInjection::enabled() const {
     const auto& cfg = config();
-    return (cfg.diaryInjectionMaxEntries != 0 || cfg.diaryInjectionNames || cfg.diaryInjectionReasoning) &&
+    return (cfg.diaryInjectionMaxEntries != 0 || cfg.diaryInjectionNames || cfg.diaryInjectionReasoning ||
+            cfg.diaryInjectionShortAliases) &&
            !mDiary.list().empty();
+}
+
+void DiaryInjection::startPageVectorWarmup(std::size_t dimension) {
+    {
+        std::unique_lock lock(mWarmupLock);
+        if (mPageVectorWarmupRunning) {
+            return;   // a warm-up is already filling the gaps: at most one set of requests in flight
+        }
+        mPageVectorWarmupRunning = true;
+    }
+    mAsync << mDiary.warmPageVectors(dimension).onFinally([this] {
+        std::unique_lock lock(mWarmupLock);
+        mPageVectorWarmupRunning = false;
+    });
+}
+
+void DiaryInjection::logGateRequestFailure(const AException& e) {
+    std::unique_lock lock(mWarmupLock);
+    if (!mGateFailedLogged) {
+        mGateFailedLogged = true;
+        mLogger.warn(LOG_TAG) << "Short-alias gate: can't embed the incoming message, the confirmation is skipped "
+                                 "for this turn: " << e;
+    }
 }
 
 AFuture<AString> DiaryInjection::build(IOpenAIChat::Session recentMessages) {
@@ -490,6 +588,29 @@ AFuture<AString> DiaryInjection::build(IOpenAIChat::Session recentMessages) {
         }
     }
 
+    // One whole-word scan over the message for both page triggers: the long-name pages of the names trigger
+    // and the short-alias candidates of the page-rank confirmation. The listing is held alive here: the named
+    // pages point into it. A turn that carries a short-alias candidate needs the message embedding for the
+    // rank gate: the gate owns its request over the incoming text - and only that text, the measured rule
+    // ranks with the message alone, never with the message probe's three-message vector - started here,
+    // before anything is awaited, the way the reasoning probe starts its own. A provider that fails the
+    // request outright is tolerated the same way a mid-flight failure is (logGateRequestFailure): the gate
+    // is optional by nature, the turn loses its confirmation and nothing else.
+    NamedPages named;
+    AVector<Pages::Page> pages;
+    AOptional<AFuture<std::valarray<double>>> shortAliasVector;
+    if (config().diaryInjectionNames || config().diaryInjectionShortAliases) {
+        pages = mDiary.pages().list();
+        named = namedPages(mDiary, pages, tail.last().content);
+        if (!named.shortAliases.empty() && config().diaryInjectionShortAliases) {
+            try {
+                shortAliasVector = mOpenAI.embedding({ .config = config().embedding }, tail.last().content);
+            } catch (const AException& e) {
+                logGateRequestFailure(e);
+            }
+        }
+    }
+
     AVector<Diary::EntryExAndRelatedness> candidates;
     if (maxEntries > 0) {
         auto queryVector = co_await *messageVector;
@@ -515,11 +636,95 @@ AFuture<AString> DiaryInjection::build(IOpenAIChat::Session recentMessages) {
     // memory was needed and the message named a page; the message-embedding cards clearly help on about
     // 10% of all turns whatever their relatedness). Their budget is additive to the entry-card budget.
     std::size_t pageCardCount = 0;
-    auto pageCards = buildPageCards(mDiary, recentMessages, tail.last(), onCooldown);
+    auto pageCards = buildPageCards(named, tail.last().content, recentMessages, onCooldown);
     cards += pageCards.cards;
     pageCardCount = pageCards.count;
     for (auto& key : pageCards.cooldownKeys) {
         injectedNow << std::move(key);
+    }
+
+    // The short-alias confirmation (misc.diary_injection_short_aliases): a page the message names by a 3-4
+    // codepoint name is carded only when the page-rank gate confirms it.
+    //
+    // Alex2772 (22 Dec 2026): the gate is measured, on 300 real turns: a bare 3-4 codepoint name matched
+    // whole-word reads in its ordinary meaning on 12 of the 31 alias turns (~39% wrong loads); with the gate
+    // - the aliased page inside the top-k of the message-vs-page cosine ranking (k = 10, every page ranked by
+    // the cosine between the embedding of the incoming message and the page's own title+note vector) - the
+    // precision was 1.00 (17 of 17 pairs) and the recall 36% of the genuine nickname mentions, and the base
+    // signal alone equalled or beat every fusion with lexical or route signals, so v1 needs no lexical index,
+    // no route vectors and no model call beyond embeddings.
+    std::size_t shortAliasCardCount = 0;
+    if (!named.shortAliases.empty() && config().diaryInjectionShortAliases) {
+        // the query of the gate is the embedding of the incoming message alone - the trigger's own request,
+        // started above, before anything was awaited. Never the message probe's three-message vector: that
+        // one is a different, unmeasured query, and the rule ranks with the message.
+        std::valarray<double> queryVector;
+        bool gateQueryReady = true;
+        try {
+            queryVector = co_await *shortAliasVector;
+        } catch (const AException& e) {
+            // the gate is optional by nature: the failed request costs this turn its confirmation and
+            // nothing else - the message probe above and the entry cards are unaffected (a request refused
+            // outright never reaches here: the catch at the creation site answered it)
+            gateQueryReady = false;
+            logGateRequestFailure(e);
+        }
+
+        // the gate ranks every page of the listing, so it needs the full set of page vectors: one missing,
+        // stale (a note edited in Obsidian) or of another dimension (the embedding model was switched) and
+        // the ranking would be a lottery. Skip the confirmation for this turn - a turn never waits for the
+        // whole set - and fill the gaps in the background (at most one warm-up in flight).
+        if (gateQueryReady) {
+            struct Ranked {
+                double cosine;
+                const Pages::Page* page;
+            };
+            bool warm = true;
+            AVector<Ranked> ranking;
+            for (const auto& page : pages) {
+                if (auto vector = mDiary.pageVector(page, queryVector.size())) {
+                    ranking << Ranked { .cosine = util::cosine_similarity(queryVector, *vector), .page = &page };
+                } else {
+                    warm = false;
+                    break;
+                }
+            }
+            if (!warm) {
+                startPageVectorWarmup(queryVector.size());
+                std::unique_lock lock(mWarmupLock);
+                if (!mNotWarmLogged) {
+                    mNotWarmLogged = true;
+                    mLogger.info(LOG_TAG) << "Short-alias confirmation skipped: the page vectors are not warm yet, "
+                                             "warming up in the background";
+                }
+            } else {
+                // the candidate pages ranked inside the top-k fire (subject to the names trigger's guards); the
+                // rest are left out - the gate is what separates a nickname reading from an ordinary-word one
+                std::stable_sort(ranking.begin(), ranking.end(),
+                                 [](const Ranked& a, const Ranked& b) { return a.cosine > b.cosine; });
+                const auto opened = context_dedup::openedNotes(recentMessages);
+                const auto maxChars = config().diaryInjectionNameChars;
+                const auto topK = config().diaryInjectionShortAliasTopK;
+                for (const auto& shortNamed : named.shortAliases) {
+                    if (pageCardCount + shortAliasCardCount >= MAX_PAGE_CARDS) {
+                        break;   // the budget is shared with the names trigger
+                    }
+                    const auto rankIt =
+                        ranges::find_if(ranking, [&](const Ranked& ranked) { return ranked.page == shortNamed.page; });
+                    AUI_ASSERT(rankIt != ranking.end());   // every listing page is ranked
+                    if (std::distance(ranking.begin(), rankIt) >= std::ptrdiff_t(topK)) {
+                        continue;   // outside the top-k: nothing fires
+                    }
+                    const auto& page = *shortNamed.page;
+                    if (!pageCardAllowed(page, tail.last().content, opened, recentMessages, onCooldown)) {
+                        continue;
+                    }
+                    cards += pageCard(page, maxChars);
+                    injectedNow << pageCooldownKey(page);
+                    ++shortAliasCardCount;
+                }
+            }
+        }
     }
 
     const auto budget = maxEntries * (maxChars + INJECTION_CARD_FIXED_OVERHEAD);
@@ -633,9 +838,9 @@ AFuture<AString> DiaryInjection::build(IOpenAIChat::Session recentMessages) {
     if (cards.empty()) {
         co_return "";
     }
-    const auto logLine =
-        "Diary injection: {} page card(s) (names), {} reasoning card(s), {} entry card(s) (embedding); {} chars"_format(
-            pageCardCount, reasoningCardCount, messageCardCount, cards.length());
+    const auto logLine = "Diary injection: {} page card(s) (names), {} page card(s) (short aliases), {} reasoning "
+                         "card(s), {} entry card(s) (embedding); {} chars"_format(
+                           pageCardCount, shortAliasCardCount, reasoningCardCount, messageCardCount, cards.length());
     mLogger.info(LOG_TAG) << logLine;
     co_return cards;
 }

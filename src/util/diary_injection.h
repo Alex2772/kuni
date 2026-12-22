@@ -2,6 +2,7 @@
 
 #include "AUI/Common/ADeque.h"
 #include "AUI/Logging/ALogger.h"
+#include "AUI/Thread/AAsyncHolder.h"
 #include "AUI/Thread/AMutex.h"
 #include "Diary.h"
 #include "IOpenAIChat.h"
@@ -37,10 +38,22 @@
  * the message probe: see the comment in contextEmbedding. The cards block stays one block: every
  * trigger feeds it, and the whole block is still prepended once per incoming message.
  *
+ * Alex2772 (22 Dec 2026): with misc.diary_injection_short_aliases (off by default) a name of 3-4
+ * codepoints - too short for the names trigger - fires too, but only through the page-rank gate: the
+ * aliased page must rank inside the top-k (misc.diary_injection_short_alias_top_k) of the
+ * message-vs-page cosine ranking, the measured separator of nickname readings from ordinary-word ones
+ * (a bare short name is wrong ~39% of the time; with the gate the precision was 1.00 at k = 10 on 300
+ * real turns). The gate ranks every page of the vault, so the pages carry vectors of their own in the
+ * embedding sidecar (Diary::pageVector, keyed in a page/ keyspace, invalidated by an edit of the
+ * note); a turn never waits for the whole set - while Diary::warmPageVectors fills the gaps in the
+ * background, the confirmation is skipped for the turn. The gate is optional by nature: a failed
+ * embedding request of its own costs the turn its confirmation, never the build - the message and the
+ * reasoning probes are untouched.
+ *
  * Knobs (misc.diary_injection_*) are read live from the config; every trigger is off by default:
- * misc.diary_injection_max_entries = 0 turns the message-embedding trigger off, and the name and
- * the reasoning triggers are off by default too (misc.diary_injection_names,
- * misc.diary_injection_reasoning). enabled()
+ * misc.diary_injection_max_entries = 0 turns the message-embedding trigger off, and the name, the
+ * reasoning and the short-alias triggers are off by default too (misc.diary_injection_names,
+ * misc.diary_injection_reasoning, misc.diary_injection_short_aliases). enabled()
  * is true when any trigger is on and the diary is not empty; when it is false, build() returns an
  * empty string without touching the embedding
  * endpoint. With max_entries = 0 and the name trigger on, only page cards are built and no
@@ -116,6 +129,23 @@ public:
     AFuture<AString> build(IOpenAIChat::Session recentMessages);
 
 private:
+    /**
+     * @brief Starts the page-vector warm-up ({@link Diary::warmPageVectors}) unless one is already in
+     *       flight: at most one warm-up of this injection runs at a time, so its embedding requests stay
+     *       one in flight.
+     */
+    void startPageVectorWarmup(std::size_t dimension);
+
+    /**
+     * @brief Logs the gate's failed embedding request once: the skip-the-turn rule of the short-alias gate.
+     * @details
+     * Answers both failure paths - the request refused outright (the call throws) and the request failed
+     * mid-flight (the future completes with an exception). The gate is optional by nature, so the failure
+     * costs this turn its confirmation and nothing else; one warn line per injection lifetime, not one per
+     * turn.
+     */
+    void logGateRequestFailure(const AException& e);
+
     Diary& mDiary;
     IOpenAIChat& mOpenAI;
     ALogger& mLogger;
@@ -129,4 +159,34 @@ private:
      */
     ADeque<AString> mRecentlyInjected;
     ASpinlockMutex mCooldownLock;
+
+    /**
+     * @brief Whether a page-vector warm-up is in flight; guarded by mWarmupLock.
+     */
+    bool mPageVectorWarmupRunning = false;
+
+    /**
+     * @brief Whether the "page vectors are not warm yet" info line has been logged once; guarded by
+     *       mWarmupLock.
+     */
+    bool mNotWarmLogged = false;
+
+    /**
+     * @brief Whether the gate's failed embedding request has been logged once; guarded by mWarmupLock.
+     */
+    bool mGateFailedLogged = false;
+
+    /**
+     * @brief Guards the warm-up state above: the proxy serves client requests on several threads.
+     */
+    ASpinlockMutex mWarmupLock;
+
+    /**
+     * @brief Holds the running page-vector warm-up: destroyed futures cancel, so the warm-up dies with
+     *       the injection.
+     * @details
+     * Declared last: the holder's destructor waits for the tasks it holds, so the warm-up coroutine stops
+     * before the members above are gone.
+     */
+    AAsyncHolder mAsync;
 };

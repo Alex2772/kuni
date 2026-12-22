@@ -54,7 +54,13 @@ reply). Two more default-off triggers feed the same cards block: `misc.diary_inj
 title or alias the incoming message names as whole words, case-insensitively (at most two pages, before the entry
 cards, the excerpt bounded by `misc.diary_injection_name_chars`); in the same A/B its page cards clearly helped 11% of
 the time and scored 49 : 50 against no injection. A name standing in a tag attribute (a sender name), inside a
-`<system_reminder>` or inside a `<page>` block the chat-open injection puts into the message never triggers.
+`<system_reminder>` or inside a `<page>` block the chat-open injection puts into the message never triggers, and a
+page the chat-open injection already put into the message as a block is not carded again.
+`misc.diary_injection_short_aliases` (off by default) extends the same page cards to names of 3–4 codepoints — short
+nicknames like «Лис» the 5-codepoint floor ignores — but fires only when the aliased page ranks inside the top-k
+(`misc.diary_injection_short_alias_top_k`, 10) of the message-vs-page cosine ranking, which needs a vector for every
+page (kept in the embedding sidecar, invalidated when the page is edited): while those vectors warm up in the
+background, a turn skips the confirmation instead of waiting.
 `misc.diary_injection_reasoning` embeds the previous turn's own reasoning (the first assistant message with a reasoning
 between the previous user message and the incoming one) and adds at most one entry card before the message-probe
 cards; the reasoning never mixes into the message probe's query. Its cards clearly helped 24% of the time, and against

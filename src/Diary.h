@@ -536,6 +536,53 @@ public:
     AFuture<EmbedMissingResult> embedMissingDigests(AVector<Digests::Digest> digests);
 
     /**
+     * @brief The exact text a page's whole-text embedding is computed over: the title and the note.
+     * @details
+     * The one definition shared by the page-vector reader ({@link pageVector}) and the warm-up ({@link
+     * warmPageVectors}): the sidecar record's fingerprint (see {@link EmbeddingStore}) is taken over this
+     * string, so an edit made in Obsidian invalidates the stored vector without a model call.
+     */
+    [[nodiscard]]
+    static AString pageEmbeddingInput(const Pages::Page& page) {
+        return page.title + "\n" + page.note;
+    }
+
+    /**
+     * @brief The sidecar key of a page vector: the `page/` prefix over the page's file stem.
+     * @details
+     * The same trick the injection's pageCooldownKey uses: a file stem - and so an entry id or a digest id -
+     * can never carry the prefix, so the three keyspaces of one sidecar folder cannot collide.
+     */
+    [[nodiscard]]
+    static AString pageVectorKey(AStringView fileStem) { return "page/{}"_format(fileStem); }
+
+    /**
+     * @brief The page's stored vector when the sidecar holds a record that is current for the page's current
+     *       text ({@link pageEmbeddingInput}) and has the expected dimension.
+     * @details
+     * The read-only half of the lazy page-vector path - the page analogue of the record check in {@link
+     * entryIsRelated}. Never talks to the embedding endpoint and writes nothing. Nullopt means "not warm":
+     * the caller may schedule {@link warmPageVectors} and carry on without the vector.
+     */
+    [[nodiscard]]
+    AOptional<std::valarray<double>> pageVector(const Pages::Page& page, std::size_t dimension) const;
+
+    /**
+     * @brief Warm-up of the page vectors: the pages whose sidecar records are missing, stale or of another
+     *       dimension are embedded and stored, one page at a time.
+     * @details
+     * The lazy path of the short-alias confirmation of the injection (misc.diary_injection_short_aliases): a
+     * turn must never wait for the whole page set, so the gaps are filled here, off the turn's critical path,
+     * the way {@link embedMissing} fills the entries' gaps - over the same endpoint, through the same {@link
+     * EmbeddingGate} (at most one request of this warm-up in flight), the record stored with the fingerprint
+     * of {@link pageEmbeddingInput}. The `dimension` is the vector size the confirmation ranks with (the
+     * caller passes its query vector's size): a record of another dimension - the embedding model was
+     * switched - counts as missing and is replaced. A request that fails is retried by the next warm-up;
+     * nothing fails the caller. Returns how many requests were made (zero when the set was already warm).
+     */
+    AFuture<std::size_t> warmPageVectors(std::size_t dimension);
+
+    /**
      * @brief Stamps the fingerprint of each note's current embedding input into its fingerprintless sidecar record,
      *       keeping the stored vector: the adoption of the old-format records without a single embedding request.
      * @details
@@ -872,6 +919,17 @@ private:
 
     [[nodiscard]]
     APath pathTo(AStringView fileStem) const { return mInit.diaryDir / "{}.md"_format(fileStem); }
+
+    /**
+     * @brief The page's sidecar record when it is current for the page's current text; nullopt otherwise.
+     * @details
+     * The one staleness rule for both readers of the page vectors ({@link pageVector} and {@link
+     * warmPageVectors}): {@link EmbeddingStore::isCurrent} over the fingerprint of {@link pageEmbeddingInput};
+     * a fingerprintless record (not written by this code) is trusted only while the page file has not changed
+     * since the record was written, the way the entries' records are.
+     */
+    [[nodiscard]]
+    AOptional<EmbeddingStore::Record> currentPageRecord(const Pages::Page& page) const;
 
     std::list<EntryEx> parseAndRead();
 };

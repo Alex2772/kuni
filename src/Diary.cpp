@@ -647,6 +647,60 @@ AFuture<Diary::EmbedMissingResult> Diary::embedMissing(AVector<AString> ids) {
     co_return result;
 }
 
+AOptional<EmbeddingStore::Record> Diary::currentPageRecord(const Pages::Page& page) const {
+    auto stored = mEmbeddingStore.load(pageVectorKey(page.fileName));
+    if (!stored) {
+        return std::nullopt;
+    }
+    if (EmbeddingStore::isCurrent(*stored,
+                                  EmbeddingStore::fingerprint(pageEmbeddingInput(page)),
+                                  stored->inputFingerprint == 0
+                                      ? util::modifiedAt(mPages.directory() / "{}.md"_format(page.fileName))
+                                      : 0)) {
+        return stored;
+    }
+    return std::nullopt;
+}
+
+AOptional<std::valarray<double>> Diary::pageVector(const Pages::Page& page, std::size_t dimension) const {
+    if (auto record = currentPageRecord(page); record && record->wholeText.size() == dimension) {
+        return std::move(record->wholeText);
+    }
+    return std::nullopt;
+}
+
+AFuture<std::size_t> Diary::warmPageVectors(std::size_t dimension) {
+    std::size_t requested = 0;
+    for (const auto& page : mPages.list()) {
+        if (auto record = currentPageRecord(page); record && record->wholeText.size() == dimension) {
+            continue;   // warm: the next confirmation ranks with this vector
+        }
+        const auto input = pageEmbeddingInput(page);
+        const auto inputFingerprint = EmbeddingStore::fingerprint(input);
+        // a slot of the shared gate bounds the request (one page at a time: the next acquire happens only
+        // after this one is released); it is released on every path (exceptions and cancelled coroutines
+        // included) by the slot's destructor
+        auto slot = co_await mEmbeddingGate->acquire();
+        ++requested;
+        try {
+            // rounded through float32 on receipt: what is ranked here is also what the store writes and every
+            // later query reads back
+            auto embedding = EmbeddingStore::storedPrecision(
+                co_await openAI()->embedding({ .config = config().embedding }, input));
+            mEmbeddingStore.store(pageVectorKey(page.fileName),
+                                  EmbeddingStore::Record {
+                                    .wholeText = std::move(embedding),
+                                    .inputFingerprint = inputFingerprint,
+                                  });
+        } catch (const AException& e) {
+            // the page stays without a vector and is retried by the next warm-up; never fail the whole run
+            ALogger::warn(LOG_TAG) << "warmPageVectors: can't generate the page vector of " << page.fileName
+                                   << ": " << e;
+        }
+    }
+    co_return requested;
+}
+
 Diary::MissingEmbeddings Diary::findEmbeddingsMissing(bool scanEntries, bool scanDigests) {
     ALOG_TRACE(LOG_TAG) << "findEmbeddingsMissing: entries " << scanEntries << ", digests " << scanDigests;
     MissingEmbeddings result;

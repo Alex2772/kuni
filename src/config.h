@@ -31,6 +31,8 @@
   X(bool, diaryInjectionReasoning, false, "misc.diary_injection_reasoning") \
   X(float, diaryInjectionReasoningMinRelatedness, 0.75f, "misc.diary_injection_reasoning_min_relatedness") \
   X(size_t, diaryInjectionMaxAgeDays, 0, "misc.diary_injection_max_age_days") \
+  X(bool, diaryInjectionShortAliases, false, "misc.diary_injection_short_aliases") \
+  X(size_t, diaryInjectionShortAliasTopK, 10, "misc.diary_injection_short_alias_top_k") \
   X(int, pageInjectionMaxChars, 2000, "misc.page_injection_max_chars") \
   X(bool, linkifyPageAliases, false, "misc.linkify_page_aliases") \
   X(float, diaryPlagiarismThreshold, 0.97, "misc.diary_plagiarism_threshold") \

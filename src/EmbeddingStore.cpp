@@ -161,6 +161,8 @@ void EmbeddingStore::store(AStringView id, const Record& record) const {
     // write via a temporary file so an interrupted store never leaves a half-record behind
     mDir.makeDirs();
     auto target = pathTo(id);
+    // a prefixed keyspace (`page/<stem>`) is one folder deep inside the store: it may not exist yet
+    target.parent().makeDirs();
     auto temp = target.string() + ".tmp";
     {
         AFileOutputStream out(temp);
