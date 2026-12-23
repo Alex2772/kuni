@@ -1,8 +1,8 @@
 //
-// Tests for the entry_read tool: verbatim entry output plus the usage counter bump.
+// Tests for the diary_read tool: verbatim entry output plus the usage counter bump.
 //
 
-#include "tools/entry_read.h"
+#include "tools/diary_read.h"
 #include "../OpenAIMock.h"
 #include "../common.h"
 #include "AUI/Thread/AAsyncHolder.h"
@@ -80,12 +80,12 @@ const Diary::EntryEx* findEntry(const Diary& diary, AStringView id) {
 TEST(EntryReadTest, ToolMetadata) {
     auto openAI = _new<OpenAIMock>();
     Diary diary({.diaryDir = makeDiaryDir("entry_read_diary"), .openAI = openAI});
-    auto tool = tools::entryRead(diary);
+    auto tool = tools::diaryRead(diary);
 
-    EXPECT_EQ(tool.name, "entry_read");
+    EXPECT_EQ(tool.name, "diary_read");
     EXPECT_FALSE(tool.description.empty());
-    EXPECT_TRUE(tool.parameters.required.contains("id"));
-    EXPECT_TRUE(tool.parameters.properties.contains("id"));
+    EXPECT_TRUE(tool.parameters.required.contains("note"));
+    EXPECT_TRUE(tool.parameters.properties.contains("note"));
 }
 
 TEST(EntryReadTest, ReturnsVerbatimBodyAndBumpsUsage) {
@@ -100,10 +100,10 @@ TEST(EntryReadTest, ReturnsVerbatimBodyAndBumpsUsage) {
     // reading must not consult the embedding model.
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryRead(diary);
+    auto tool = tools::diaryRead(diary);
     OpenAITools tools {};
 
-    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"id", "1739000001"} })));
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { { "note", "1739000001" } })));
 
     EXPECT_TRUE(result.contains("<diary_entry id=\"1739000001\">")) << "result = " << result;
     EXPECT_TRUE(result.contains("</diary_entry>")) << "result = " << result;
@@ -131,10 +131,10 @@ TEST(EntryReadTest, FindsByFileStemSuffix) {
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryRead(diary);
+    auto tool = tools::diaryRead(diary);
     OpenAITools tools {};
 
-    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"id", "1739000001.md"} })));
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { { "note", "1739000001.md" } })));
 
     EXPECT_TRUE(result.contains("<diary_entry id=\"1739000001\">")) << "result = " << result;
 }
@@ -151,7 +151,7 @@ void writeMigratedFixture(const APath& diaryDir) {
 }
 
 OpenAITools::Ctx ctxForName(OpenAITools& tools, AStringView name) {
-    return ctxFor(tools, AJson::Object { {"id", AString(name) } });
+    return ctxFor(tools, AJson::Object { { "note", AString(name) } });
 }
 
 }   // namespace
@@ -165,7 +165,7 @@ TEST(EntryReadTest, OpensByNoteName) {
     // the by-name read resolves from the listing: it must not consult the embedding model.
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryRead(diary);
+    auto tool = tools::diaryRead(diary);
     OpenAITools tools {};
 
     auto result =
@@ -195,7 +195,7 @@ TEST(EntryReadTest, OpensByNoteNameWithMdSuffix) {
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryRead(diary);
+    auto tool = tools::diaryRead(diary);
     OpenAITools tools {};
 
     auto result =
@@ -214,7 +214,7 @@ TEST(EntryReadTest, OpensDateNamedEntryById) {
     // a date-titled note keeps its numeric id in the frontmatter: the id lookup must keep working.
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryRead(diary);
+    auto tool = tools::diaryRead(diary);
     OpenAITools tools {};
 
     auto result = util::await_synchronously(tool.handler(ctxForName(tools, "1739000100")));
@@ -231,7 +231,7 @@ TEST(EntryReadTest, OpensByFoldedNoteName) {
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryRead(diary);
+    auto tool = tools::diaryRead(diary);
     OpenAITools tools {};
 
     // another letter case: the exact lookup misses, the folded pass resolves the name
@@ -253,7 +253,7 @@ TEST(EntryReadTest, UnknownNameStillSuggestsClosestEntries) {
         return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0, 0.0 });
     });
 
-    auto tool = tools::entryRead(diary);
+    auto tool = tools::diaryRead(diary);
     OpenAITools tools {};
 
     auto result =
@@ -278,10 +278,10 @@ TEST(EntryReadTest, UnknownIdSuggestsClosestEntries) {
         return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0, 0.0 });
     });
 
-    auto tool = tools::entryRead(diary);
+    auto tool = tools::diaryRead(diary);
     OpenAITools tools {};
 
-    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"id", "9999999"} })));
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { { "note", "9999999" } })));
 
     EXPECT_TRUE(result.contains("not found")) << "result = " << result;
     // hints: both entries are among the closest few.
@@ -304,10 +304,10 @@ TEST(EntryReadTest, ListsCitingDigestsHighestLevelFirst) {
     // reading (and the citing-digests line) must not consult the embedding model.
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryRead(diary);
+    auto tool = tools::diaryRead(diary);
     OpenAITools tools {};
 
-    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"id", "1739000000"} })));
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { { "note", "1739000000" } })));
 
     EXPECT_TRUE(result.contains("</diary_entry>")) << "result = " << result;
     // the line ends the output, highest level first; the digests are named as notes
@@ -329,10 +329,10 @@ TEST(EntryReadTest, OmitsTheLineWhenNothingCitesTheEntry) {
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryRead(diary);
+    auto tool = tools::diaryRead(diary);
     OpenAITools tools {};
 
-    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"id", "1739000000"} })));
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { { "note", "1739000000" } })));
 
     EXPECT_TRUE(result.contains("Белка кормит хорька.")) << "result = " << result;
     EXPECT_FALSE(result.contains("часть дайджеста")) << "result = " << result;
@@ -350,10 +350,10 @@ TEST(EntryReadTest, CitingDigestIsListedOnceForSeveralSpellings) {
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryRead(diary);
+    auto tool = tools::diaryRead(diary);
     OpenAITools tools {};
 
-    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"id", "1739000000"} })));
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { { "note", "1739000000" } })));
 
     EXPECT_EQ(countOccurrences(result, "часть дайджеста"), 1) << "result = " << result;
     EXPECT_TRUE(result.contains("[[digest-L1-0001 Неделя]]")) << "result = " << result;
@@ -390,7 +390,7 @@ namespace {
                 IOpenAIChat::Message::ToolCall {
                   .id = "call_1",
                   .type = "function",
-                  .function = { .name = "entry_read", .arguments = argsJson },
+                  .function = { .name = "diary_read", .arguments = argsJson },
                 },
             },
         };
@@ -411,7 +411,50 @@ namespace {
         };
     }
 
-    // The context holds entry_read of X by its id; the new call addresses X by its note name - other arguments, the
+    TEST(EntryReadTest, ResolvesWikilinksAndRequiresDisambiguationForMatchingNotes) {
+        auto openAI = _new<OpenAIMock>();
+        Diary diary({ .diaryDir = makeDiaryDir("diary_read_ambiguous"), .openAI = openAI });
+        saveEntry(diary, "1739000001", "A diary entry.");
+        diary.pages().save(Pages::Page { .title = "1739000001", .aliases = { "Workshop" }, .note = "A page." });
+        EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+        ToolsDedupGuard on(true);
+        auto tool = tools::diaryRead(diary);
+        OpenAITools tools {};
+        auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { { "note", "1739000001" } })));
+        EXPECT_TRUE(result.contains("ambiguous"));
+        EXPECT_TRUE(result.contains("./" + findEntry(diary, "1739000001")->fileStemOrId()));
+        EXPECT_TRUE(result.contains("pages/1739000001"));
+        EXPECT_EQ(findEntry(diary, "1739000001")->metadata.usageCount, 0);
+
+        auto page = util::await_synchronously(
+            tool.handler(ctxFor(tools, AJson::Object { { "note", "[[pages/Workshop|my note]]" } })));
+        EXPECT_TRUE(page.contains("<page title=\"1739000001\""));
+        EXPECT_TRUE(page.contains("A page."));
+        const auto context = contextWithRead(R"({"note":"pages/1739000001"})", page);
+        auto entry = util::await_synchronously(
+            tool.handler(ctxIn(tools, AJson::Object { { "note", "[[./1739000001.md]]" } }, context)));
+        EXPECT_TRUE(entry.contains("A diary entry."));
+        EXPECT_EQ(findEntry(diary, "1739000001")->metadata.usageCount, 1);
+    }
+
+    TEST(EntryReadTest, RecognizesAnEarlierLegacyReaderCall) {
+        auto openAI = _new<OpenAIMock>();
+        Diary diary({ .diaryDir = makeDiaryDir("diary_read_legacy_context"), .openAI = openAI });
+        saveEntry(diary, "1739000001", "A diary entry.");
+        EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+        ToolsDedupGuard on(true);
+        auto tool = tools::diaryRead(diary);
+        OpenAITools tools {};
+        auto context = contextWithRead(
+            R"({"id":"1739000001"})", "<diary_entry id=\"1739000001\">\nA diary entry.\n</diary_entry>");
+        context.first().tool_calls.first().function.name = "entry_read";
+        auto result = util::await_synchronously(
+            tool.handler(ctxIn(tools, AJson::Object { { "note", "[[1739000001]]" } }, context)));
+        EXPECT_TRUE(result.contains("not repeated"));
+        EXPECT_EQ(findEntry(diary, "1739000001")->metadata.usageCount, 0);
+    }
+
+    // The context holds diary_read of X by its id; the new call addresses X by its note name - other arguments, the
     // same note. The stub names the note; the other entry reads normally.
     TEST(EntryReadTest, DedupOnStubsAReadOfANoteAlreadyInContext) {
         auto openAI = _new<OpenAIMock>();
@@ -423,33 +466,34 @@ namespace {
         EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
         const auto context = contextWithRead(
-            R"({"id": "1739000100"})",
+            R"({"note": "1739000100"})",
             "<diary_entry id=\"1739000100\">\nМефодий принёс орехи и кормил белку в парке.\n</diary_entry>");
 
-        auto tool = tools::entryRead(diary);
+        auto tool = tools::diaryRead(diary);
         OpenAITools tools {};
 
             ToolsDedupGuard on(true);
-        auto byName = util::await_synchronously(
-            tool.handler(ctxIn(tools, AJson::Object { {"id", "2026-07-05 14-30-00 Мефодий кормит белку"} }, context)));
+            auto byName = util::await_synchronously(tool.handler(
+                ctxIn(tools, AJson::Object { { "note", "2026-07-05 14-30-00 Мефодий кормит белку" } }, context)));
 
-        EXPECT_EQ(byName,
-                  "[[2026-07-05 14-30-00 Мефодий кормит белку]] is already in the context above (opened with "
-                  "#entry_read); not repeated.")
-            << "result = " << byName;
-        EXPECT_FALSE(byName.contains("орехи")) << "result = " << byName;
+            EXPECT_EQ(
+                byName,
+                "[[2026-07-05 14-30-00 Мефодий кормит белку]] is already in the context above (opened with "
+                "#diary_read); not repeated.")
+                << "result = " << byName;
+            EXPECT_FALSE(byName.contains("орехи")) << "result = " << byName;
 
-        // the stub must not count as reading: no bump on the stubbed note
-        Diary verify({.diaryDir = diaryDir, .openAI = openAI});
-        const auto* stubbed = findEntry(verify, "1739000100");
-        ASSERT_NE(stubbed, nullptr);
-        EXPECT_EQ(stubbed->metadata.usageCount, 0);
+            // the stub must not count as reading: no bump on the stubbed note
+            Diary verify({ .diaryDir = diaryDir, .openAI = openAI });
+            const auto* stubbed = findEntry(verify, "1739000100");
+            ASSERT_NE(stubbed, nullptr);
+            EXPECT_EQ(stubbed->metadata.usageCount, 0);
 
-        // another note reads normally
-        auto other =
-        util::await_synchronously(tool.handler(ctxIn(tools, AJson::Object { {"id", "1739000101"} }, context)));
-        EXPECT_TRUE(other.contains("<diary_entry id=\"1739000101\">")) << "result = " << other;
-        EXPECT_TRUE(other.contains("Прохор и Лара гуляли по парку до темноты.")) << "result = " << other;
+            // another note reads normally
+            auto other = util::await_synchronously(
+                tool.handler(ctxIn(tools, AJson::Object { { "note", "1739000101" } }, context)));
+            EXPECT_TRUE(other.contains("<diary_entry id=\"1739000101\">")) << "result = " << other;
+            EXPECT_TRUE(other.contains("Прохор и Лара гуляли по парку до темноты.")) << "result = " << other;
     }
 
     // A partial (cut off) or a failed earlier read does not put the note into the context: the new read runs.
@@ -463,25 +507,25 @@ namespace {
         // the partial path resolves from the listing, it never embeds anything
         EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-        auto tool = tools::entryRead(diary);
+        auto tool = tools::diaryRead(diary);
         OpenAITools tools {};
         ToolsDedupGuard on(true);
 
         // truncated: the opening tag without the closing one
-        const auto truncated = contextWithRead(R"({"id": "1739000001"})",
-                                               "<diary_entry id=\"1739000001\">\nEntry about the river trip.");
-        auto result =
-            util::await_synchronously(tool.handler(ctxIn(tools, AJson::Object { {"id", "1739000001"} }, truncated)));
+        const auto truncated = contextWithRead(
+            R"({"note": "1739000001"})", "<diary_entry id=\"1739000001\">\nEntry about the river trip.");
+        auto result = util::await_synchronously(
+            tool.handler(ctxIn(tools, AJson::Object { { "note", "1739000001" } }, truncated)));
         EXPECT_TRUE(result.contains("<diary_entry id=\"1739000001\">")) << "result = " << result;
         EXPECT_TRUE(result.contains("</diary_entry>")) << "result = " << result;
         EXPECT_TRUE(result.contains("Entry about the river trip.")) << "result = " << result;
         EXPECT_FALSE(result.contains("not repeated")) << "result = " << result;
 
         // failed: the not-found answer of the same call
-        const auto failed =
-            contextWithRead(R"({"id": "1739000001"})",
-                            "Diary entry \"1739000001\" not found. Closest entries: 1739000001, 1739000002.");
-        result = util::await_synchronously(tool.handler(ctxIn(tools, AJson::Object { {"id", "1739000001"} }, failed)));
+        const auto failed = contextWithRead(
+            R"({"note": "1739000001"})",
+            "Diary entry \"1739000001\" not found. Closest entries: 1739000001, 1739000002.");
+        result = util::await_synchronously(tool.handler(ctxIn(tools, AJson::Object { { "note", "1739000001" } }, failed)));
         EXPECT_TRUE(result.contains("<diary_entry id=\"1739000001\">")) << "result = " << result;
         EXPECT_TRUE(result.contains("Entry about the river trip.")) << "result = " << result;
         EXPECT_FALSE(result.contains("not repeated")) << "result = " << result;

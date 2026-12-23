@@ -8,7 +8,7 @@
 
 #include "tools/proxy_tool_set.h"
 #include "tools/entry_grep.h"
-#include "tools/entry_read.h"
+#include "tools/diary_read.h"
 #include "tools/entry_search.h"
 
 #include "../OpenAIMock.h"
@@ -123,7 +123,7 @@ TEST(ToolsDedupTest, KnobOffOutputsAreByteIdentical) {
     Diary diary({.diaryDir = diaryDir, .openAI = openAI});
     saveDedupFixture(diary);
 
-    auto read = tools::entryRead(diary);
+    auto read = tools::diaryRead(diary);
     auto grep = tools::entryGrep(diary);
     auto search = tools::entrySearch(diary);
     OpenAITools tools {};
@@ -134,13 +134,14 @@ TEST(ToolsDedupTest, KnobOffOutputsAreByteIdentical) {
     });
 
     const auto context = contextWith(
-        callIn("call_1", "entry_read", R"({"id": "1000"})"),
+        callIn("call_1", "diary_read", R"({"note": "1000"})"),
         "<diary_entry id=\"1000\">\nПолка для специй у окна.\n</diary_entry>");
 
     ToolsDedupGuard off(false);
 
-    const auto readWithout = util::await_synchronously(read.handler(ctxFor(tools, AJson::Object { {"id", "1000"} })));
-    const auto readWith = util::await_synchronously(read.handler(ctxIn(tools, AJson::Object { {"id", "1000"} }, context)));
+    const auto readWithout =
+        util::await_synchronously(read.handler(ctxFor(tools, AJson::Object { { "note", "1000" } })));
+    const auto readWith = util::await_synchronously(read.handler(ctxIn(tools, AJson::Object { { "note", "1000" } }, context)));
     EXPECT_EQ(readWithout, readWith);
 
     const auto grepArgs = AJson::Object { {"pattern", "полк"} };
@@ -271,7 +272,7 @@ TEST(ToolsDedupTest, FlagIsSetOnReadersAndSearchesOnly) {
 
     auto tools = tools::proxyToolSet(diary, openAI, {}, std::nullopt);
 
-    for (const char* name : { "entry_read", "page_read", "digest_read", "entry_grep", "entry_search" }) {
+    for (const char* name : { "diary_read", "entry_grep", "entry_search" }) {
         EXPECT_TRUE(tools.handlers().at(name).dedupWhenRepeated) << name << " must carry the dedup flag";
     }
     for (const char* name : { "ask", "page_find", "digest_overview" }) {
@@ -285,17 +286,17 @@ TEST(ToolsDedupTest, FlagIsSetOnReadersAndSearchesOnly) {
         EXPECT_FALSE(entry["function"].contains("dedupWhenRepeated"))
             << entry["function"]["name"].asString() << " serialised the dedup flag";
     }
-    // entry_read's serialised schema carries exactly the fields it had before the flag existed
+    // diary_read's serialised schema carries exactly the fields it had before the flag existed
     const auto readJson = [&] {
         for (const auto& entry : asJson.asArray()) {
-            if (entry["function"]["name"].asString() == "entry_read") {
+            if (entry["function"]["name"].asString() == "diary_read") {
                 return entry["function"];
             }
         }
         return AJson();
     }();
     for (const char* key : { "type", "name", "description", "parameters", "strict" }) {
-        EXPECT_TRUE(readJson.contains(key)) << "entry_read lost the " << key << " field";
+        EXPECT_TRUE(readJson.contains(key)) << "diary_read lost the " << key << " field";
     }
     EXPECT_FALSE(readJson.contains("dedupWhenRepeated"));
 }

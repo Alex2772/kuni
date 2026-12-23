@@ -52,7 +52,7 @@ TEST(PageInjectionTest, LoadsPageBySubjectId) {
 
     EXPECT_TRUE(result.contains("<page title=\"Лиса\" id=\"200\" aliases=\"Пётр Смирнов, FoxRunner\">")) << result;
     EXPECT_TRUE(result.contains("Соседка сверху, любит кошек.")) << result;
-    EXPECT_TRUE(result.contains("Use #page_read to open this page in full.")) << result;
+    EXPECT_TRUE(result.contains("Use #diary_read to open this page in full.")) << result;
     // the page is loaded once: the name fallback is for pages without an id, so it loads nothing here
     EXPECT_EQ(occurrences(result, "<page "), 1u) << result;
     EXPECT_FALSE(result.contains("spoof_warning")) << result;

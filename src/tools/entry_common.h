@@ -15,7 +15,7 @@
 #include "util/word_stems.h"
 
 // Alex2772 (10 Dec 2026):
-// The model browses raw diary entries itself (entry_search/entry_read/entry_grep) instead of
+// The model browses raw diary entries itself (entry_search/entry_grep/diary_read) instead of
 // delegating to the summarising `ask` sub-agent: reading a memory in first person beats reading a
 // retelling of it. These helpers are shared by that tool family.
 
@@ -130,7 +130,7 @@ struct TimelineEntry {
     AString day;
 
     /**
-     * @brief The full note name, exactly what #entry_read accepts.
+     * @brief The full note name, exactly what #diary_read accepts.
      */
     AString name;
 };

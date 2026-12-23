@@ -379,7 +379,7 @@ TEST_F(WorkerDiaryInjectionTest, InjectsSingleMostRelatedEntry) {
     EXPECT_TRUE(content.contains(ID_A));
     EXPECT_TRUE(content.contains("rel=1.00"));
     EXPECT_TRUE(content.contains("Canteen salad story"));
-    EXPECT_TRUE(content.contains("entry_read({}) opens the full entry; entry_search searches more"_format(ID_A)));
+    EXPECT_TRUE(content.contains("diary_read({}) opens the full entry; entry_search searches more"_format(ID_A)));
     EXPECT_FALSE(content.contains(ID_B));
     EXPECT_FALSE(content.contains("Unrelated note"));
     // the original message is still there, right after the card
@@ -438,7 +438,7 @@ TEST_F(WorkerDiaryInjectionTest, CardsSurviveToolRounds) {
     ON_CALL(*mOpenAI, chatStreaming(testing::_, testing::_)).WillByDefault([this](IOpenAIChat::Params, IOpenAIChat::Session session) {
         mCaptured << CapturedRequest { .session = std::move(session) };
         if (mCaptured.size() == 1) {
-            return makeToolCallResponse("entry_read", R"({"id": "1700000001"})");
+            return makeToolCallResponse("diary_read", R"({"note": "1700000001"})");
         }
         return makeWaitToolCallResponse();
     });
@@ -655,7 +655,7 @@ TEST_F(WorkerDiaryInjectionTest, PageCardForNamedTitleAndAlias) {
     const auto& first = capturedSession(0).last().content;
     EXPECT_TRUE(first.startsWith("<diary_page title=\"Лиса Хитрюга\">")) << first;
     EXPECT_TRUE(first.contains("Соседка сверху. Кормит голубей с балкона."));
-    EXPECT_TRUE(first.contains("page_read(\"Лиса Хитрюга\") opens the full page"));
+    EXPECT_TRUE(first.contains("diary_read(\"Лиса Хитрюга\") opens the full page"));
     EXPECT_TRUE(first.contains("</diary_page>"));
     EXPECT_EQ(occurrences(first, "<diary_page title="), 1u);
     EXPECT_EQ(occurrences(first, "<diary_entry id="), 0u);
@@ -752,7 +752,7 @@ TEST_F(WorkerDiaryInjectionTest, SharedNameResolvesToMostLinkedPage) {
 }
 
 // ---------------------------------------------------------------------------
-// A page already opened in the context (a complete page_read result is there)
+// A page already opened in the context (a complete diary_read result is there)
 // is skipped; a page whose text is in the context verbatim is skipped too.
 // ---------------------------------------------------------------------------
 TEST_F(WorkerDiaryInjectionTest, PageAlreadyInContextIsSkipped) {
@@ -761,7 +761,7 @@ TEST_F(WorkerDiaryInjectionTest, PageAlreadyInContextIsSkipped) {
     saveEntry(ID_A, "Canteen salad story\nWe were laughing about the salad incident the whole day.", { 1.0, 0.0, 0.0 });
     savePage("Лиса Хитрюга", {}, "Соседка сверху.");
 
-    // a page_read round in the context: the call and its complete result (the result text is shortened
+    // a diary_read round in the context: the call and its complete result (the result text is shortened
     // on purpose, so the verbatim filter alone cannot explain the skip)
     IOpenAIChat::Session session;
     session << IOpenAIChat::Message {
@@ -772,7 +772,7 @@ TEST_F(WorkerDiaryInjectionTest, PageAlreadyInContextIsSkipped) {
           .id = "call_1",
           .index = 0,
           .type = "function",
-          .function = { .name = "page_read", .arguments = R"({"title": "Лиса Хитрюга"})" },
+          .function = { .name = "diary_read", .arguments = R"({"note": "Лиса Хитрюга"})" },
         },
       },
     };
@@ -784,7 +784,7 @@ TEST_F(WorkerDiaryInjectionTest, PageAlreadyInContextIsSkipped) {
     session << IOpenAIChat::Message { .role = IOpenAIChat::Message::Role::USER, .content = "Лиса Хитрюга опять шумит" };
     EXPECT_EQ(buildInjection(session), "");
 
-    // the page's text verbatim in the context (no page_read, just quoted): skipped as well
+    // the page's text verbatim in the context (no diary_read, just quoted): skipped as well
     IOpenAIChat::Session quoted;
     quoted << IOpenAIChat::Message { .role = IOpenAIChat::Message::Role::USER, .content = "Соседка сверху." };
     quoted << IOpenAIChat::Message { .role = IOpenAIChat::Message::Role::USER, .content = "Лиса Хитрюга опять шумит" };
@@ -807,7 +807,7 @@ TEST_F(WorkerDiaryInjectionTest, PageCardExcerptCutInCodepoints) {
     const auto cards = buildInjection(session);
 
     // the excerpt holds 7 of the 10 'ё' and the truncation mark - whole characters only
-    EXPECT_TRUE(cards.contains("<diary_page title=\"Лиса Хитрюга\">\nёёёёёёё…\npage_read")) << cards;
+    EXPECT_TRUE(cards.contains("<diary_page title=\"Лиса Хитрюга\">\nёёёёёёё…\ndiary_read")) << cards;
     EXPECT_FALSE(cards.contains("ёёёёёёёё")) << cards;
 }
 
@@ -886,7 +886,7 @@ TEST_F(WorkerDiaryInjectionTest, PageInTheMessageBlockIsNotCarded) {
 
 // ---------------------------------------------------------------------------
 // The card is not recognised as an opened page by the context_dedup helpers:
-// it is not a <page> block, so a real page_read is never answered with "already
+// it is not a <page> block, so a real diary_read is never answered with "already
 // in the context above" because of it.
 // ---------------------------------------------------------------------------
 TEST_F(WorkerDiaryInjectionTest, PageCardIsNotAnOpenedPage) {
@@ -1374,7 +1374,7 @@ TEST_F(WorkerDiaryInjectionTest, ComposesHeaderAndPagesIntoTheMessage) {
     // header, then the loaded pages, then the body: the notification pipeline's "Current time" line follows
     const AString expected =
         header + "\n" + "<page title=\"Лиса\" id=\"200\" aliases=\"Пётр Смирнов, FoxRunner\">\n" +
-        "Соседка сверху, любит кошек.\n" + "Use #page_read to open this page in full.\n</page>\n" +
+        "Соседка сверху, любит кошек.\n" + "Use #diary_read to open this page in full.\n</page>\n" +
         " You see last messages:\n<message message_id=\"1\">мяу</message>";
     EXPECT_TRUE(content.startsWith(expected)) << content;
     EXPECT_TRUE(content.contains("\nCurrent time:")) << content;
@@ -1633,7 +1633,7 @@ TEST_F(WorkerDiaryInjectionTest, ShortAliasFiresWhenPageRanksInsideTopK) {
     const auto second = util::await_synchronously(injection.build(sessionWith(message)));
     EXPECT_TRUE(second.startsWith("<diary_page title=\"Лиса Хитрюга\">")) << second;
     EXPECT_TRUE(second.contains("Соседка сверху. Кормит голубей с балкона.")) << second;
-    EXPECT_TRUE(second.contains("page_read(\"Лиса Хитрюга\") opens the full page")) << second;
+    EXPECT_TRUE(second.contains("diary_read(\"Лиса Хитрюга\") opens the full page")) << second;
     EXPECT_TRUE(second.contains("</diary_page>")) << second;
     EXPECT_EQ(occurrences(second, "<diary_entry id="), 0u);
     // the page was embedded exactly once across both turns
@@ -1804,7 +1804,7 @@ TEST_F(WorkerDiaryInjectionTest, ShortAliasSharedGuardsApply) {
     DiaryInjection injection({ .diary = mApp->diary(), .openAI = *mOpenAI });
     EXPECT_EQ(util::await_synchronously(injection.build(sessionWith("Лис у стены опять шумит"))), "");   // warm-up
 
-    // a complete page_read result is in the context: no card
+    // a complete diary_read result is in the context: no card
     IOpenAIChat::Session opened;
     opened << IOpenAIChat::Message {
       .role = IOpenAIChat::Message::Role::ASSISTANT,
@@ -1814,7 +1814,7 @@ TEST_F(WorkerDiaryInjectionTest, ShortAliasSharedGuardsApply) {
           .id = "call_1",
           .index = 0,
           .type = "function",
-          .function = { .name = "page_read", .arguments = R"({"title": "Лиса Хитрюга"})" },
+          .function = { .name = "diary_read", .arguments = R"({"note": "Лиса Хитрюга"})" },
         },
       },
     };

@@ -24,7 +24,7 @@ OpenAITools::Tool tools::pageFind(Diary& diary) {
                        "A numeric query also matches ids. "
                        "Several matches come with the page that the most notes link to first - the main page about "
                        "the thing. When exactly one page matches, it is returned in full right away. Use "
-                       "#page_read to open a page.",
+                       "#diary_read to open a page.",
         .parameters =
             {
                 .properties =

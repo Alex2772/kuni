@@ -344,7 +344,7 @@ TEST(OpenAIChat, SessionFromJsonPreservesRoles) {
         {"role": "system", "content": "You are a test assistant."},
         {"role": "user", "content": "кто такая лиса?"},
         {"role": "assistant", "content": "", "tool_calls": [
-            {"id": "call_1", "type": "function", "function": {"name": "entry_read", "arguments": "{}"}}]},
+            {"id": "call_1", "type": "function", "function": {"name": "diary_read", "arguments": "{}"}}]},
         {"role": "tool", "tool_call_id": "call_1", "content": "entry body"}
     ])";
     const auto session = aui::from_json<IOpenAIChat::Session>(AJson::fromString(R));

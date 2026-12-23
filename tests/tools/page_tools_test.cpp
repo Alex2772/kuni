@@ -1,9 +1,9 @@
 //
-// Tests for the page_find and page_read tools.
+// Tests for the page_find and diary_read tools.
 //
 
 #include "tools/page_find.h"
-#include "tools/page_read.h"
+#include "tools/diary_read.h"
 #include "tools/entry_grep.h"
 #include "tools/page_common.h"
 
@@ -147,7 +147,7 @@ TEST(PageFindTest, SingleMatchReturnsPageInFull) {
     auto tool = tools::pageFind(f.diary);
     auto result = f.run(tool, AJson::Object { { "query", "лиса" } });
 
-    // the same output as page_read: page block, links and attached entries
+    // the same output as diary_read: page block, links and attached entries
     EXPECT_TRUE(result.contains("<page title=\"Лиса\" id=\"123456789\"")) << result;
     EXPECT_TRUE(result.contains("Соседка сверху. См. [[Курсы английского]].")) << result;
     EXPECT_TRUE(result.contains("page \"Курсы английского\"")) << result;
@@ -169,11 +169,11 @@ TEST(PageFindTest, MultipleMatchesListedAsCards) {
 
 TEST(PageReadTest, ToolMetadata) {
     Fixture f;
-    auto tool = tools::pageRead(f.diary);
-    EXPECT_EQ(tool.name, "page_read");
+    auto tool = tools::diaryRead(f.diary);
+    EXPECT_EQ(tool.name, "diary_read");
     EXPECT_FALSE(tool.description.empty());
-    EXPECT_TRUE(tool.parameters.required.contains("title"));
-    EXPECT_TRUE(tool.parameters.properties.contains("title"));
+    EXPECT_TRUE(tool.parameters.required.contains("note"));
+    EXPECT_TRUE(tool.parameters.properties.contains("note"));
 }
 
 TEST(PageReadTest, OpensPageInFullWithLinksAndAttachedEntries) {
@@ -192,8 +192,8 @@ TEST(PageReadTest, OpensPageInFullWithLinksAndAttachedEntries) {
     f.saveEntry("1739000002", "ЛИСА опять кормила хорька соседей");
     f.saveEntry("1739000000", "Совершенно посторонняя запись про погоду");
 
-    auto tool = tools::pageRead(f.diary);
-    auto result = f.run(tool, AJson::Object { { "title", "Лиса" } });
+    auto tool = tools::diaryRead(f.diary);
+    auto result = f.run(tool, AJson::Object { { "note", "Лиса" } });
 
     EXPECT_TRUE(result.contains("<page title=\"Лиса\" id=\"123456789\" aliases=\"Пётр Смирнов\">")) << result;
     EXPECT_TRUE(result.contains("Соседка сверху. См. [[Курсы английского]] и [[Барсик]].")) << result;
@@ -223,8 +223,8 @@ TEST(PageReadTest, MoreThanThirtyAttachedEntriesGetOverflowLine) {
         f.saveEntry("{}"_format(1739000000 + i), "Запись номер {} про соседку сверху и её хорька"_format(i), { 123456789 });
     }
 
-    auto tool = tools::pageRead(f.diary);
-    auto result = f.run(tool, AJson::Object { { "title", "Лиса" } });
+    auto tool = tools::diaryRead(f.diary);
+    auto result = f.run(tool, AJson::Object { { "note", "Лиса" } });
 
     EXPECT_TRUE(result.contains("<entries_attached total=\"35\" shown=\"30\"")) << result;
     EXPECT_TRUE(result.contains("5 more: use entry_search / entry_grep")) << result;
@@ -234,8 +234,8 @@ TEST(PageReadTest, UnknownTitleSuggestsExistingPages) {
     Fixture f;
     f.savePage({ .title = "Лиса", .note = "Соседка сверху." });
 
-    auto tool = tools::pageRead(f.diary);
-    auto result = f.run(tool, AJson::Object { { "title", "Незнакомец" } });
+    auto tool = tools::diaryRead(f.diary);
+    auto result = f.run(tool, AJson::Object { { "note", "Незнакомец" } });
 
     EXPECT_TRUE(result.contains("not found")) << result;
     EXPECT_TRUE(result.contains("Лиса")) << result;
@@ -246,12 +246,12 @@ TEST(PageReadTest, OpensByAliasAndFileName) {
     f.savePage({ .title = "Лиса", .aliases = AStringVector { "Пётр Смирнов" }, .properties = { Pages::Property { .key = "id", .value = "123456789" } },
                  .note = "Соседка сверху, любит кошек." });
 
-    auto tool = tools::pageRead(f.diary);
+    auto tool = tools::diaryRead(f.diary);
 
-    auto byAlias = f.run(tool, AJson::Object { { "title", "пётр смирнов" } });
+    auto byAlias = f.run(tool, AJson::Object { { "note", "пётр смирнов" } });
     EXPECT_TRUE(byAlias.contains("<page title=\"Лиса\"")) << byAlias;
 
-    auto byFileName = f.run(tool, AJson::Object { { "title", "Лиса.md" } });
+    auto byFileName = f.run(tool, AJson::Object { { "note", "Лиса.md" } });
     EXPECT_FALSE(byFileName.contains("not found")) << byFileName;
 }
 
@@ -297,13 +297,13 @@ TEST(PageReadTest, StatesInboundCount) {
                 "# Лиса и хорёк\n[[Лиса]] кормит хорька.\n## Sources\n- [[2025-06-01 00-00-00 Deleted]]\n");
     f.savePage({ .title = "Белка", .note = "Старшая сестра. См. [[Лиса]]." });
 
-    auto tool = tools::pageRead(f.diary);
-    auto result = f.run(tool, AJson::Object { { "title", "Лиса" } });
+    auto tool = tools::diaryRead(f.diary);
+    auto result = f.run(tool, AJson::Object { { "note", "Лиса" } });
 
     EXPECT_TRUE(result.contains("4 notes link to this page: #entry_grep \"[[Лиса]]\" finds them.")) << result;
 
     // nobody links to Белка: the count line is not printed at all
-    auto belka = f.run(tool, AJson::Object { { "title", "Белка" } });
+    auto belka = f.run(tool, AJson::Object { { "note", "Белка" } });
     EXPECT_FALSE(belka.contains("notes link to this page")) << belka;
 }
 
@@ -539,35 +539,35 @@ TEST(SearchRank, SeesTheLinksOfARebuiltPage) {
 
 namespace {
 
-    // =====================================================================
-    // misc.tools_dedup, rule 2 for #page_read: a read of a page whose complete content the context already holds
-    // answers with a one-line reference instead of the content. The ToolsDedupGuard is the one shared with the
-    // whole file (declared next to the Fixture above).
-    // =====================================================================
+// =====================================================================
+// misc.tools_dedup, rule 2 for #diary_read: a read of a page whose complete content the context already holds
+// answers with a one-line reference instead of the content. The ToolsDedupGuard is the one shared with the
+// whole file (declared next to the Fixture above).
+// =====================================================================
 
-    /**
-     * @brief An assistant reader call and its result - the shape one read sits in the context in.
-     */
-    IOpenAIChat::Session contextWithRead(const AString& argsJson, const AString& result) {
-        IOpenAIChat::Session session;
-        session << IOpenAIChat::Message {
+/**
+ * @brief An assistant reader call and its result - the shape one read sits in the context in.
+ */
+IOpenAIChat::Session contextWithRead(const AString& argsJson, const AString& result) {
+    IOpenAIChat::Session session;
+    session << IOpenAIChat::Message {
             .role = IOpenAIChat::Message::Role::ASSISTANT,
             .content = {},
             .tool_calls = {
                 IOpenAIChat::Message::ToolCall {
                   .id = "call_1",
                   .type = "function",
-                  .function = { .name = "page_read", .arguments = argsJson },
+                  .function = { .name = "diary_read", .arguments = argsJson },
                 },
             },
         };
-        session << IOpenAIChat::Message {
-            .role = IOpenAIChat::Message::Role::TOOL,
-            .content = result,
-            .tool_call_id = "call_1",
-        };
-        return session;
-    }
+    session << IOpenAIChat::Message {
+        .role = IOpenAIChat::Message::Role::TOOL,
+        .content = result,
+        .tool_call_id = "call_1",
+    };
+    return session;
+}
 
     AString runIn(const OpenAITools::Tool& tool, OpenAITools& tools, AJson args, const IOpenAIChat::Session& context) {
         return util::await_synchronously(tool.handler(OpenAITools::Ctx {
@@ -587,20 +587,19 @@ namespace {
         EXPECT_CALL(*f.openAI, embedding(testing::_, testing::_)).Times(0);
 
         // the context holds the page opened by its alias; the new call uses the title - other arguments, the same page
-        const auto context =
-            contextWithRead(R"({"title": "Пётр Смирнов"})",
-                            "<page title=\"Лиса\">\nСоседка сверху. См. [[Курсы английского]].\n</page>");
+        const auto context = contextWithRead(
+            R"({"note": "Пётр Смирнов"})", "<page title=\"Лиса\">\nСоседка сверху. См. [[Курсы английского]].\n</page>");
 
-        auto tool = tools::pageRead(f.diary);
+        auto tool = tools::diaryRead(f.diary);
         ToolsDedupGuard on(true);
 
-        auto byTitle = runIn(tool, f.tools, AJson::Object { {"title", "Лиса"} }, context);
-        EXPECT_EQ(byTitle, "[[Лиса]] is already in the context above (opened with #page_read); not repeated.")
+        auto byTitle = runIn(tool, f.tools, AJson::Object { { "note", "Лиса" } }, context);
+        EXPECT_EQ(byTitle, "[[Лиса]] is already in the context above (opened with #diary_read); not repeated.")
             << "result = " << byTitle;
         EXPECT_FALSE(byTitle.contains("Соседка сверху")) << "result = " << byTitle;
 
         // the page that is not in the context reads normally
-        auto other = runIn(tool, f.tools, AJson::Object { {"title", "Курсы английского"} }, context);
+        auto other = runIn(tool, f.tools, AJson::Object { { "note", "Курсы английского" } }, context);
         EXPECT_TRUE(other.contains("<page title=\"Курсы английского\">")) << "result = " << other;
         EXPECT_TRUE(other.contains("Ходить по вторникам после работы.")) << "result = " << other;
     }

@@ -221,8 +221,9 @@ when a chat opens it only resolves the page references (the chat's id, the sende
 loaded and composed into the message by the notification cycle itself (`page_injection::injectPages`), whatever
 the channel is. Kuni herself is the application's part that knows both.
 
-The model reaches all of it through tools that hand over the raw notes — `entry_search`, `entry_read`, `entry_grep`,
-`page_find`, `page_read`, `digest_overview`, `digest_read` — next to the summarising `ask`. `entry_grep` is the one
+The model reaches all of it through tools that hand over the raw notes — `entry_search`, `entry_grep`, `page_find`, `digest_overview`, and `diary_read` — next to the summarising `ask`.
+`diary_read` takes one `note` (an ID, name, alias or `[[wikilink]]`), and resolves the note among entries, pages and
+digests. If names collide, it lists the matching relative paths. `entry_grep` is the one
 exact-text search over every kind of note — entries, digests and pages alike: a single `pattern`, a list of `any_of`
 terms (any of them matches) or a list of `all_of` terms (every one required). A hit is a link and the passage that
 answers the query: the heading `## [[name]]` is exactly the name the read tool takes, so the model opens the link it
@@ -240,7 +241,7 @@ matching notes are shown and pointing at `titles_by_day=true` — entry_grep's d
 matching diary entry as one line with its date and time, grouped by day, oldest first, up to 300 of them. A page the
 query names by its exact title or alias — compared compactly, as `page_find` compares names — is the first hit even
 when its text matches none of the words. `entry_search` is the semantic first call on most questions, and its cards
-are hits of the same shape: the heading `## [[name]]` is exactly the name `entry_read` accepts, one attribute line
+are hits of the same shape: the heading `## [[name]]` is exactly the name `diary_read` accepts, one attribute line
 under it keeps `id=`, `relatedness=`, a `page="…"` attribute per shown page the entry is attached to and the read
 stats (one line, so a reader that parses `id=` keeps working), and the passage below is the place of the entry that
 matches the query's words — the same windows and word-boundary bolding as `entry_grep`, at most three lines and
@@ -259,7 +260,7 @@ form of the same word. Set it to false to match the exact spelling only. The pag
 as before): a value of 1 or more shows a page named by the query as a compact card — the heading, its aliases
 and the passage of the page's lines around the query's words within the budget, then an open hint. The per-page
 tail answers to `misc.search_page_tail_cards` (default 10, as before; a negative value means the default, 0
-lists no tail cards). `entry_read`
+lists no tail cards). When opening a raw entry, `diary_read`
 ends with a «часть дайджеста» line listing the digests that cite the entry, highest level first — answered from the
 digests listing's source map, the sources of every digest resolved once per listing and dropped with it (the same
 map the link bonus builds on), never written into the entry. The reason is the same one sentence that governs the
@@ -647,7 +648,7 @@ If `web_search` is enabled, the proxied session benefits from Kuni's web search 
 - **Injects system prompt & hidden context** — prepends the system prompt, hidden tool call history, and Kuni-specific
   tool definitions before forwarding the request to the upstream LLM.
 - **Handles tool calls transparently** — when the LLM returns tool calls (e.g. `#ask`, `#entry_search`,
-  `#entry_read`), the proxy executes them locally and feeds the results back in follow-up requests. The client never
+  `#diary_read`), the proxy executes them locally and feeds the results back in follow-up requests. The client never
   sees the raw tool call round-trips — it just receives the final response.
 - **Streams via SSE** — responses are streamed back to the client using Server-Sent Events. The `StreamingFilter`
   strips out tool-call artefacts and synthesises a clean `data: [DONE]` terminator.

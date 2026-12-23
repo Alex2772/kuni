@@ -16,7 +16,7 @@ OpenAITools::Tool tools::digestOverview(Diary& diary) {
                        "summaries kuni pyramid-build makes over groups of your diary entries. One line each: id, "
                        "level, how many sources it covers, the title and the first line of the digest. Use it to "
                        "refresh the big picture of what you remember without reading thousands of raw entries; "
-                       "follow up with #digest_read on a promising id, then with #entry_read on its sources.",
+                       "follow up with #diary_read on a promising id or its sources.",
         .parameters =
             {
                 .properties = {},

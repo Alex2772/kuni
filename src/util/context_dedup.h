@@ -21,33 +21,67 @@
 
 namespace context_dedup {
 
+enum class NoteKind { ENTRY, PAGE, DIGEST };
+
 /**
  * @brief A reader tool whose complete result puts a note "in the context": the opening and closing markers of its
  *        successful output. A result missing either marker is partial (cut off) and does not count.
  */
 struct Reader {
     AStringView toolName;
+    NoteKind kind;
     AStringView openTag;
     AStringView closeTag;
 };
 
 inline constexpr std::array READERS {
-    Reader { .toolName = "entry_read", .openTag = "<diary_entry", .closeTag = "</diary_entry>" },
-    Reader { .toolName = "page_read", .openTag = "<page ", .closeTag = "</page>" },
-    Reader { .toolName = "digest_read", .openTag = "<digest ", .closeTag = "</digest>" },
+    Reader { .toolName = "diary_read", .kind = NoteKind::ENTRY, .openTag = "<diary_entry", .closeTag = "</diary_entry>" },
+    Reader { .toolName = "diary_read", .kind = NoteKind::PAGE, .openTag = "<page ", .closeTag = "</page>" },
+    Reader { .toolName = "diary_read", .kind = NoteKind::DIGEST, .openTag = "<digest ", .closeTag = "</digest>" },
+    // Older conversations may still contain these calls.
+    Reader { .toolName = "entry_read", .kind = NoteKind::ENTRY, .openTag = "<diary_entry", .closeTag = "</diary_entry>" },
+    Reader { .toolName = "page_read", .kind = NoteKind::PAGE, .openTag = "<page ", .closeTag = "</page>" },
+    Reader { .toolName = "digest_read", .kind = NoteKind::DIGEST, .openTag = "<digest ", .closeTag = "</digest>" },
+};
+
+struct NoteReference {
+    AString name;
+    AOptional<NoteKind> kind;
 };
 
 /**
- * @brief The canonical name of a note: trimmed, the `.md` suffix off, case-folded (ASCII and Cyrillic) - the way
- *        the readers resolve what the model passes them, so two spellings of one note meet on this key.
+ * @brief A note reference as written in the vault: a name, id, wikilink or relative note path.
+ * @details A path disambiguates a note when several folders contain the same name. The diary's root is `./`.
  */
-inline AString noteNameKey(AStringView name) {
-    AString result = AString(name).trim(" \t");
-    if (result.endsWith(".md")) {
-        result = AString(AStringView(result).substr(0, result.length() - 3));
+inline NoteReference parseNoteReference(AStringView reference) {
+    AString name = AString(reference.trim());
+    if (name.startsWith("[[") && name.endsWith("]]")) {
+        auto target = AStringView(name).substr(2, name.length() - 4);
+        target = target.substr(0, std::min(target.find('|'), target.find('#')));
+        name = AString(target.trim());
     }
-    return util::foldCase(result);
+    AOptional<NoteKind> kind;
+    for (const auto& [prefix, prefixKind] : std::array {
+           std::pair<AStringView, NoteKind> { "./", NoteKind::ENTRY },
+           std::pair<AStringView, NoteKind> { "pages/", NoteKind::PAGE },
+           std::pair<AStringView, NoteKind> { "digests/", NoteKind::DIGEST },
+         }) {
+        if (name.startsWith(prefix)) {
+            name = AString(AStringView(name).substr(prefix.length()));
+            kind = prefixKind;
+            break;
+        }
+    }
+    if (name.endsWith(".md")) {
+        name = AString(AStringView(name).substr(0, name.length() - 3));
+    }
+    return { .name = std::move(name), .kind = kind };
 }
+
+/**
+ * @brief The canonical name of a note: trim, strip wikilink/path syntax and the `.md` suffix, then case-fold.
+ */
+inline AString noteNameKey(AStringView name) { return util::foldCase(parseNoteReference(name).name); }
 
 /**
  * @brief Parses tool-call arguments; nullopt when the model sent something that is not JSON.
@@ -120,8 +154,7 @@ inline bool hasResult(const IOpenAIChat::Session& session, AStringView toolCallI
 }
 
 /**
- * @brief The first string property of a reader call's arguments (the `id` of #entry_read / #digest_read, the
- *       `title` of #page_read), canonicalized as a note name.
+ * @brief The note reference of a reader call, including calls from older conversations, canonicalized as a name.
  */
 inline AOptional<AString> noteNameArgument(const AJson& args) {
     if (auto object = args.asObjectOpt()) {
@@ -174,17 +207,16 @@ inline bool sameCallInContext(const IOpenAIChat::Session& session, AStringView t
  * Only a complete read counts: a call whose result misses the reader's closing marker (a truncated read) or
  * failed ("not found") is left out, so a partial or failed earlier read never suppresses a real one.
  */
-inline AMap<AString, AString> openedNotes(const IOpenAIChat::Session& session) {
+inline AMap<AString, AString> openedNotes(const IOpenAIChat::Session& session, AOptional<NoteKind> kind = {}) {
     AMap<AString, AString> result;
     for (const auto& message : session) {
         if (message.role != IOpenAIChat::Message::Role::ASSISTANT) {
             continue;
         }
         for (const auto& call : message.tool_calls) {
-            const auto reader = std::find_if(READERS.begin(), READERS.end(), [&](const Reader& r) {
-                return r.toolName == call.function.name;
-            });
-            if (reader == READERS.end()) {
+            if (std::none_of(READERS.begin(), READERS.end(), [&](const Reader& r) {
+                    return r.toolName == call.function.name;
+                })) {
                 continue;
             }
             auto args = parseArguments(call.function.arguments);
@@ -198,7 +230,11 @@ inline AMap<AString, AString> openedNotes(const IOpenAIChat::Session& session) {
                     break;
                 }
             }
-            if (toolMessage == nullptr || !isCompleteRead(toolMessage->content, *reader)) {
+            if (toolMessage == nullptr || std::none_of(READERS.begin(), READERS.end(), [&](const Reader& reader) {
+                    return reader.toolName == call.function.name && (!kind || *kind == reader.kind) &&
+                           (reader.toolName != "diary_read" || toolMessage->content.startsWith(reader.openTag)) &&
+                           isCompleteRead(toolMessage->content, reader);
+                })) {
                 continue;
             }
             if (auto name = noteNameArgument(*args)) {
@@ -222,8 +258,9 @@ inline bool anyNameOpened(const AMap<AString, AString>& opened, const AVector<AS
 /**
  * @brief The tool that already opened one of the given note spellings in the conversation, or nullopt.
  */
-inline AOptional<AString> noteOpenedInContext(const IOpenAIChat::Session& session, const AVector<AString>& names) {
-    const auto opened = openedNotes(session);
+inline AOptional<AString>
+noteOpenedInContext(const IOpenAIChat::Session& session, const AVector<AString>& names, AOptional<NoteKind> kind = {}) {
+    const auto opened = openedNotes(session, kind);
     for (const auto& name : names) {
         if (auto it = opened.find(noteNameKey(name)); it != opened.end()) {
             return it->second;

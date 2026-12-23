@@ -157,7 +157,7 @@ TEST(DiaryStorageUnit, ConfidenceSurvivesRewrite) {
     const auto reloaded = diary.list().front();
     EXPECT_FLOAT_EQ(reloaded.metadata.confidence, 0.4f);
 
-    diary.save(reloaded);   // what entry_read does after bumping the usage counter
+    diary.save(reloaded);   // what diary_read does after bumping the usage counter
     const auto fileContent =
         AString::fromUtf8(AByteBuffer::fromStream(AFileInputStream(TEST_DIR / "2026-10-24 10-40-00 hello world.md")));
     EXPECT_TRUE(fileContent.contains("\nconfidence: 0.4\n")) << fileContent;

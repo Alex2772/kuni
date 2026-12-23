@@ -18,7 +18,7 @@
 
 // Alex2772 (10 Dec 2026):
 // Pages are her working notes (one mechanism for all: no fixed entity types). They are written only by
-// the mandatory dump response; these helpers are shared by the page_* tools (#page_find, #page_read)
+// the mandatory dump response; these helpers are shared by the page_* tools (#page_find, #diary_read)
 // and by the application's page injection. The diary does not know what a page's numeric key denotes;
 // the key is data Kuni writes and the diary stores, matches and prints.
 
@@ -745,7 +745,7 @@ inline AStringVector dropCollidingAliases(Pages::Page& page, const AVector<Pages
  * @details
  * #entry_search prints this head only: the cards below it already answer the query, and the newest-first attached
  * list (up to 30 lines of whatever was written last) would push those cards out of sight before the first one that
- * matters. The attached list is {@link renderPageFull}'s business (#page_read): there "what is new about this
+ * matters. The attached list is {@link renderPageFull}'s business (#diary_read): there "what is new about this
  * person" is exactly the question.
  */
 inline AString renderPageHead(Diary& diary, const Pages::Page& page) {
@@ -773,7 +773,7 @@ inline AString renderPageHead(Diary& diary, const Pages::Page& page) {
 }
 
 /**
- * @brief The full page output of #page_read (also returned by #page_find on an exactly one match): the note
+ * @brief The full page output of #diary_read (also returned by #page_find on an exactly one match): the note
  * verbatim, the resolved [[links]], how many notes link to the page, and the attached entries as compact
  * cards.
  */

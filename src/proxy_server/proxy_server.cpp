@@ -406,7 +406,7 @@ Your memory of your own past is vague, so you check your diary instead of guessi
 Your diary tools:
 - #entry_search recalls by meaning and returns cards to skim;
 - #entry_grep finds any of your notes (entries, digests, pages) by an exact word, name or phrase;
-- #entry_read opens an entry in full;
+- #diary_read opens any diary note in full;
 - #ask does the lookup for you and answers with a summary of what the diary knows.
 
 Look into the diary when:

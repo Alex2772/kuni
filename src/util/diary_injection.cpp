@@ -22,7 +22,7 @@ namespace {
 
 /**
  * @brief Fixed per-card overhead on top of the body excerpt: the opening tag (entry id and
- * relatedness), the entry_read/entry_search pointer line, the closing tag and newlines.
+ * relatedness), the diary_read/entry_search pointer line, the closing tag and newlines.
  * @details
  * Together with the excerpt budget it bounds the whole injection by
  * maxEntries * (maxChars + INJECTION_CARD_FIXED_OVERHEAD) characters. Includes headroom for entry
@@ -51,7 +51,7 @@ AStringView clipUtf8(AStringView s, size_t maxBytes) {
 
 /**
  * @brief Fixed per-card overhead of a page card on top of the note excerpt: the opening tag (title),
- *       the page_read pointer line, the closing tag and newlines. Includes headroom for long titles.
+ *       the diary_read pointer line, the closing tag and newlines. Includes headroom for long titles.
  * @details
  * Together with the excerpt budget it bounds the whole page-cards block by
  * MAX_PAGE_CARDS * (nameChars + PAGE_CARD_FIXED_OVERHEAD) characters; the block is additive to the
@@ -356,11 +356,11 @@ NamedPages namedPages(Diary& diary, const AVector<Pages::Page>& pages, AStringVi
 }
 
 /**
- * @brief One page card: the beginning of the note and a page_read pointer.
+ * @brief One page card: the beginning of the note and a diary_read pointer.
  * @details
  * Alex2772 (20 Dec 2026): the card must not be a <page>…</page> block - the repeat rules behind
  * misc.tools_dedup (util/context_dedup.h) treat a complete <page> block in the context as a fully opened
- * page and would answer a real page_read with "already in the context above". <diary_page> is the
+ * page and would answer a real diary_read with "already in the context above". <diary_page> is the
  * injection's own tag, unknown to the readers.
  *
  * Alex2772 (20 Dec 2026): the excerpt is entry_tools::excerpt - the same codepoint-budgeted formatter
@@ -374,7 +374,7 @@ AString pageCard(const Pages::Page& page, std::size_t maxChars) {
     if (!excerpt.empty()) {
         result += excerpt + "\n";
     }
-    result += "page_read(\"{}\") opens the full page\n"_format(page.title);
+    result += "diary_read(\"{}\") opens the full page\n"_format(page.title);
     result += "</diary_page>\n";
     return result;
 }
@@ -453,7 +453,7 @@ AString diaryInjectionCard(const Diary::EntryEx& entry, double relatedness, size
     if (!excerpt.empty()) {
         result += AString(excerpt) + "\n";
     }
-    result += "entry_read({}) opens the full entry; entry_search searches more\n"_format(entry.id);
+    result += "diary_read({}) opens the full entry; entry_search searches more\n"_format(entry.id);
     result += "</diary_entry>\n";
     return result;
 }
@@ -492,7 +492,7 @@ struct PageCards {
 
 /**
  * @brief Whether a page may be carded now: the guards the page triggers share - the incoming message does not
- *       already carry the page as a <page> block, not already opened in the context (a complete page_read
+ *       already carry the page as a <page> block, not already opened in the context (a complete diary_read
  *       result is there), no leaked tool-call markup in the note, the note not in the context verbatim, not on
  *       cooldown.
  */
@@ -519,7 +519,7 @@ bool pageCardAllowed(
             }
             return names;
         }())) {
-        // a page_read result is already in the context: the card would repeat it
+        // a diary_read result is already in the context: the card would repeat it
         return false;
     }
     if (page.note.contains("｜")) {

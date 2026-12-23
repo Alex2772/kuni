@@ -242,7 +242,7 @@ static const std::unordered_map<AStringView, AStringView> CONFIG_COMMENTS = {
       "made about 38% fewer tool calls per turn, and only about 3% of the entry cards helped the reply.\n"
       "Each card is prepended to the last message of the context (never to the system prompt) and\n"
       "carries the entry id, the relatedness, the entry's first line, up to\n"
-      "diary_injection_max_chars of the body and an entry_read pointer. A card lives exactly one\n"
+      "diary_injection_max_chars of the body and a diary_read pointer. A card lives exactly one\n"
       "turn: the worker removes it from the context before the next injection and before the\n"
       "context is dumped to the diary.",
     },
@@ -268,7 +268,7 @@ static const std::unordered_map<AStringView, AStringView> CONFIG_COMMENTS = {
       "misc.diary_injection_names",
       "When on (the default), a page whose title or alias the incoming message names - whole words,\n"
       "case-insensitively, Cyrillic included - is injected as a compact <diary_page> card (the beginning of\n"
-      "the note and a page_read pointer), at most two pages, in order of first occurrence, before the diary\n"
+      "the note and a diary_read pointer), at most two pages, in order of first occurrence, before the diary\n"
       "entry cards. Set it to false to turn the trigger off. The card is not a <page> block, so it never\n"
       "counts as an already opened page. A name standing in a tag attribute (a sender name) or inside a\n"
       "<system_reminder> block never triggers. With diary_injection_max_entries = 0 (the default) only page\n"
@@ -382,9 +382,9 @@ static const std::unordered_map<AStringView, AStringView> CONFIG_COMMENTS = {
     {
       "misc.tools_dedup",
       "When on (the default), the diary tools do not repeat what the conversation context already holds: a\n"
-      "reader (entry_read, page_read, digest_read) called for a note whose complete content an earlier read\n"
+      "reader (diary_read) called for a note whose complete content an earlier read\n"
       "already put into the context answers with a one-line reference instead of the content, an identical\n"
-      "repeat of a marked tool call (the diary readers and searches) is answered by a stub naming the tool,\n"
+      "repeat of a marked tool call (the diary reader and searches) is answered by a stub naming the tool,\n"
       "and a hit card of an already opened note in entry_grep or entry_search shrinks to its heading and one\n"
       "reference line (the dated index is untouched) - hundreds of tokens saved a turn. Set it to false and\n"
       "every tool output stays byte-identical to the ungated one.",
@@ -417,12 +417,12 @@ static const std::unordered_map<AStringView, AStringView> CONFIG_COMMENTS = {
       "How a page named by an entry_search query is shown. 0 (the default) shows the page's whole note as the\n"
       "head block, as before. A value of 1 or more shows the page as a compact card instead: the heading, its\n"
       "aliases and the passage of the page's lines around the query's words, cut at this many codepoints, then\n"
-      "an (open with #page_read) hint.",
+      "an (open with #diary_read) hint.",
     },
     {
       "misc.search_page_tail_cards",
       "How many of a page's remaining attached entries an entry_search result lists after its main cards (best\n"
-      "first; the newest-first list is page_read's). A negative value means the default of 10; 0 lists no tail\n"
+      "first; the newest-first list is diary_read's). A negative value means the default of 10; 0 lists no tail\n"
       "cards for that page.",
     },
     {

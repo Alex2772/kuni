@@ -1,12 +1,12 @@
 //
-// The real-run harness: the entry_grep and entry_read tool code paths over a generated scratch vault -
+// The real-run harness: the entry_grep and diary_read tool code paths over a generated scratch vault -
 // synthetic entries, hand-written digest notes with sources, two pages. There is no CLI path that invokes a
 // tool directly, so this test prints the tools' output verbatim (the report quotes it).
 //
 
 #include "tools/entry_common.h"
 #include "tools/entry_grep.h"
-#include "tools/entry_read.h"
+#include "tools/diary_read.h"
 #include <Digests.h>
 
 #include "../OpenAIMock.h"
@@ -103,7 +103,7 @@ TEST(SearchAllRealRun, GrepWithAllOfAndEntryReadOnScratchVault) {
 
     OpenAITools tools {};
     auto grepTool = tools::entryGrep(diary);
-    auto readTool = tools::entryRead(diary);
+    auto readTool = tools::diaryRead(diary);
 
     // a two-word all_of query over every note of the vault
     const AJson grepArgs = AJson::Object {
@@ -115,9 +115,9 @@ TEST(SearchAllRealRun, GrepWithAllOfAndEntryReadOnScratchVault) {
     std::cout << "===== entry_grep all_of=\"Белка, хорёк\" =====\n" << grep.toStdString() << "\n" << std::endl;
 
     // a cited entry: the output ends with the digest citing it
-    const AJson readArgs = AJson::Object { {"id", "1700000001"} };
+    const AJson readArgs = AJson::Object { { "note", "1700000001" } };
     const auto read = util::await_synchronously(readTool.handler(ctxFor(tools, readArgs)));
-    std::cout << "===== entry_read 1700000001 =====\n" << read.toStdString() << "\n" << std::endl;
+    std::cout << "===== diary_read 1700000001 =====\n" << read.toStdString() << "\n" << std::endl;
 
     EXPECT_TRUE(grep.contains("notes_matched=")) << "result = " << grep;
     EXPECT_TRUE(grep.contains("## [[digest-L1-0001 Неделя в парке]]")) << "result = " << grep;
@@ -128,7 +128,7 @@ TEST(SearchAllRealRun, GrepWithAllOfAndEntryReadOnScratchVault) {
 // The same harness over a prepared runtime vault: KUNI_REAL_RUN_DIARY names the diary directory of a scratch
 // runtime (a working directory with its own config.toml and data/, none of them in a source checkout); the test
 // skips when the variable is unset. Nothing is written but what the tools themselves write: the usage stats of
-// the entry entry_read opens. Prints the tools' output verbatim; the whole tool call is timed.
+// the entry diary_read opens. Prints the tools' output verbatim; the whole tool call is timed.
 TEST(SearchAllRealRun, OnTheRuntimeVault) {
     const auto diaryDir = []() -> APath {
         if (const auto* dir = std::getenv("KUNI_REAL_RUN_DIARY"); dir && *dir) {
@@ -147,7 +147,7 @@ TEST(SearchAllRealRun, OnTheRuntimeVault) {
 
     OpenAITools tools {};
     auto grepTool = tools::entryGrep(diary);
-    auto readTool = tools::entryRead(diary);
+    auto readTool = tools::diaryRead(diary);
 
     // the query's terms come from the vault itself: the fixture names of the scratch test occur in no real
     // diary. Two distinct words of one page: whatever the vault is, that page contains every term of the
@@ -215,14 +215,15 @@ TEST(SearchAllRealRun, OnTheRuntimeVault) {
         }
     }
     ASSERT_FALSE(citedId.empty()) << "the runtime vault has no digest citing an entry";
-    const AJson readArgs = AJson::Object { {"id", citedId} };
+    const AJson readArgs = AJson::Object { { "note", citedId } };
     const auto readBegin = std::chrono::steady_clock::now();
     const auto read = util::await_synchronously(readTool.handler(ctxFor(tools, readArgs)));
     const auto readMs =
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - readBegin).count();
-    std::cout << "===== entry_read " << citedId.toStdString() << " (" << readMs << " ms whole tool call) =====\n"
-              << read.toStdString() << "\n"
-              << std::endl;
+    std::cout
+        << "===== diary_read " << citedId.toStdString() << " (" << readMs << " ms whole tool call) =====\n"
+        << read.toStdString() << "\n"
+        << std::endl;
 
     EXPECT_TRUE(grep.contains("notes_matched=")) << "result = " << grep;
     EXPECT_TRUE(read.contains("часть дайджеста:")) << "result = " << read;

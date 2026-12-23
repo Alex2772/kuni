@@ -34,8 +34,10 @@ sleep_consolidation::Consolidator noopConsolidator() {
 }
 
 void expectReadersPresent(const OpenAITools& tools) {
-    for (const char* name : { "ask", "entry_search", "entry_read", "entry_grep", "page_find", "page_read",
-                              "digest_overview", "digest_read" }) {
+    for (const char* oldReader : { "entry_read", "page_read", "digest_read" }) {
+        EXPECT_FALSE(tools.handlers().contains(oldReader));
+    }
+    for (const char* name : { "ask", "entry_search", "diary_read", "entry_grep", "page_find", "digest_overview" }) {
         EXPECT_TRUE(tools.handlers().contains(name)) << name << " is missing from the proxy tool set";
     }
 }

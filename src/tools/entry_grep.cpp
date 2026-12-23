@@ -94,8 +94,7 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
         .description = "Finds any of YOUR notes - diary entries (long-term memory), memory digests and pages - "
                        "containing an exact word, name or phrase, case-insensitive (Latin and Cyrillic). Each hit "
                        "is a link and the passage that answers the query: the heading `## [[name]]` and the note's "
-                       "line with the words of the query in bold - open the name with #entry_read (an entry), "
-                       "#digest_read (the name starts with digest-L) or #page_read (a page). A page the query "
+                       "line with the words of the query in bold - open the name with #diary_read. A page the query "
                        "names by its exact title or alias comes first, even when its text matches none of the "
                        "terms. Use it when you need an exact match (a nickname, a place, a quote); for recalling "
                        "by meaning use #entry_search. To require several words pass them in all_of: only notes "
@@ -577,9 +576,8 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
             }
 
             // the footer: one line, the same name that stands in the brackets; the closing tag on its own line,
-            // the way #entry_read ends its result
-            out += "open the name in [[]] with #page_read (a page), #digest_read (the name starts with digest-L) "
-                   "or #entry_read (the name starts with a date)\n";
+            // the way #diary_read ends its result
+            out += "open the name in [[]] with #diary_read\n";
             // misc.grep_truncation_hint: point at the dated index when the cards cover part of the matches.
             // Inert by default: with the flag off (or nothing truncated) the output ends with the footer only.
             if (config().grepTruncationHint && shownCount < matchedCount) {

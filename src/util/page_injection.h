@@ -56,7 +56,7 @@ struct OpenChatInjection {
 
 /**
  * @brief Loads the pages by the references and formats them the way the chat-open injection always did:
- *       `<page title="…" id="…" aliases="…">` + the note truncated to the remaining budget + a #page_read
+ *       `<page title="…" id="…" aliases="…">` + the note truncated to the remaining budget + a #diary_read
  *       pointer + `</page>`.
  * @details
  * An id reference loads the first page carrying it that is not loaded yet; a name reference loads every

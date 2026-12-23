@@ -516,10 +516,8 @@ TEST(EntryGrepTest, FindsEntriesDigestsAndPages) {
     EXPECT_FALSE(result.contains("level=")) << "result = " << result;
     EXPECT_EQ(countOccurrences(result, "\n["), 0) << "result = " << result;
     // the footer: one line, the tool per name shape; the closing tag stands on its own line, the way
-    // #entry_read ends its result
-    EXPECT_TRUE(result.contains("open the name in [[]] with #page_read (a page), #digest_read (the name starts with "
-                                "digest-L) or #entry_read (the name starts with a date)\n</diary_grep>"))
-        << "result = " << result;
+    // #diary_read ends its result
+    EXPECT_TRUE(result.contains("open the name in [[]] with #diary_read\n</diary_grep>")) << "result = " << result;
 }
 
 TEST(EntryGrepTest, PageWithMoreInboundLinksRanksAbove) {
@@ -1895,14 +1893,13 @@ namespace {
      * @brief The context: the migrated entry opened by its id, the page opened by its title - both complete reads.
      */
     IOpenAIChat::Session dedupContext() {
-        auto session = contextWith("call_1",
-                                   "entry_read",
-                                   R"({"id": "1739000100"})",
-                                   "<diary_entry id=\"1739000100\">\nБелка сколотила первую полку.\n</diary_entry>");
-        session << contextWith("call_2",
-                               "page_read",
-                               R"({"title": "Полки"})",
-                               "<page title=\"Полки\">\nПолки висят в коридоре.\n</page>");
+        auto session = contextWith(
+            "call_1",
+            "diary_read",
+            R"({"note": "1739000100"})",
+            "<diary_entry id=\"1739000100\">\nБелка сколотила первую полку.\n</diary_entry>");
+        session << contextWith(
+            "call_2", "diary_read", R"({"note": "Полки"})", "<page title=\"Полки\">\nПолки висят в коридоре.\n</page>");
         return session;
     }
 

@@ -257,8 +257,8 @@ public:
      * @brief The classified sources of the digest: what each `[[wikilink]]` of its {@link Digest::links} names,
      *       decided against the diary and the digest listing (see the class docs).
      * @details
-     * One classification path for every reader: #digest_read renders from it, #entry_search's covered-check and the
-     * `sources=` count of the digest cards come from it, #entry_grep's ranking and #entry_read's citing line answer
+     * One classification path for every reader: #diary_read renders from it, #entry_search's covered-check and the
+     * `sources=` count of the digest cards come from it, #entry_grep's ranking and #diary_read's citing line answer
      * from it. The entity links of the text name pages, not notes: they are not sources and are not returned.
      *
      * A digest of the digests listing is answered from the per-listing source map ({@link classifiedSources}),
@@ -385,7 +385,7 @@ private:
          * @details
          * Alex2772 (13 Dec 2026): resolved once per listing, kept with the listing and dropped with it. Measured
          * on a real-size copy (6,482 digests x ~15 source links): classified per call, the two paths that walk
-         * every digest — the build of Diary::noteLinkCounts and the «часть дайджеста» line of #entry_read — went
+         * every digest — the build of Diary::noteLinkCounts and the «часть дайджеста» line of #diary_read — went
          * quadratic in the number of digests (minutes per tool call); the map answers each digest with the
          * sources it was resolved over when the listing was built.
          */

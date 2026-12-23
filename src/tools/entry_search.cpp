@@ -5,7 +5,7 @@
 // the entry that matches the query's words - not as a sub-agent's summary.
 //
 // The query decides what is shown, in this order: the page named by the query (the note and its links
-// only — the newest-first attached list is #page_read's answer to "what is new about this person"),
+// only — the newest-first attached list is #diary_read's answer to "what is new about this person"),
 // the digests closest to the query, the cards best first (a card carries page="…" naming the shown
 // pages it is attached to), and then, per matched page, its remaining attached entries from the pool,
 // best first. Nothing in this output is newest-first: newest-first surfaces whatever was written
@@ -115,7 +115,7 @@ AFuture<AString> relatedDigests(Diary& diary, const std::valarray<double>& query
     int index = 1;
     for (const auto& shownDigest : shown) {
         out += digest_tools::renderDigestLine(index++, *shownDigest.digest, shownDigest.sources) +
-               " (open with #digest_read)\n";
+               " (open with #diary_read)\n";
     }
     out += "</memory_digests>";
     co_return out;
@@ -187,12 +187,12 @@ pageCard(const Pages::Page& page, const AVector<search_passage::TermVariants>& t
         out += search_passage::hitPassage(lines, matchedTerms, matched, pageTermDf, CARD_PASSAGE_LINES, maxCodepoints);
         out += "\n";
     }
-    out += "(open with #page_read)";
+    out += "(open with #diary_read)";
     return out;
 }
 
 /**
- * @brief One search-engine hit of a card: the heading `## [[name]]` (the name #entry_read accepts), the
+ * @brief One search-engine hit of a card: the heading `## [[name]]` (the name #diary_read accepts), the
  *        attribute line - id, relatedness, a `page="…"` attribute per page of `pages` the entry is attached
  *        to, the read stats, one line so a reader that parses `id=` keeps working - and the passage below it.
  */
@@ -213,21 +213,20 @@ OpenAITools::Tool tools::entrySearch(Diary& diary) {
     return {
         .name = "entry_search",
         .description = "Searches YOUR diary (long-term memory) by meaning and returns search-engine hits: a "
-                       "`## [[name]]` heading - the name #entry_read accepts - id, relatedness, read stats and "
+                       "`## [[name]]` heading - the name #diary_read accepts - id, relatedness, read stats and "
                        "the passage of the entry that matches the query's words (the beginning of the entry "
                        "when none of the words occurs in it). Use it when you want to recall whether you know "
-                       "something about a person, event or topic. Follow up with #entry_read on a promising id "
+                       "something about a person, event or topic. Follow up with #diary_read on a promising id "
                        "to open the full entry. For an exact word, name or quote use #entry_grep instead. When "
                        "the query names a person or a chat you have a page about, the page's note comes first "
                        "(its links included) - the page that the most notes link to wins, so the main page of a "
                        "person outranks a page that merely shares a spelling - and a card that belongs to such "
                        "a page carries "
                        "page=\"...\" naming it; after the card list every matched page adds its remaining "
-                       "entries, best-matching first - the newest-first list of a page's entries is #page_read. "
+                       "entries, best-matching first - the newest-first list of a page's entries is #diary_read. "
                        "The memory_digests block lists digest summaries of whole areas of your "
-                       "memory that match the query: they are the briefest way in - open one with #digest_read, "
-                       "then dig into its sources with #entry_read. Asking for a note that is already in the "
-                       "context returns a one-line reference instead of the content.",
+                       "memory that match the query: they are the briefest way in - open one and follow its sources with "
+                       "#diary_read. Asking for a note that is already in the context returns a one-line reference instead of the content.",
         .parameters =
             {
                 .properties =
@@ -247,7 +246,7 @@ OpenAITools::Tool tools::entrySearch(Diary& diary) {
             // comes first, so the main page of a person outranks a page that merely shares a spelling. The page
             // comes without its attached-entries block: newest first, that block spends up to 30 lines on
             // whatever was written last before the first card that actually answers the query — it is
-            // #page_read's answer to "what is new about this person", not this tool's.
+            // #diary_read's answer to "what is new about this person", not this tool's.
             const auto pages = page_tools::pagesNamedBy(diary, query, MAX_PAGES_SHOWN);
 
             // the query is embedded once and the same vector drives both the entry ranking and the digest section:
@@ -255,7 +254,7 @@ OpenAITools::Tool tools::entrySearch(Diary& diary) {
             const auto queryEmbedding = co_await diary.openAI()->embedding({ .config = config().embedding }, query);
 
             // search only skims; it must not bump usageCount/lastUsed. The counter is bumped by
-            // #entry_read when the character actually opens the entry.
+            // #diary_read when the character actually opens the entry.
             const auto pool = co_await diary.query(
               query, queryEmbedding, {.maxEntryCount = std::max<std::size_t>(maxResults, SEARCH_POOL_SIZE)});
 
@@ -367,7 +366,7 @@ OpenAITools::Tool tools::entrySearch(Diary& diary) {
                                                          });
                 out += "\n<page_entries page=\"{}\" attached=\"{}\" shown=\"{}\">\n"_format(
                   page.title, attachedTotal, rest.size());
-                out += "the newest ones with #page_read; the rest by relatedness:\n";
+                out += "the newest ones with #diary_read; the rest by relatedness:\n";
                 for (const auto* hit : rest) {
                     if (isOpened(*hit->entry)) {
                         out += "## [[{}]]\n(already in the context above)\n\n"_format(hit->entry->fileStemOrId());

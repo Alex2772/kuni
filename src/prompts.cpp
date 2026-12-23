@@ -198,8 +198,8 @@ You are reasonably confident: answer from the context you already have, and look
 #ask is a helper subagent: it consults your memory and the internet and answers with a summary. Use it when you
 actually need more than the conversation carries - a broad "what do I know about ...", or real-time and public
 information (weather, news, etc.). When you need the notes themselves - your own words, exact dates, links to
-follow - browse your memory directly: #entry_search / #entry_read / #entry_grep for entries, #page_find /
-#page_read for pages, #digest_overview / #digest_read for digests. #ask is never a gate before a reply: answer
+follow - browse your memory directly: #entry_search / #entry_grep to find notes, #page_find for pages,
+#digest_overview for digests, and #diary_read to open any note. #ask is never a gate before a reply: answer
 from what you already have unless more is actually needed.
 
 Example: User says "привет" → just greet back.

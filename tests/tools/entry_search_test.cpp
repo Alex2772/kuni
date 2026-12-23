@@ -338,7 +338,7 @@ TEST(EntrySearchTest, DigestsBetweenPageAndCards) {
 
     EXPECT_TRUE(result.contains("<memory_digests shown=\"1\">")) << "result = " << result;
     EXPECT_TRUE(result.contains("id=digest-L1-0001")) << "result = " << result;
-    EXPECT_TRUE(result.contains("(open with #digest_read)")) << "result = " << result;
+    EXPECT_TRUE(result.contains("(open with #diary_read)")) << "result = " << result;
 
     // page -> digests -> cards. The page block ends with </entries_attached> when the page has
     // attached entries (both entries mention Anna), otherwise with </page>.
@@ -536,7 +536,7 @@ TEST(EntrySearchTest, PageCardComesWithoutAttachedEntriesBlock) {
     auto diaryDir = makeDiaryDir("entry_search_pages_diary");
     Diary diary({.diaryDir = diaryDir, .openAI = openAI});
 
-    // two entries a page_read would print as attached (they mention the page title)
+    // two entries a diary_read would print as attached (they mention the page title)
     saveEntry(diary, "1739000001", "Лиса опять кормила хорька соседей", std::valarray<double> { 1.0, 0.0, 0.0 });
     saveEntry(diary, "1739000002", "Лиса вывесила объявление о ремонте", std::valarray<double> { 1.0, 0.2, 0.0 });
     diary.pages().save(Pages::Page { .title = "Лиса", .properties = { Pages::Property { .key = "id", .value = "123456789" } }, .note = "Соседка сверху. См. [[Белка]]." });
@@ -558,7 +558,7 @@ TEST(EntrySearchTest, PageCardComesWithoutAttachedEntriesBlock) {
     EXPECT_TRUE(result.contains("Соседка сверху.")) << "result = " << result;
     EXPECT_TRUE(result.contains("[[Белка]] -> stub")) << "result = " << result;
 
-    // the newest-first attached block belongs to #page_read; entry_search does not print it
+    // the newest-first attached block belongs to #diary_read; entry_search does not print it
     EXPECT_FALSE(result.contains("<entries_attached")) << "result = " << result;
     EXPECT_LT(result.find("</page>"), result.find("<diary_search")) << "result = " << result;
 
@@ -677,9 +677,9 @@ TEST(EntrySearchTest, PerPageBlockListsTheRestByRelevanceCappedAtTen) {
     EXPECT_LT(result.find("id=1739000000"), result.find("</diary_search>")) << "result = " << result;
     EXPECT_LT(result.find("id=1739000001"), result.find("</diary_search>")) << "result = " << result;
 
-    // the section header: the page, how many entries are attached in total, and that #page_read shows the newest
+    // the section header: the page, how many entries are attached in total, and that #diary_read shows the newest
     EXPECT_TRUE(result.contains("<page_entries page=\"Лиса\" attached=\"13\" shown=\"10\">")) << "result = " << result;
-    EXPECT_TRUE(result.contains("the newest ones with #page_read")) << "result = " << result;
+    EXPECT_TRUE(result.contains("the newest ones with #diary_read")) << "result = " << result;
 
     // the rest by relevance: the next ten of the pool, best first, capped at ten
     EXPECT_LT(result.find("</diary_search>"), result.find("id=1739000002")) << "result = " << result;
@@ -816,12 +816,12 @@ TEST(EntrySearchTest, CompactQueryFindsThePage) {
 
 // =====================================================================
 // Cards as search-engine hits: the heading carries the note name that
-// #entry_read accepts, the attribute line keeps id=, relatedness= and
+// #diary_read accepts, the attribute line keeps id=, relatedness= and
 // page=, the passage is the place of the entry that matches the query's
 // words - budgets on top, the beginning as the purely semantic fallback.
 // =====================================================================
 
-// A card of the main list: the heading is the note name (what #entry_read accepts), the attribute line under
+// A card of the main list: the heading is the note name (what #diary_read accepts), the attribute line under
 // it keeps id=, relatedness= and the read stats on one line, and the passage is the content line that carries
 // the query's words - not the beginning of the entry. A query word of one codepoint ("у") is no term, the way
 // #entry_grep rejects a pattern that short.
@@ -829,7 +829,7 @@ TEST(EntrySearchTest, CardIsASearchEngineHitWithThePassageAroundTheQueryWords) {
     auto openAI = _new<OpenAIMock>();
     Diary diary({ .diaryDir = makeDiaryDir("entry_search_cards_diary"), .openAI = openAI });
 
-    // a migrated note: the dated note name (the file name) is what #entry_read accepts, the body opens with
+    // a migrated note: the dated note name (the file name) is what #diary_read accepts, the body opens with
     // its bold title line, the fact stands in the middle
     saveEntry(
         diary,
@@ -853,7 +853,7 @@ TEST(EntrySearchTest, CardIsASearchEngineHitWithThePassageAroundTheQueryWords) {
 
     EXPECT_TRUE(result.contains("<diary_search shown=\"1\">")) << "result = " << result;
 
-    // the heading: the note name, exactly what #entry_read accepts
+    // the heading: the note name, exactly what #diary_read accepts
     const auto noteName = noteNameOf(diary, "1739000100");
     EXPECT_FALSE(noteName.empty());
     EXPECT_TRUE(result.contains("## [[{}]]"_format(noteName))) << "result = " << result;
@@ -1125,7 +1125,7 @@ TEST(EntrySearchTest, CardBudgetZeroFallsBackToTheDefaults) {
 
 // misc.search_page_head_chars: at the default 0 the page named by the query is the whole note (the <page>
 // block, as before); at 600 it is a compact card - the heading, the aliases, the passage of the page's lines
-// around the query's words within the budget and the (open with #page_read) hint; a page whose text carries
+// around the query's words within the budget and the (open with #diary_read) hint; a page whose text carries
 // none of the query's words falls back to the beginning of its note.
 TEST(EntrySearchTest, PageHeadAsACardWhenTheKnobSaysSo) {
     auto openAI = _new<OpenAIMock>();
@@ -1169,7 +1169,7 @@ TEST(EntrySearchTest, PageHeadAsACardWhenTheKnobSaysSo) {
         const auto result = run();
         EXPECT_TRUE(result.contains("<page title=\"Лиса\"")) << "result = " << result;
         EXPECT_TRUE(result.contains("конец записи.")) << "result = " << result;
-        EXPECT_FALSE(result.contains("(open with #page_read)")) << "result = " << result;
+        EXPECT_FALSE(result.contains("(open with #diary_read)")) << "result = " << result;
         EXPECT_FALSE(result.contains("## [[Лиса]]")) << "result = " << result;
     }
     {
@@ -1177,7 +1177,7 @@ TEST(EntrySearchTest, PageHeadAsACardWhenTheKnobSaysSo) {
         const auto result = run();
         EXPECT_TRUE(result.contains("## [[Лиса]]")) << "result = " << result;
         EXPECT_TRUE(result.contains("aliases: Лисичка")) << "result = " << result;
-        EXPECT_TRUE(result.contains("(open with #page_read)")) << "result = " << result;
+        EXPECT_TRUE(result.contains("(open with #diary_read)")) << "result = " << result;
         EXPECT_FALSE(result.contains("<page title=\"Лиса\"")) << "result = " << result;
         EXPECT_FALSE(result.contains("конец записи.")) << "result = " << result;
 
@@ -1185,7 +1185,7 @@ TEST(EntrySearchTest, PageHeadAsACardWhenTheKnobSaysSo) {
         const auto start = result.find("aliases: Лисичка\n");
         ASSERT_NE(start, AString::NPOS) << "result = " << result;
         const auto passageStart = start + AString("aliases: Лисичка\n").size();
-        const auto passageEnd = result.find("\n(open with #page_read)", passageStart);
+        const auto passageEnd = result.find("\n(open with #diary_read)", passageStart);
         ASSERT_NE(passageEnd, AString::NPOS) << "result = " << result;
         const auto passage = result.substr(passageStart, passageEnd - passageStart);
         EXPECT_NE(passage.find("**Уса**"), AString::NPOS) << "passage = " << passage;
@@ -1289,7 +1289,7 @@ namespace {
                 IOpenAIChat::Message::ToolCall {
                   .id = "call_1",
                   .type = "function",
-                  .function = { .name = "entry_read", .arguments = argsJson },
+                  .function = { .name = "diary_read", .arguments = argsJson },
                 },
             },
         };
@@ -1324,7 +1324,7 @@ namespace {
 
         // the context holds 1739000000 opened by its id
         const auto context = contextWithRead(
-            R"({"id": "1739000000"})",
+            R"({"note": "1739000000"})",
             "<diary_entry id=\"1739000000\">\nЛиса поставила полку для специй\n</diary_entry>");
 
         auto tool = tools::entrySearch(diary);
@@ -1363,7 +1363,7 @@ namespace {
 
         // the context holds 1739000001 opened by its id; max_results=1 leaves it to the per-page section
         const auto context = contextWithRead(
-            R"({"id": "1739000001"})",
+            R"({"note": "1739000001"})",
             "<diary_entry id=\"1739000001\">\nЛиса и хорёк спят на той полке\n</diary_entry>");
 
         auto tool = tools::entrySearch(diary);

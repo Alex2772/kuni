@@ -1,10 +1,10 @@
 //
-// Tests for the digest tools: #digest_overview (the table of contents) and #digest_read (a digest with its
+// Tests for the digest tools: #digest_overview (the table of contents) and #diary_read (a digest with its
 // resolved sources and entity links).
 //
 
 #include "tools/digest_overview.h"
-#include "tools/digest_read.h"
+#include "tools/diary_read.h"
 
 #include <Diary.h>
 #include <Pages.h>
@@ -186,20 +186,20 @@ TEST(DigestOverviewTest, NoDigestsMessage) {
 }
 
 // =====================================================================
-// digest_read
+// diary_read
 // =====================================================================
 
 TEST(DigestReadTest, ToolMetadata) {
     auto openAI = _new<OpenAIMock>();
     Diary diary({.diaryDir = makeDiaryDir("digest_read_diary"), .openAI = openAI});
-    auto tool = tools::digestRead(diary);
+    auto tool = tools::diaryRead(diary);
 
-    EXPECT_EQ(tool.name, "digest_read");
+    EXPECT_EQ(tool.name, "diary_read");
     EXPECT_FALSE(tool.description.empty());
     // strict mode: every property is listed in required
-    EXPECT_TRUE(tool.parameters.required.contains("id"));
-    EXPECT_TRUE(tool.parameters.properties.contains("id"));
-    EXPECT_EQ(tool.parameters.properties.at("id").nullable, false);
+    EXPECT_TRUE(tool.parameters.required.contains("note"));
+    EXPECT_TRUE(tool.parameters.properties.contains("note"));
+    EXPECT_EQ(tool.parameters.properties.at("note").nullable, false);
     EXPECT_TRUE(tool.strict);
 }
 
@@ -232,26 +232,26 @@ TEST(DigestReadTest, SourcesResolvedToEntriesDigestsAndMissing) {
     // resolving sources reads files, it never embeds anything
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::digestRead(diary);
+    auto tool = tools::diaryRead(diary);
     OpenAITools tools {};
 
-    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"id", "digest-L2-0001"} })));
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { { "note", "digest-L2-0001" } })));
 
     EXPECT_TRUE(result.contains("<digest id=\"digest-L2-0001\" level=\"2\" title=\"Anna month\">")) << "result = " << result;
     EXPECT_TRUE(result.contains("Anna had a busy month.")) << "result = " << result;
     // a digest source: the line opens with the note name as a [[wikilink]] (the one link form the diary uses)
     EXPECT_TRUE(result.contains("- [[digest-L1-0001 Anna week]] - digest id=digest-L1-0001 level=1 | Anna week"))
         << "result = " << result;
-    EXPECT_TRUE(result.contains("(open with #digest_read)")) << "result = " << result;
-    // an entry source: the wikilink, then the id an #entry_read call needs, then an excerpt of the first line
+    EXPECT_TRUE(result.contains("(open with #diary_read)")) << "result = " << result;
+    // an entry source: the wikilink, then the id an #diary_read call needs, then an excerpt of the first line
     EXPECT_TRUE(result.contains("- [[{}]] - entry id=1776310404 | Anna moved to Prague"_format(movedNote)))
         << "result = " << result;
-    EXPECT_TRUE(result.contains("(open with #entry_read)")) << "result = " << result;
+    EXPECT_TRUE(result.contains("(open with #diary_read)")) << "result = " << result;
     // a source that matches neither an entry nor a digest
     EXPECT_TRUE(result.contains("missing [[2026-04-19 00-00-00 Deleted entry]]")) << "result = " << result;
 
     // the level-1 digest: entry sources (one cited by the bare legacy id) and a missing one
-    auto level1 = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"id", "digest-L1-0001"} })));
+    auto level1 = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { { "note", "digest-L1-0001" } })));
     EXPECT_TRUE(level1.contains("entry id=1776310404 | Anna moved to Prague")) << "result = " << level1;
     // the bare id cites the same entry; the line shows its canonical note name
     EXPECT_EQ(countOccurrences(level1, "entry id=1776310404 | Anna moved to Prague"), 2) << "result = " << level1;
@@ -274,10 +274,10 @@ TEST(DigestReadTest, LinksOfTheTextAreSourcesToo) {
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::digestRead(diary);
+    auto tool = tools::diaryRead(diary);
     OpenAITools tools {};
 
-    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"id", "digest-L1-0001"} })));
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { { "note", "digest-L1-0001" } })));
 
     EXPECT_TRUE(result.contains("sources (2):")) << "result = " << result;
     EXPECT_TRUE(result.contains("- [[{}]] - entry id=1776310404"_format(movedNote))) << "result = " << result;
@@ -297,10 +297,10 @@ TEST(DigestReadTest, EntityLinkIsNeverASource) {
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::digestRead(diary);
+    auto tool = tools::diaryRead(diary);
     OpenAITools tools {};
 
-    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"id", "digest-L1-0001"} })));
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { { "note", "digest-L1-0001" } })));
 
     EXPECT_TRUE(result.contains("sources: none")) << "result = " << result;
     EXPECT_TRUE(result.contains("[[Prague]] -> page \"Prague\"")) << "result = " << result;
@@ -326,10 +326,10 @@ TEST(DigestReadTest, SourceCitedLooselyStillResolves) {
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::digestRead(diary);
+    auto tool = tools::diaryRead(diary);
     OpenAITools tools {};
 
-    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"id", "digest-L1-0001"} })));
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { { "note", "digest-L1-0001" } })));
 
     EXPECT_EQ(countOccurrences(result, "entry id=1776310404 | Anna moved to Prague"), 2) << "result = " << result;
     EXPECT_FALSE(result.contains("missing")) << "result = " << result;
@@ -359,10 +359,10 @@ TEST(DigestReadTest, TextPrintedVerbatimAndEntityLinksResolved) {
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::digestRead(diary);
+    auto tool = tools::diaryRead(diary);
     OpenAITools tools {};
 
-    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"id", "digest-L1-0001"} })));
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { { "note", "digest-L1-0001" } })));
 
     // the text is printed verbatim, links included, so the model sees them in place
     EXPECT_TRUE(result.contains("[[Anna]] moved to [[Prague]]; [[Annochka]] is happy about it, [[Lara]] less so."))
@@ -391,10 +391,10 @@ TEST(DigestReadTest, UnknownIdListsExistingIds) {
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::digestRead(diary);
+    auto tool = tools::diaryRead(diary);
     OpenAITools tools {};
 
-    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"id", "digest-L9-9999"} })));
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { { "note", "digest-L9-9999" } })));
 
     EXPECT_TRUE(result.contains("not found")) << "result = " << result;
     EXPECT_TRUE(result.contains("digest-L1-0001")) << "result = " << result;
@@ -407,10 +407,10 @@ TEST(DigestReadTest, UnknownIdWithoutDigests) {
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::digestRead(diary);
+    auto tool = tools::diaryRead(diary);
     OpenAITools tools {};
 
-    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"id", "digest-L1-0001"} })));
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { { "note", "digest-L1-0001" } })));
 
     EXPECT_TRUE(result.contains("no memory digests yet")) << "result = " << result;
 }
@@ -424,10 +424,10 @@ TEST(DigestReadTest, DigestWithoutSources) {
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::digestRead(diary);
+    auto tool = tools::diaryRead(diary);
     OpenAITools tools {};
 
-    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"id", "digest-L1-0001"} })));
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { { "note", "digest-L1-0001" } })));
 
     EXPECT_TRUE(result.contains("sources: none")) << "result = " << result;
     EXPECT_FALSE(result.contains("links:")) << "result = " << result;
@@ -435,22 +435,22 @@ TEST(DigestReadTest, DigestWithoutSources) {
 
 namespace {
 
-    // =====================================================================
-    // misc.tools_dedup, rule 2 for #digest_read: a read of a digest whose complete content the context already
-    // holds answers with a one-line reference instead of the content.
-    // =====================================================================
+// =====================================================================
+// misc.tools_dedup, rule 2 for #diary_read: a read of a digest whose complete content the context already
+// holds answers with a one-line reference instead of the content.
+// =====================================================================
 
-    /**
-     * @brief Sets misc.tools_dedup for the scope of the object: config() is a process-wide singleton shared by all
-     *        suites, so the previous value is restored when the guard dies.
-     */
-    struct ToolsDedupGuard {
-        explicit ToolsDedupGuard(bool value) : saved(config().toolsDedup) {
-            const_cast<Config&>(config()).toolsDedup = value;
-        }
-        ~ToolsDedupGuard() { const_cast<Config&>(config()).toolsDedup = saved; }
-        bool saved;
-    };
+/**
+ * @brief Sets misc.tools_dedup for the scope of the object: config() is a process-wide singleton shared by all
+ *        suites, so the previous value is restored when the guard dies.
+ */
+struct ToolsDedupGuard {
+    explicit ToolsDedupGuard(bool value) : saved(config().toolsDedup) {
+        const_cast<Config&>(config()).toolsDedup = value;
+    }
+    ~ToolsDedupGuard() { const_cast<Config&>(config()).toolsDedup = saved; }
+    bool saved;
+};
 
     /**
      * @brief An assistant reader call and its result - the shape one read sits in the context in.
@@ -464,7 +464,7 @@ namespace {
                 IOpenAIChat::Message::ToolCall {
                   .id = "call_1",
                   .type = "function",
-                  .function = { .name = "digest_read", .arguments = argsJson },
+                  .function = { .name = "diary_read", .arguments = argsJson },
                 },
             },
         };
@@ -499,25 +499,25 @@ namespace {
 
         // the context holds the digest opened by its file name; the new call uses the id - other arguments, the
         // same digest
-        const auto context = contextWithRead(R"({"id": "digest-L1-0001 Anna week"})",
-                                             "<digest id=\"digest-L1-0001\" level=\"1\" title=\"Anna week\">\nAnna was "
-                                             "busy this week.\n</digest>\nsources (1):\n"
-                                             "- [[1776310404]] - entry id=1776310404 | Anna moved to Prague (open with "
-                                             "#entry_read)");
+        const auto context = contextWithRead(
+            R"({"note": "digest-L1-0001 Anna week"})",
+            "<digest id=\"digest-L1-0001\" level=\"1\" title=\"Anna week\">\nAnna was "
+            "busy this week.\n</digest>\nsources (1):\n"
+            "- [[1776310404]] - entry id=1776310404 | Anna moved to Prague (open with "
+            "#diary_read)");
 
-        auto tool = tools::digestRead(diary);
+        auto tool = tools::diaryRead(diary);
         OpenAITools tools {};
         ToolsDedupGuard on(true);
 
-        auto byId = runIn(tool, tools, AJson::Object { {"id", "digest-L1-0001"} }, context);
-        EXPECT_EQ(byId,
-                  "[[digest-L1-0001]] is already in the context above (opened with #digest_read); not repeated.")
+        auto byId = runIn(tool, tools, AJson::Object { { "note", "digest-L1-0001" } }, context);
+        EXPECT_EQ(byId, "[[digest-L1-0001]] is already in the context above (opened with #diary_read); not repeated.")
             << "result = " << byId;
         EXPECT_FALSE(byId.contains("busy this week")) << "result = " << byId;
 
         // a digest that is not in the context reads normally
         writeDigest(diaryDir, "digest-L1-0002 Anna month", "# Anna month\nA quiet month.\n");
-        auto other = runIn(tool, tools, AJson::Object { {"id", "digest-L1-0002 Anna month"} }, context);
+        auto other = runIn(tool, tools, AJson::Object { { "note", "digest-L1-0002 Anna month" } }, context);
         EXPECT_TRUE(other.contains("<digest id=\"digest-L1-0002\"")) << "result = " << other;
     }
 

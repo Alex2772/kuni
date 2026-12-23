@@ -6,12 +6,9 @@
 #include "PyramidBuild.h"
 
 #include "tools/digest_overview.h"
-#include "tools/digest_read.h"
 #include "tools/entry_grep.h"
-#include "tools/entry_read.h"
 #include "tools/entry_search.h"
 #include "tools/page_find.h"
-#include "tools/page_read.h"
 #include "tools/proxy_tool_set.h"
 #include "tools/sleep.h"
 

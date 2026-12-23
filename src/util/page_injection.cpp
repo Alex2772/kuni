@@ -39,7 +39,7 @@ AString injectPages(const Pages& pages, const AVector<PageReference>& pageRefere
         if (!page.aliases.empty()) {
             out += " aliases=\"{}\""_format(page.aliases.join(", "));
         }
-        out += ">\n{}\nUse #page_read to open this page in full.\n</page>\n"_format(note);
+        out += ">\n{}\nUse #diary_read to open this page in full.\n</page>\n"_format(note);
     };
 
     // the first page carrying the id; each page is injected once
