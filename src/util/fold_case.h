@@ -26,10 +26,9 @@ constexpr char32_t foldCodepoint(char32_t codepoint) noexcept {
 /**
  * @brief Lowercases ASCII and Cyrillic (А-Я, Ё) codepoints, leaving everything else as is.
  * @details
- * `AStringView::lowercase` applies `std::tolower` per byte, so it cannot fold multi-byte UTF-8
- * sequences, which leaves Cyrillic case-sensitive (see the note on `tokenize` in Diary.cpp). Every
- * codepoint folds onto a codepoint of the same UTF-8 length, therefore byte offsets of the folded
+ * Every codepoint folds onto a codepoint of the same UTF-8 length, therefore byte offsets of the folded
  * string match the original one exactly: a match position found here is valid in the source text.
+ * This preserves the search index's normalization and byte offsets across Unicode library upgrades.
  */
 inline AString foldCase(AStringView text) {
     AString result;

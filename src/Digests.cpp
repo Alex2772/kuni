@@ -7,7 +7,6 @@
 #include "Diary.h"
 
 #include <algorithm>
-#include <sys/stat.h>
 
 #include "AUI/Common/AByteBuffer.h"
 #include "AUI/IO/AFileInputStream.h"
@@ -106,25 +105,10 @@ int levelFromSources(const AStringVector& sources) {
  * A directory's mtime changes when files are added to, removed from or renamed in it, so a re-indexing by the
  * offline tool is noticed right away. The nanosecond part matters when a note lands within the same wall-clock
  * second as the previous read: the second-resolution field alone would miss the change until the TTL expires. A
- * missing folder keys as zero, exactly as APath::stat() reports it. APath::stat() is private in AUI (its public
- * fileModifyTime() is second-resolution only), so POSIX stat() is called directly here (the nanosecond field is
- * st_mtim on Linux, st_mtimespec on Apple).
+ * missing folder keys as zero.
  */
 std::int64_t digestsDirMtimeKey(const APath& dir) {
-#if AUI_PLATFORM_WIN
-    return static_cast<std::int64_t>(APathView(dir).fileModifyTime());
-#else
-    struct stat s = {};
-    if (::stat(dir.toStdString().c_str(), &s) != 0) {
-        return 0;
-    }
-#if defined(__APPLE__)
-    const auto& mtime = s.st_mtimespec;
-#else
-    const auto& mtime = s.st_mtim;
-#endif
-    return static_cast<std::int64_t>(mtime.tv_sec) * 1'000'000'000 + static_cast<std::int64_t>(mtime.tv_nsec);
-#endif
+    return dir.fileModifyTimeNanos().count();
 }
 
 /**

@@ -341,6 +341,9 @@ See [AUIB_ADD_SUBDIRECTORY]
 
 If needed, downloads and compiles project. Adds an `IMPORTED` target. Built on top of `find_package`.
 
+The build of a dependency honours the `CMAKE_BUILD_PARALLEL_LEVEL` environment variable (see
+`cmake --build` documentation); when it's not set, the logical core count is used.
+
 #### Signature
 ```cmake
 auib_import(<PackageName> <URL>
@@ -377,6 +380,14 @@ If you don't care about polluting your own build tree with dependency's targets 
 their CMake install on your own, which is a challenging task.
 
 This action disables usage of precompiled binary and validation.
+
+A dependency without `CMakeLists.txt` (e.g., a header-only library) is fetched only; `<PackageName>_ROOT` points to
+its sources:
+
+```cmake
+auib_import(stb https://github.com/nothings/stb ADD_SUBDIRECTORY VERSION 6b5799bae8a1fe3792691ef4b72ae26434c3e799)
+target_include_directories(${PROJECT_NAME} PRIVATE ${stb_ROOT})
+```
 
 AUI Boot never erases your changes.
 
@@ -583,6 +594,21 @@ Disables precompiled binaries, building all dependencies locally. You may want t
 ### AUIB_FORCE_PRECOMPILED (=FALSE|TRUE)  { #AUIB_FORCE_PRECOMPILED }
 
 Disables local compilation. If a precompiled binary was not found, a configure-time error is raised.
+
+### AUIB_DISABLE_WERROR (=TRUE|FALSE) { #AUIB_DISABLE_WERROR }
+
+Removes `-Werror`, `-Werror=<warning>`, `-pedantic-errors` (and `/WX` for MSVC) from the build of each *dependency*.
+Whether a *dependency* compiles without warnings with your compiler is none of your business: a new compiler version
+makes a perfectly working library fail to build because of a warning in its own tests. Fixing that is the job of the
+*dependency*'s maintainer.
+
+The flags are removed from the generated build files (`build.ninja`, `flags.make`) between configure and build, so it
+does not matter how the *dependency* has added them (`CMAKE_CXX_FLAGS`, `target_compile_options`, a preset). Only Ninja
+and Unix Makefiles generators are handled; for others a message is printed and nothing is changed.
+
+Per-dependency switch: `AUIB_<NAME>_DISABLE_WERROR`, i.e. `-DAUIB_BENCHMARK_DISABLE_WERROR=FALSE`.
+
+Defaults to `TRUE`.
 
 ### AUIB_PRODUCED_PACKAGES_SELF_SUFFICIENT (=FALSE|TRUE)
 
@@ -1428,7 +1454,11 @@ function(_auib_import_subdirectory DEP_SOURCE_DIR AUI_MODULE_NAME) # helper func
         string(TOLOWER "${_dep}" _dep)
         set_property(GLOBAL APPEND PROPERTY AUIB_SUBDIRECTORY_OVERRIDES ${_dep})
     endforeach()
-    add_subdirectory(${DEP_SOURCE_DIR} "aui.boot-build-${AUI_MODULE_NAME}")
+    if (EXISTS "${DEP_SOURCE_DIR}/CMakeLists.txt")
+        add_subdirectory(${DEP_SOURCE_DIR} "aui.boot-build-${AUI_MODULE_NAME}")
+    else()
+        message(STATUS "${AUI_MODULE_NAME} has no CMakeLists.txt, only fetched: use ${AUI_MODULE_NAME}_ROOT")
+    endif()
     set_property(GLOBAL PROPERTY AUIB_SUBDIRECTORY_OVERRIDES ${_overrides_before})
 endfunction()
 
@@ -1699,6 +1729,44 @@ function(_auib_postprocess)
         _auib_postprocess_check_hardcoded_paths(${_cmake})
     endforeach ()
 
+endfunction()
+
+function(_auib_strip_werror _file)
+    file(READ "${_file}" _contents)
+    set(_stripped "${_contents}")
+    # the trailing character is kept (\\2), so that `-Werror-implicit-function-declaration` stays intact
+    string(REGEX REPLACE " -Werror(=[^ \n]*)?([ \n])" "\\2" _stripped "${_stripped}")
+    string(REGEX REPLACE " -pedantic-errors([ \n])" "\\1" _stripped "${_stripped}")
+    string(REGEX REPLACE " /WX([ \n])" "\\1" _stripped "${_stripped}")
+    if (_stripped STREQUAL _contents)
+        return()
+    endif()
+    file(WRITE "${_file}" "${_stripped}")
+    message(STATUS "[AUI.BOOT] Fix: warnings are not errors for ${AUI_MODULE_NAME}: ${_file}")
+endfunction()
+
+function(_auib_disable_werror)
+    option(AUIB_DISABLE_WERROR "AUI.Boot: remove -Werror from the build of dependencies." ON)
+    option(AUIB_${AUI_MODULE_NAME_UPPER}_DISABLE_WERROR "AUI.Boot: remove -Werror from the build of ${AUI_MODULE_NAME}." ${AUIB_DISABLE_WERROR})
+    if (NOT AUIB_${AUI_MODULE_NAME_UPPER}_DISABLE_WERROR)
+        return()
+    endif()
+    if (CMAKE_GENERATOR MATCHES "Ninja")
+        file(GLOB _build_files "${DEP_BINARY_DIR}/*.ninja" "${DEP_BINARY_DIR}/CMakeFiles/*.ninja")
+    elseif (CMAKE_GENERATOR STREQUAL "Unix Makefiles")
+        file(GLOB_RECURSE _build_files "${DEP_BINARY_DIR}/flags.make")
+    else()
+        message(STATUS "[AUI.BOOT] ${CMAKE_GENERATOR} generator: -Werror of ${AUI_MODULE_NAME} is left as is")
+        return()
+    endif()
+    foreach (_build_file ${_build_files})
+        _auib_strip_werror("${_build_file}")
+    endforeach()
+endfunction()
+
+# Runs between configure and build of a dependency.
+function(_auib_postconfigure)
+    _auib_disable_werror()
 endfunction()
 
 function(_auib_git_clone _url _version _source_dir)
@@ -2516,6 +2584,8 @@ function(auib_import AUI_MODULE_NAME URL)
                     endforeach()
                 endif()
 
+                _auib_postconfigure()
+
                 message(STATUS "Building ${AUI_MODULE_NAME}")
 
                 set(_flags "")
@@ -2524,10 +2594,16 @@ function(auib_import AUI_MODULE_NAME URL)
                     # processes, more than CPU cores available. This causes people's PCs to crash. It's a no minder, 270 GCCs
                     # running simultaneously is essentially a fork bomb attack.
                     # https://github.com/aui-framework/aui/issues/713
-                    cmake_host_system_information(RESULT logical_cores QUERY NUMBER_OF_LOGICAL_CORES)
-                    if (NOT logical_cores)
-                        set(logical_cores 4) # default value
-                    endif ()
+                    # A capped or shared machine must be able to bound the number of concurrent compilers, so honour the
+                    # standard CMake environment variable if the caller has set it.
+                    if (DEFINED ENV{CMAKE_BUILD_PARALLEL_LEVEL})
+                        set(logical_cores "$ENV{CMAKE_BUILD_PARALLEL_LEVEL}")
+                    else()
+                        cmake_host_system_information(RESULT logical_cores QUERY NUMBER_OF_LOGICAL_CORES)
+                        if (NOT logical_cores)
+                            set(logical_cores 4) # default value
+                        endif ()
+                    endif()
                     LIST(APPEND _flags "--parallel" "${logical_cores}")
                 endif()
 

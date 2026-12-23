@@ -128,9 +128,7 @@ AString readEntry(
 AString readPage(Diary& diary, const Pages::Page& page, AStringView name, const IOpenAIChat::Session& context) {
     if (config().toolsDedup) {
         AVector<AString> names { AString(name), page.title, page.fileName };
-        for (const auto& alias : page.aliases) {
-            names << alias;
-        }
+        names.insertAll(page.aliases);
         if (auto openedWith = context_dedup::noteOpenedInContext(context, names, NoteKind::PAGE)) {
             return alreadyOpened(name, *openedWith);
         }
