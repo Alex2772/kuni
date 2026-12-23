@@ -148,6 +148,12 @@ private:
      */
     void logGateRequestFailure(const AException& e);
 
+    /**
+     * @brief Whether an incoming message asks generally about the character's present life or activity.
+     * @details Reference embeddings are cached for the active embedding model and endpoint.
+     */
+    AFuture<bool> isCurrentLifeQuestion(const std::valarray<double>& query);
+
     Diary& mDiary;
     IOpenAIChat& mOpenAI;
     ALogger& mLogger;
@@ -178,8 +184,13 @@ private:
      */
     bool mGateFailedLogged = false;
 
+    // Semantic reference vectors, guarded by mWarmupLock and invalidated on a model or endpoint change.
+    AString mLifeQuestionModel;
+    AString mLifeQuestionEndpoint;
+    AVector<std::valarray<double>> mLifeQuestionReferences;
+
     /**
-     * @brief Guards the warm-up state above: the proxy serves client requests on several threads.
+     * @brief Guards the warm-up state and cached life-question references across proxy request threads.
      */
     ASpinlockMutex mWarmupLock;
 

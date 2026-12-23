@@ -332,7 +332,8 @@ static const std::unordered_map<AStringView, AStringView> CONFIG_COMMENTS = {
       "misc.diary_injection_semantic_pages",
       "When on (the default), a strong topical match by cosine similarity can inject a page without\n"
       "mentioning its name. For weaker matches the pages named in working memory are ranked using a second\n"
-      "embedding about the character's own life, so an open-ended question can surface a current page.\n"
+      "embedding about the character's own life. Topical matches must also rank among the first 40 pages.\n"
+      "For broad questions, a cached semantic intent check permits a weaker current-page match.\n"
       "At most two cards, after the name triggers, through the same cooldown and opened-page guards.\n"
       "Warm page vectors are required.",
     },

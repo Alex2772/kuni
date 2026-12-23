@@ -62,8 +62,10 @@ when the short-alias trigger is enabled; `kuni diary-embed --pages` fills them b
 vectors are warming, a turn skips the confirmation instead of waiting. `misc.diary_injection_semantic_pages` (on by
 default) injects a page with a strong topical cosine match (at least 0.55; 11 of 12 judged picks in a 300-turn
 replay were relevant). For weaker matches it ranks the pages named in working memory against what the conversation
-partner actually said, also considering an embedding instruction about the character's own life, so open-ended
-questions can surface a current page even when no title occurs in the message. It shares the page-card budget and
+partner actually said, also considering an embedding instruction about the character's own life. Topical current-page
+matches must be among the first 40 pages by raw similarity and agree with the instructed query. For broad questions
+about current life, two cached semantic reference embeddings confirm the question's intent before admitting a weaker
+page match. Open-ended questions can therefore surface a current page even when no title occurs in the message. It shares the page-card budget and
 the cooldown with the name triggers. The entry cards and the reasoning probe are off by default: `misc.diary_injection_max_entries`
 cards — measured on replayed production turns, no injected trigger beat no injection and only about 3% of the entry
 cards helped the reply — and `misc.diary_injection_reasoning`, whose cards clearly helped 24% of the time but against

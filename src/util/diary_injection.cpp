@@ -594,17 +594,26 @@ rankAllPages(Diary& diary, const AVector<Pages::Page>& pages, const std::valarra
  * @brief Rank pages mentioned in the character's working memory. Missing vectors defer the selection until the
  *        shortlist is warm, just like short-alias confirmation.
  */
-AOptional<AVector<const Pages::Page*>>
-rankCurrentPages(Diary& diary, const NamedPages& current, const std::valarray<double>& raw, const std::valarray<double>& instructed) {
+struct CurrentPageRanking {
+    AVector<const Pages::Page*> topical;
+    AVector<const Pages::Page*> openEnded;
+};
+
+AOptional<CurrentPageRanking> rankCurrentPages(
+    Diary& diary,
+    const NamedPages& current,
+    const std::valarray<double>& raw,
+    const std::valarray<double>& instructed,
+    const AOptional<AVector<RankedPage>>& allPages) {
     if (raw.size() == 0 || raw.size() != instructed.size()) {
         return std::nullopt;
     }
     struct Ranked {
         const Pages::Page* page;
         double score;
+        double instructed;
     };
     AVector<Ranked> ranking;
-    double bestRaw = -1;
     double bestInstructed = -1;
     for (const auto& named : current.regular) {
         const auto vector = diary.pageVector(*named.page, raw.size());
@@ -613,24 +622,29 @@ rankCurrentPages(Diary& diary, const NamedPages& current, const std::valarray<do
         }
         const auto rawCosine = util::cosine_similarity(raw, *vector);
         const auto instructedCosine = util::cosine_similarity(instructed, *vector);
-        bestRaw = std::max(bestRaw, rawCosine);
         bestInstructed = std::max(bestInstructed, instructedCosine);
-        ranking << Ranked { .page = named.page, .score = 0.75 * rawCosine + 0.25 * instructedCosine };
+        ranking << Ranked { .page = named.page, .score = 0.75 * rawCosine + 0.25 * instructedCosine, .instructed = instructedCosine };
     }
-    // Alex2772 (23 Dec 2026): on the frozen working-memory shortlist, ordinary topical queries
-    // found the current project in 4/4 cases (3/4 across-chat questions), while an instruction
-    // that improves the best cosine substantially also admits open-ended questions about her life.
-    const auto broadQuery = bestInstructed >= 0.38 && bestInstructed - bestRaw >= 0.07;
-    const auto minScore = broadQuery ? 0.25 : 0.39;
     std::stable_sort(ranking.begin(), ranking.end(), [](const Ranked& a, const Ranked& b) {
         return a.score > b.score;
     });
-    AVector<const Pages::Page*> result;
-    for (const auto& ranked : ranking | ranges::view::take(MAX_PAGE_CARDS)) {
-        if (ranked.score < minScore) {
-            break;
+    // Alex2772 (23 Dec 2026): a current topic must have some standing among all pages, and the
+    // life-activity query must agree. On 60 replayed turns the earlier unrestricted shortlist
+    // selected too many cards. The first 40 pages and the instruction floor retain the four
+    // indirect project queries while rejecting most of those incidental matches.
+    CurrentPageRanking result;
+    for (const auto& ranked : ranking) {
+        if (allPages && ranked.score >= 0.39 && ranked.instructed >= 0.38 && result.topical.size() < MAX_PAGE_CARDS) {
+            const auto rank = ranges::find_if(*allPages, [&](const RankedPage& candidate) {
+                return candidate.page == ranked.page;
+            });
+            if (rank != allPages->end() && std::distance(allPages->begin(), rank) < 40) {
+                result.topical << ranked.page;
+            }
         }
-        result << ranked.page;
+        if (bestInstructed >= 0.38 && ranked.score >= 0.25 && result.openEnded.size() < MAX_PAGE_CARDS) {
+            result.openEnded << ranked.page;
+        }
     }
     return result;
 }
@@ -665,6 +679,40 @@ void DiaryInjection::logGateRequestFailure(const AException& e) {
         mLogger.warn(LOG_TAG) << "Short-alias gate: can't embed the incoming message, the confirmation is skipped "
                                  "for this turn: " << e;
     }
+}
+
+AFuture<bool> DiaryInjection::isCurrentLifeQuestion(const std::valarray<double>& query) {
+    const auto embedding = config().embedding;
+    const auto matches = [&](const AVector<std::valarray<double>>& references) {
+        return ranges::any_of(references, [&](const auto& reference) {
+            return util::cosine_similarity(query, reference) >= 0.60;
+        });
+    };
+    {
+        std::unique_lock lock(mWarmupLock);
+        if (!mLifeQuestionReferences.empty() && mLifeQuestionReferences.front().size() == query.size() &&
+            mLifeQuestionModel == embedding.model && mLifeQuestionEndpoint == embedding.endpoint.baseUrl) {
+            co_return matches(mLifeQuestionReferences);
+        }
+    }
+    // These are semantic examples of asking about someone's present life or activity. The same
+    // embedding model ranks them and the conversation text, so paraphrases can match as well.
+    AVector<std::valarray<double>> references;
+    for (const auto& text : AVector<AString> { "как дела?", "чем занимаешься сейчас?" }) {
+        auto reference = co_await mOpenAI.embedding({ .config = embedding }, text);
+        if (reference.size() != query.size()) {
+            co_return false;
+        }
+        references << std::move(reference);
+    }
+    const auto matched = matches(references);
+    {
+        std::unique_lock lock(mWarmupLock);
+        mLifeQuestionModel = embedding.model;
+        mLifeQuestionEndpoint = embedding.endpoint.baseUrl;
+        mLifeQuestionReferences = std::move(references);
+    }
+    co_return matched;
 }
 
 AFuture<AString> DiaryInjection::build(IOpenAIChat::Session recentMessages, AString systemPrompt) {
@@ -889,13 +937,16 @@ AFuture<AString> DiaryInjection::build(IOpenAIChat::Session recentMessages, AStr
                     "Instruct: Retrieve a note about the character’s own life that shares the specific activity "
                     "described by the conversation partner or answers their question about the character.\nQuery: " +
                         messageText);
-                const auto ranked = rankCurrentPages(mDiary, current, raw, instructed);
+                const auto ranked = rankCurrentPages(mDiary, current, raw, instructed, allPageRanking);
                 if (!ranked) {
                     if (raw.size() == instructed.size()) {
                         startPageVectorWarmup(raw.size());
                     }
                 } else {
-                    for (const auto* selected : *ranked) {
+                    const auto openEnded =
+                        ranked->topical.empty() && !ranked->openEnded.empty() && co_await isCurrentLifeQuestion(raw);
+                    const auto& selectedPages = openEnded ? ranked->openEnded : ranked->topical;
+                    for (const auto* selected : selectedPages) {
                         const auto& page = *selected;
                         if (!pageCardAllowed(page, tail.last().content, opened, recentMessages, onCooldown)) {
                             continue;
