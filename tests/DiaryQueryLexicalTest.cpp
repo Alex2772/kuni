@@ -114,9 +114,9 @@ TEST(DiaryQueryLexicalTest, TextWithEmbeddingOverloadKeepsTheKeywordBoost) {
 // like any others, so a name inside a link — target or alias — still feeds the keyword boost.
 TEST(DiaryQueryLexicalTest, TokenizeSeesTheWordsInsideLinks) {
     const auto tokens = util::tokenize("[[Лиса|Пётр Смирнов]] сидела на шпаке и очень громко мурчала");
-    EXPECT_TRUE(tokens.contains("Лиса"));
-    EXPECT_TRUE(tokens.contains("Пётр"));
-    EXPECT_TRUE(tokens.contains("Смирнов"));
+    EXPECT_TRUE(tokens.contains("лиса"));
+    EXPECT_TRUE(tokens.contains("пётр"));
+    EXPECT_TRUE(tokens.contains("смирнов"));
     EXPECT_TRUE(tokens.contains("сидела"));
     // ASCII folds as usual
     const auto ascii = util::tokenize("[[Anna moved to Prague|няша]] встретила Goofy");
@@ -181,6 +181,12 @@ TEST(DiaryQueryLexicalTest, InflectedFormBoostsTheEntryWhenTheFlagIsOn) {
     InflectionKnob inflection(true);
     StemFixture fixture("завела картотеку у окна.");
     EXPECT_EQ(fixture.firstIdOf("картотека"), "1738000002");
+}
+
+TEST(DiaryQueryLexicalTest, CyrillicCaseDoesNotRequireInflection) {
+    LexicalKnobs knobs;
+    InflectionKnob inflection(false);
+    EXPECT_EQ(Fixture().firstIdOf("ЛИСА"), "1738000002");
 }
 
 // With the flag off the lexical boost matches exact tokens only: the inflected form gives no boost and the

@@ -15,9 +15,8 @@ namespace util {
  * as they carry little discriminative power (and are noisy for CJK-less languages).
  *
  * The `[[wikilinks]]` of a note need no special casing: `[`, `|` and `]` are separators, so the
- * words inside a link (`[[Лиса|Пётр Смирнов]]`) tokenize like any other words. `lowercase` folds
- * ASCII only, so Cyrillic tokens keep their case (the keyword boost compensates by comparing
- * case-folded, see util/fold_case.h).
+ * words inside a link (`[[Лиса|Пётр Смирнов]]`) tokenize like any other words. AUI's UTF-8 lowercase
+ * conversion folds Cyrillic tokens too.
  */
 inline ASet<AString> tokenize(AStringView text) {
     ASet<AString> tokens;
