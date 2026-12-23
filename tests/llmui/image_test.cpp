@@ -64,7 +64,7 @@ TEST(LlmuiImageTest, CacheHit) {
     // Create a dummy image file so image loading succeeds
     auto imagePath = TEST_DATA / "llmui_image_test_dummy.png";
     {
-        AImage img({16, 16}, APixelFormat::RGB);
+        AImage img({16, 16}, APixelFormat::RGB_BYTE);
         PngImageLoader::save(AFileOutputStream{imagePath}, img);
     }
 
@@ -94,7 +94,7 @@ TEST(LlmuiImageTest, SuccessWithContext) {
     // Prepare a dummy image
     auto imagePath = TEST_DATA / "llmui_image_test_dummy2.png";
     {
-        AImage img({32, 32}, APixelFormat::RGB);
+        AImage img({32, 32}, APixelFormat::RGB_BYTE);
         PngImageLoader::save(AFileOutputStream{imagePath}, img);
     }
 
@@ -125,7 +125,7 @@ TEST(LlmuiImageTest, CustomXmlTag) {
 
     auto imagePath = TEST_DATA / "llmui_image_test_dummy3.png";
     {
-        AImage img({16, 16}, APixelFormat::RGB);
+        AImage img({16, 16}, APixelFormat::RGB_BYTE);
         PngImageLoader::save(AFileOutputStream{imagePath}, img);
     }
 
