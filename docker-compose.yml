@@ -1,12 +1,29 @@
 services:
+  # kuni:
+  #   build:
+  #     context: .
+  #     dockerfile: Dockerfile
+  #   restart: always
+  #   volumes:
+  #     - ./bin/kuni/cache:/home/kuni/app/cache
+  #     - ./bin/kuni/data:/home/kuni/app/data
+  #     - ./bin/kuni/logs:/home/kuni/app/logs
+  #     - ./bin/kuni/logs_proxy:/home/kuni/app/logs_proxy
+  #     - ./bin/kuni/prompts:/home/kuni/app/prompts
+  #     - ./bin/kuni/tdlib:/home/kuni/app/tdlib
+  #     - ./bin/kuni/config.toml:/home/kuni/app/config.toml
+
   ollama:
-    image: ollama/ollama:0.20.6
+    image: ollama/ollama:0.32.15
     volumes:
       - ./bin/ollama:/root/.ollama
       - ./ollama_setup.sh:/ollama_setup.sh
     ports:
       - "11434:11434"
     restart: always
+    environment:
+      - OLLAMA_KEEP_ALIVE=1m
+      - OLLAMA_CONTEXT_LENGTH=65536
     entrypoint: [ "/usr/bin/bash", "/ollama_setup.sh" ]
     deploy:
       resources:
@@ -19,6 +36,12 @@ services:
   sd:
     image: universonic/stable-diffusion-webui:full
     command: --medvram --api
+    mem_limit: 24g
+    memswap_limit: 24g # same value = no swap, OOM-kill + restart instead of leaking
+    environment:
+      # image presets LD_PRELOAD (libcusparse), which makes webui.sh skip tcmalloc;
+      # without tcmalloc glibc malloc fragments RAM until the cgroup OOM-kills python
+      LD_PRELOAD: "/usr/lib/x86_64-linux-gnu/libtcmalloc_minimal.so.4 /usr/local/cuda-12.1/targets/x86_64-linux/lib/libcusparse.so.12"
 #    command: --lowvram --api # replace with this if your PC is a potato
     restart: always
     ports:
@@ -47,16 +70,20 @@ services:
               capabilities: [gpu]
 
   whisper:
-    image: hwdsl2/whisper-server:cuda
+    image: hwdsl2/whisper-live-server:cuda
+    mem_limit: 6g
+    memswap_limit: 6g # same value = no swap, OOM-kill + restart instead of leaking
     restart: always
     ports:
-      - "9000:9000"
+      - "9000:8000"
+      - "9001:9090"
     volumes:
       - ./bin/whisper:/var/lib/whisper
     environment:
 #      - WHISPER_DEVICE=cuda
-      - WHISPER_API_KEY=
-      - WHISPER_MODEL=large-v3-turbo
+      - WHISPERLIVE_API_KEY=
+      - WHISPERLIVE_MODEL=large-v3-turbo
+      - WHISPERLIVE_LOG_LEVEL=DEBUG
     deploy:
       resources:
         reservations:
@@ -70,6 +97,8 @@ services:
     # you need to build this first
     image: omnivoice-server
     pull_policy: never # only use local image
+    mem_limit: 6g
+    memswap_limit: 6g # same value = no swap, OOM-kill + restart instead of leaking
     container_name: omnivoice-server
     ports:
       - "8880:8880"
@@ -107,6 +136,8 @@ services:
       retries: 3
       start_period: 60s
 
+# prometheus + grafana moved to 192.168.100.3:~/kuni-monitoring (grafana: http://192.168.100.3:3000)
+#
 # uncomment below if you want a dashboard with stats
 #
 #  prometheus:

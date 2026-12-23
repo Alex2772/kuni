@@ -26,8 +26,7 @@ public:
     TelegramMock() {
         auto* p = this;
         ON_CALL(*p, waitForConnection).WillByDefault([]() -> const AFuture<>& {
-            static AFuture<> ready;
-            ready.supplyValue();
+            static AFuture<> ready = AFuture<>::fromValue();
             return ready;
         });
     }
@@ -72,8 +71,8 @@ TEST(ReactWithEmojiTest, Success) {
     auto result = util::await_synchronously(tool.handler({
         .tools = tools,
         .args = AJson::Object{{"message_id", 42}, {"emoji", "🔥"}},
-        .temporaryContext = {},
-        .allToolCalls = {},
+        .temporaryContext = emptySession(),
+        .allToolCalls = noToolCalls(),
     }));
 
     EXPECT_TRUE(result.contains("🔥")) << "result = " << result;
@@ -96,8 +95,8 @@ TEST(ReactWithEmojiTest, WrongChatId) {
     auto result = util::await_synchronously(tool.handler({
         .tools = tools,
         .args = AJson::Object{{"chat_id", 99999}, {"message_id", 42}, {"emoji", "🔥"}},
-        .temporaryContext = {},
-        .allToolCalls = {},
+        .temporaryContext = emptySession(),
+        .allToolCalls = noToolCalls(),
     }));
 
     EXPECT_TRUE(result.contains("Error")) << "result = " << result;
@@ -121,8 +120,8 @@ TEST(ReactWithEmojiTest, MissingMessageIdThrows) {
         util::await_synchronously(tool.handler({
             .tools = tools,
             .args = AJson::Object{{"emoji", "🔥"}},
-            .temporaryContext = {},
-            .allToolCalls = {},
+            .temporaryContext = emptySession(),
+            .allToolCalls = noToolCalls(),
         })),
         AException
     );
@@ -144,8 +143,8 @@ TEST(ReactWithEmojiTest, MissingEmojiThrows) {
         util::await_synchronously(tool.handler({
             .tools = tools,
             .args = AJson::Object{{"message_id", 42}},
-            .temporaryContext = {},
-            .allToolCalls = {},
+            .temporaryContext = emptySession(),
+            .allToolCalls = noToolCalls(),
         })),
         AException
     );

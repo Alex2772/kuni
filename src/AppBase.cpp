@@ -10,16 +10,21 @@
 #include <range/v3/algorithm/any_of.hpp>
 #include <range/v3/range/conversion.hpp>
 #include <range/v3/view/take.hpp>
-#include <range/v3/view/take_last.hpp>
 #include <range/v3/view/iota.hpp>
 
 #include "AUI/Logging/ALogger.h"
 #include "AUI/Util/kAUI.h"
 #include "config.h"
 #include "MetricsBreadcumbs.h"
-#include "WebSearch.h"
 #include "AUI/IO/AFileInputStream.h"
-#include "tools/ask.h"
+#include "tools/web_search.h"
+#include "tools/web_fetch.h"
+#include "tools/digest_overview.h"
+#include "tools/entry_grep.h"
+#include "tools/diary_read.h"
+#include "llmui/context_ids.h"
+#include "tools/entry_search.h"
+#include "tools/page_find.h"
 #include "util/diary_save_entries.h"
 #include "util/important_things_to_remember.h"
 
@@ -30,13 +35,16 @@ using namespace std::chrono_literals;
 static constexpr auto LOG_TAG = "App";
 static const auto WORKING_MEMORY_PATH = "working_memory.md";
 
-extern std::default_random_engine gRandomEngine;
+std::default_random_engine gRandomEngine(std::time(nullptr));
 
-
-AppBase::AppBase(Init init): mInit(std::move(init)), mDiary({
-    .diaryDir = mInit.workingDir / "diary",
-    .openAI = mInit.openAI,
-}), mWakeupTimer(_new<ATimer>(27min)) {
+AppBase::AppBase(Init init)
+  : mInit(std::move(init))
+  , mDiary({
+      .diaryDir = mInit.workingDir / "diary",
+      .openAI = mInit.openAI,
+    })
+  , mWakeupTimer(_new<ATimer>(27min))
+  , mStickyNotes({ .workingDir = mInit.workingDir }) {
     // mWakeupTimer fires on the timer thread; without this, its signal would be invoked directly on the
     // timer thread instead of being safely queued to AppBase's own thread, racing with mNotificationsSignal/
     // mNotifications access in the main coroutine below and causing a null AFuture dereference crash.
@@ -108,10 +116,18 @@ AFuture<> AppBase::diaryDumpMessages(IOpenAIChat::Session& temporaryContext) {
     }
     auto importantThingsToRemember = util::importantThingsToRemember(*this, *openAI(), temporaryContext, previousWorkingMemory);
 
-    co_await util::diarySaveEntries(mDiary, temporaryContext, {
-        .systemPrompt = getSystemPrompt(),
-        // no tools should be involved.
-    });
+    // Alex2772 (11 Dec 2026): the list the nightly page pass left is carried in the tail of the dump prompt —
+    // the only place new information may go mid-session. Empty when nothing waits, and the prompt is then what
+    // it always was; taking the tail journals pages.list_delivered and clears the pending list.
+    // Alex2772 (12 Dec 2026): the ids of the dumped context are collected here, on the application side — the
+    // only place that knows the message format. The diary's save path receives the plain set of numbers.
+    co_await util::diarySaveEntries(mDiary, temporaryContext,
+                                    {
+                                      .systemPrompt = getSystemPrompt(),
+                                      // no tools should be involved.
+                                    },
+                                    llmui::collectContextIds(temporaryContext),
+                                    page_lifecycle::takeDumpTail(mDiary));
     {
         // do it in separate lines: first, we wait for LLM response, second, we overwrite file (destructive operation).
         auto workingMemoryMd = co_await importantThingsToRemember;
@@ -151,25 +167,26 @@ Act proactively!
         AOptional<MetricsBreadcumbs::Point> metric;
     };
     auto state = _new<State>();
-    notification.onStartedProcessing.onSuccess([this, state] {
+    notification.onStartedProcessing.future.onSuccess([this, state] {
         mActingProactively = true;
         state->metric.emplace(metricBreadcumbs(), "function", "actProactively");
     });
-    notification.onProcessed.onSuccess([this, state] {
+    notification.onProcessed.future.onSuccess([this, state] {
         mActingProactively = false;
         state->metric = std::nullopt;
     });
 }
 
 AString AppBase::onCleanContext() const {
-    if ((mInit.workingDir / WORKING_MEMORY_PATH).isRegularFileExists()) {
-        AByteBuffer workingMemory;
-        workingMemory << AFileInputStream(mInit.workingDir / WORKING_MEMORY_PATH);
-        return R"(<things_to_remember>
+    AString result;
+
+    result += R"(<sticky_notes>
 {}
-</things_to_remember>
+</sticky_notes>
 <instructions>
 Your behaviour must be highly influenced by "physical state" and "emotional state" mentioned above.
+Use #set_emotional_state and #set_physical_state whenever your mood or physical condition changes - these
+persist across sessions and are always shown back to you.
 
 <example>
 Emotional state: anger
@@ -182,29 +199,52 @@ Emotional state: amused
 send_telegram_message("text":"мррр~")
 </example>
 </instruction>
-)"_format(AStringView(workingMemory.data(), workingMemory.size()));
+)"_format(mStickyNotes.readMemory());
+
+    if ((mInit.workingDir / WORKING_MEMORY_PATH).isRegularFileExists()) {
+        AByteBuffer workingMemory;
+        workingMemory << AFileInputStream(mInit.workingDir / WORKING_MEMORY_PATH);
+        result += "<things_to_remember>\n{}\n</things_to_remember>\n"_format(AStringView(workingMemory.data(), workingMemory.size()));
     }
-    return "";
+
+    return result;
 }
 
 
-void AppBase::updateTools(OpenAITools& actions, const IOpenAIChat::Session& temporaryContext) {
+void AppBase::reportPhaseTiming(AString phase, std::chrono::milliseconds duration) {
+    emit phaseTimingFired(AppBase::PhaseTimingEvent{
+        .phase = std::move(phase),
+        .breadcrumbLabels = metricBreadcumbs()->value(),
+        .duration = duration,
+    });
+}
+
+void AppBase::updateTools(OpenAITools& actions, const IOpenAIChat::Session&) {
     ALOG_TRACE(LOG_TAG) << "updateTools";
-    actions.insert(tools::ask([&temporaryContext] {
-        AString out;
-        for (const auto& msg : temporaryContext | ranges::view::take_last(2)) {
-            out += msg.content;
-            out += "\n";
-        }
-        return out;
-    }, openAI(), mDiary));
-    actions.onAfterToolCall << [this](const AString& toolName) {
+    if (config().capabilityWebSearch) {
+        actions.insert(tools::webSearch());
+        actions.insert(tools::webFetch());
+    } else {
+        actions.handlers().erase("web_search");
+        actions.handlers().erase("web_fetch");
+    }
+    actions.insert(tools::entrySearch(mDiary));
+    actions.insert(tools::diaryRead(mDiary));
+    actions.insert(tools::entryGrep(mDiary));
+    actions.insert(tools::pageFind(mDiary));
+    actions.insert(tools::digestOverview(mDiary));
+    mStickyNotes.updateTools(actions);
+    actions.onAfterToolCall << [this](const AString& toolName, std::chrono::milliseconds duration) {
         if (toolName == "wait") {
             return;
         }
         if (toolName == "pause") {
             return;
         }
+        if (toolName == "sleep") {
+            return;
+        }
+        reportPhaseTiming(toolName, duration);
         auto labels = metricBreadcumbs()->value();
         emit toolCallFired(AppBase::ToolCallEvent{
             .toolName = toolName,
@@ -212,9 +252,9 @@ void AppBase::updateTools(OpenAITools& actions, const IOpenAIChat::Session& temp
             .lastOpenedChatLastMessageTime = mLastOpenedChatLastMessageTime.map([](std::chrono::system_clock::time_point t) {
                 return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now() - t);
             }),
+            .toolCallDuration = duration,
         });
     };
-
 }
 
 void AppBase::wakeUpIfSleeping() {

@@ -46,47 +46,309 @@ was good")
 **Solution for Kuni** LLM learning is expensive. Instead, we use a RAG to alter LLMs behavior by inserting relevant
 diary entries.
 
+The recall itself lives in code, not in a prompt: on every incoming message the diary may be queried by the embedding
+of the conversation tail and the most related entries ride along as compact cards prepended to the last message, one
+turn each (`misc.diary_injection_*`). What the default configuration does after a fresh start: the page triggers are
+on — `misc.diary_injection_names` injects a page whose title or alias the incoming message names as whole words,
+case-insensitively (at most two pages, before the entry cards, the excerpt bounded by `misc.diary_injection_name_chars`;
+in the A/B its page cards clearly helped 11% of the time and scored 49 : 50 against no injection, and with the new
+epilogue line her use of the page's knowledge went from 3 of 17 to 7 of 12 in the replay) — and
+`misc.diary_injection_short_aliases` extends the same page cards to names of 3–4 codepoints — short nicknames like
+«Лис» the 5-codepoint floor ignores — but fires only when the aliased page ranks inside the top-k
+(`misc.diary_injection_short_alias_top_k`, 10) of the message-vs-page cosine ranking (precision 1.00 at k = 10 on 300
+real turns, recall 36% of the genuine nickname mentions), which needs a vector for every page (kept in the embedding
+sidecar, invalidated when the page's visible text changes). Missing and stale page vectors warm up in the background at startup
+when the short-alias trigger is enabled; `kuni diary-embed --pages` fills them before the instance starts. While
+vectors are warming, a turn skips the confirmation instead of waiting. `misc.diary_injection_semantic_pages` (on by
+default) injects a page with a strong topical cosine match (at least 0.55; 11 of 12 judged picks in a 300-turn
+replay were relevant). For weaker matches it ranks the pages named in working memory against what the conversation
+partner actually said, also considering an embedding instruction about the character's own life. Topical current-page
+matches must be among the first 40 pages by raw similarity and agree with the instructed query. For broad questions
+about current life, cached semantic reference embeddings distinguish questions about the character from those about other people before admitting a weaker
+page match. Open-ended questions can therefore surface a current page even when no title occurs in the message. It shares the page-card budget and
+the cooldown with the name triggers. The entry cards and the reasoning probe are off by default: `misc.diary_injection_max_entries`
+cards — measured on replayed production turns, no injected trigger beat no injection and only about 3% of the entry
+cards helped the reply — and `misc.diary_injection_reasoning`, whose cards clearly helped 24% of the time but against
+no injection lost 58 : 40. A name standing in a tag attribute (a sender name), inside a `<system_reminder>` or inside
+a `<page>` block the chat-open injection puts into the message never triggers, and a page the chat-open injection
+already put into the message as a block is not carded again. The reasoning probe
+(`misc.diary_injection_reasoning`) embeds the previous turn's own reasoning when turned on (the first assistant message
+with a reasoning between the previous user message and the incoming one) and adds at most one entry card before the
+message-probe cards; the reasoning never mixes into the message probe's query.
+`misc.diary_injection_max_age_days` (0, the default, meaning no limit) caps how old an injected entry card may be —
+the message probe's and the reasoning probe's; the page cards are unaffected.
+
 Kuni requires some RLHF to adopt for its human collaborators. Just chat with it, and it will learn what is acceptable
 and what is not.
 
+### Diary entry format
+
+The diary (`data/diary/`) is a directory of Markdown notes, meant to be opened as an Obsidian vault and readable by
+hand. Each entry is a note named `YYYY-MM-DD HH-MM-SS <title>.md` (the timestamp is the entry id in UTC) with a
+block-YAML frontmatter:
+
+```yaml
+---
+id: 1792838400
+score: 4.03
+lastUsed: "2026-11-02 10:11:12"
+usageCount: 5
+---
+<entry text>
+```
+
+Properties that Kuni does not understand (the user's `tags`, `aliases`, ...) are preserved verbatim when Kuni rewrites
+the entry. Embedding vectors are not stored in the notes: they live in a rebuildable sidecar cache
+(`data/diary/.kuni/embeddings/<id>.bin`), so a note stays human-sized. An entry without a sidecar record simply has no
+embedding until one is generated on demand during a query. Every record knows the text its vector was computed from (a
+64-bit fingerprint of the note's visible text — the `[[wikilink]]` markup stripped, so adding links never invalidates a
+stored vector): the owner fixing notes by hand in Obsidian is picked up on the next query, which re-embeds exactly the
+notes whose text changed and sends no request for a vault of unchanged notes. Records written before the fingerprints
+existed carry none; such a record is trusted only until its note changes (the note's modification time against the
+record's own time — an edit made later is always caught), and `kuni diary-migrate` adopts the unchanged ones without a
+single embedding request by stamping the fingerprint of each note's current text into its record (the vector is kept).
+
+Old-style notes (`<unix-seconds>.md` with a one-line JSON header carrying the embedding) are still readable and get the
+new header on their next save, keeping their old file name. `kuni diary-migrate [--titles <json> | --titles-file
+<path>] [--dry-run]` converts the whole directory at once: new headers, embeddings moved into the sidecar, readable
+names (titles from `--titles` — a flat `{"<id>": "<title>"}` object, or the same object as a file, for a diary too
+large for one command-line argument — else from the first line of the body). Idempotent and safe to re-run.
+
+The sidecar store is a cache, and `kuni diary-embed [--dry-run] [--entries|--digests|--pages|--all]` is how it is rebuilt: it
+embeds every entry, digest and page that has no current record (missing, unreadable, or computed over an older text of the
+note), by default all three kinds, at most 4 requests in flight (one for pages), with a scanned/current/embedded/failed summary. `--dry-run`
+scans and reports, sends nothing. Failed requests are counted, not retried — a second run picks them up. This is the
+way out of a mass invalidation (an old-format store whose notes changed since, a switch of the embedding model): one
+bulk run instead of the first query paying for tens of thousands of lazy embeddings. With a large generative model
+resident on the same Ollama host, four requests in flight make the server swap the embedding model in and out for each
+of them — measured 0.7 records/s against about 3/s with `--in-flight 1` (and about 66/s when the embedding model is
+alone on the host) — so pass `--in-flight 1` there.
+
+### Pages and digests
+
+Two more kinds of notes live in the same vault, both written outside the diary entries:
+
+- **Pages** (`data/diary/pages/<title>.md`) are Kuni's working notes about whatever deserves a page of its own: who
+  they are, how she knows them, what is going on. A page is an Obsidian note, and its frontmatter is a set of
+  properties Kuni writes herself — right in the `Page:` piece of the dump, as `key: value` lines after the title;
+  `id` and `aliases` are ordinary keys among them. `id` is a numeric key Kuni gives a page: the identity of
+  whatever the page is about outside the diary. The diary stores, matches and prints it; what it denotes is not
+  the diary's business — names change, the key does not, and matching, replacing and attaching pages by it is her
+  security. She copies it from the context, never invents it, and may add any other property she finds useful;
+  properties a rewrite does not mention keep their old values, a mentioned property replaces its old value, an
+  empty value removes it, and what a hand added in Obsidian survives a rewrite (a flow value byte for byte, a
+  block list as the same items in the flow form — the way Obsidian itself collapses lists). A diary piece may
+  name the pages it belongs to with a `Users:` line of the same keys. When a chat opens, its page is shown to
+  the model.
+- **Digests** (`data/diary/digests/digest-L<level>-<n> <title>.md`) are the digest pyramid: a level-1 digest
+  summarises a handful of entries, a higher level summarises digests, up to a table of contents of the whole memory.
+  A digest note has no frontmatter; its text may wrap entities in `[[wikilinks]]`, and every link of the note that
+  names an entry or another digest is a source (the `## Sources` heading the builder writes is a convention for the
+  human reader, not a requirement; a dangling link shaped like a note name is a missing source, the rest are entity
+  links). The title carries no link markup (a `# [[Куни]] …` heading is the title `Куни …`), the source names
+  resolve the way Obsidian resolves links — case-insensitively, with loose whitespace — and a digest is embedded
+  without the markup. The pyramid is built by the binary itself: `kuni pyramid-build` clusters the entries
+  (deterministically, groups of about six) and writes one digest per cluster, level by level, through the diary LLM
+  endpoint — every occurrence of an existing page's title in a digest is linked in code, so the links never depend on
+  the model alone. It is still a cache, rebuildable from the entries: a full run (`kuni pyramid-build`) keeps the
+  digests already in the output folder and builds what is missing, and a running instance is maintained
+  incrementally — every night the sleep builds only what the existing digests do not cover yet (see
+  **Sleeping**); the application otherwise only reads it. The command is made for unattended runs: `--llm <base url>` and
+  `--model <model>` override the chat endpoint of this run only (the config is never written, the configured
+  bearer key stays), and `--abort-after <n>` stops launching new digests once `n` completed digests in a row came
+  back with no answer at all (rejected answers prove the endpoint alive and never count) — so an endpoint that
+  went away does not burn the whole budget; the default is 3, `0` disables the abort. An incremental run
+  additionally gives up on indigestible clusters after three failed nights (`--retry-given-up` retries them
+  once, see **Sleeping**).
+
+Pages have a lifecycle of their own, so they also grow while Kuni sleeps. A page the harness writes is the same
+summarisation as the pyramid layers, keyed by a name, and three rules hold. First, a page is a view built on the
+top layers of the pyramid: its body is a list of verbatim units — the bullets, or the sentences of a prose digest —
+of the level-4, level-3 and level-2 digests that name the subject (the title or an alias, whole words, folded the
+way the app folds names), level by level within a codepoint budget, each unit citing the digest it came from;
+`## See also` lists the digests of the level below, or the entries naming the subject, then the pages named in the
+body, and the counts line closes the note. Second, no AI summarisation: the builder (`src/PageView.h`,
+`page_view::build`) is pure code — it reads the digests and the existing pages and returns the body, and no model
+writes a page. Third, only `pages/` is ever rewritten: the digests are read-only to this code — nothing in the
+builder, the nightly refresh or the commands creates, renames or edits a digest note, and the unit links use the
+digest's note name as it lies on disk.
+
+Every night the entity pass reads the entries it has not seen yet (one diary-endpoint request per entry) and the
+model lists the named entities worth a page; code compares them with the existing pages by folded spelling —
+case- and whitespace-folded, never merged by similarity or containment («Пётр Смирнов» and «Пётр» stay two names):
+a miss costs a missing page, a false merge would put one person's facts on another's page. A name that three or
+more entries mention and that has no page gets one, built by the builder from the pyramid — the page may end up
+with an empty body and only `## See also` when the top layers never name the subject yet; that is a valid page.
+The harness owns the bodies it writes: the body's fingerprint and the fingerprint of the digest set that named the
+subject ride in the state, and after the pyramid step of the same sleep the refresh rebuilds every harness-owned
+page whose digest set changed — the file name and the frontmatter stay, only the body changes, so links that point
+at the page keep resolving. A page whose body no longer matches its fingerprint was edited by a hand and is never
+rebuilt automatically; a page without a record counts as hand-made. Every record is filed under the fold of the
+page's own title — the key the growth counting and the refresh look records up by, however the model spelled the
+name in its answer — and a record under anything else is an orphan dropped on load (`pages.state_pruned` says how
+many); the refresh looks records up with `find` and never mints one. The refresh journals every decision
+(`page.rebuilt` with the body counts, `page.rebuild` with the skip reason: `hand-made`, `hand-edited`,
+`digest-set-unchanged`, `digest-set-changed`). The same refresh by hand is `kuni pages-rebuild`: a dry run by
+default, `--apply` writes, `--all` covers the harness-owned pages, `--title <t>` names pages (repeatable), and only
+together with `--force` do hand-made and hand-edited ones among them get rebuilt.
+
+Names with one or two entries are not pages, and a page with ten or more linked entries newer than its file has
+grown: both are listed in the tail of the next dump (`prompts/page_lists.md`) and she decides there herself, by
+writing `Page:` pieces as usual — her pieces carry the `## See also` rule of the diary_save prompt (a page she
+writes cites what it was drawn from). A name belongs to one page: a piece saved with an alias that folds onto
+another page's title, or onto an alias another page already carries, loses that alias — the first page to claim a
+name keeps it — and the dropped names are journaled (`dropped_aliases` on `page.written`). The whole of it is
+journaled (`pages.pass`, `pages.list_enqueued` / `list_delivered` / `list_acted`, `page.written`, `page.rebuilt`,
+`page.rebuild`) and held in one rebuildable cache, `data/diary/.kuni/pages_state.json`. The commands:
+`kuni pages-bootstrap` rebuilds the state from the diary without any model call (`--discover` additionally runs the
+extraction over all entries and creates the missing pages), `kuni pages-pass` runs one nightly pass by hand, and
+`kuni pages-rebuild` runs one refresh by hand.
+
+Prompts are data: a runtime keeps whatever text it already has. `prompts/page_draft.md` and
+`prompts/page_about_check.md` are obsolete — the draft path is gone, and nothing reads these files any more; they
+may be deleted from a runtime. The `diary_save` seed gained one rule (a page she writes in a dump ends with
+`## See also` citing what it was drawn from): a runtime where `prompts/diary_save.md` already exists keeps its old
+text — replace that file by hand with the seed from `src/prompts.cpp` (`DIARY_SAVE_SEED`) if the rule is wanted;
+the hot reload picks it up.
+
+The diary is a standalone thing: notes, links, pages. Its code does not know that Telegram exists — no message
+formats, no chat records, no conversations, nothing decided by the sign of a number. Ids are data: Kuni writes
+them into the dump pieces (`ID:`, `Users:`, page properties), the diary stores, matches and prints them like any
+property, and what they denote is not the diary's business. The knowledge of what an id means — which chat is
+which page, where the numbers in a dumped context come from — lives in the application (`llmui/`, `AppBase`,
+`App`): it collects the ids of a dumped context and hands them to the save path as a plain set of numbers, and
+when a chat opens it only resolves the page references (the chat's id, the senders', the title) — the pages are
+loaded and composed into the message by the notification cycle itself (`page_injection::injectPages`), whatever
+the channel is. Kuni herself is the application's part that knows both.
+
+The model reaches all of it through tools that hand over the raw notes — `entry_search`, `entry_grep`, `page_find`, `digest_overview`, and `diary_read`.
+When enabled in `capabilities.web_search`, `web_search` searches public information and `web_fetch` opens a public web page.
+`diary_read` takes one `note` (an ID, name, alias or `[[wikilink]]`), and resolves the note among entries, pages and
+digests. If names collide, it lists the matching relative paths. `entry_grep` is the one
+exact-text search over every kind of note — entries, digests and pages alike: a single `pattern`, a list of `any_of`
+terms (any of them matches) or a list of `all_of` terms (every one required). A hit is a link and the passage that
+answers the query: the heading `## [[name]]` is exactly the name the read tool takes, so the model opens the link it
+sees, and the passage is the note's line that holds the most of the query's words — cut, in a long line, to a window
+around the rarest of them, with every occurrence of a query word in bold (`**так**`, a word inside `[[…]]` bolds the
+link, a word that is an alias bolds the alias) — so the snippet is the reason the note matched, as in a search
+engine; the footer explains by the name's shape which tool opens it. Relevance has more weight than the number of
+links: the hits are ranked by how strongly the query's words occur (saturated, the note's length taken into
+account), lines that carry all the words counting extra — `misc.grep_colines_cap` caps how many of those lines
+count per note (0, the default, counts every one of them: relevance over the volume of mentions) — and a word in
+the note's own name lifting it, with only a
+small bonus for inbound links (a digest is also linked by each of its sources); ties go newest first. When the hit
+list is truncated, `misc.grep_truncation_hint` (off by default) adds one closing line saying how many of the
+matching notes are shown and pointing at `titles_by_day=true` — entry_grep's dated-index mode, which lists every
+matching diary entry as one line with its date and time, grouped by day, oldest first, up to 300 of them. A page the
+query names by its exact title or alias — compared compactly, as `page_find` compares names — is the first hit even
+when its text matches none of the words. `entry_search` is the semantic first call on most questions, and its cards
+are hits of the same shape: the heading `## [[name]]` is exactly the name `diary_read` accepts, one attribute line
+under it keeps `id=`, `relatedness=`, a `page="…"` attribute per shown page the entry is attached to and the read
+stats (one line, so a reader that parses `id=` keeps working), and the passage below is the place of the entry that
+matches the query's words — the same windows and word-boundary bolding as `entry_grep`, at most three lines and
+about 400 codepoints per card — the budgets of `misc.search_card_lines` and `misc.search_card_chars`, a value
+below 1 meaning those defaults of 3 and 400 (a page's attached-entries tail stays at one line, about 200); an
+entry none of the words
+occurs in falls back to the beginning of the entry — what a purely semantic hit has to offer. Both tools match a
+term as it is spelled and, on by default (`misc.search_inflection`; measured: with it the four carriers of a
+reference fact sit at ranks 1, 2, 9 and 16 of the results where one of them was first, at about 0.1 s per call),
+also match inflected forms: a letters-only term of at
+least five codepoints (in any script) also matches its stems — the term without its last one or two codepoints,
+at least four remaining — as the beginning of a longer word («картотека» finds «картотеку»), and a stem the note
+uses is bolded the way a prefix match is. The flag reaches into the lexical boost of `Diary::query` — the
+keyword re-ranking under `entry_search` — so a query word in one form boosts an entry holding another
+form of the same word. Set it to false to match the exact spelling only. The page head itself answers to `misc.search_page_head_chars` (default 0, the whole note
+as before): a value of 1 or more shows a page named by the query as a compact card — the heading, its aliases
+and the passage of the page's lines around the query's words within the budget, then an open hint. The per-page
+tail answers to `misc.search_page_tail_cards` (default 10, as before; a negative value means the default, 0
+lists no tail cards). When opening a raw entry, `diary_read`
+ends with a «часть дайджеста» line listing the digests that cite the entry, highest level first — answered from the
+digests listing's source map, the sources of every digest resolved once per listing and dropped with it (the same
+map the link bonus builds on), never written into the entry. The reason is the same one sentence that governs the
+page ordering: everything here works like an adult search engine — relevance first, links only a small bonus.
+When the model asks for a note the conversation already holds, `misc.tools_dedup` (on by default; hundreds of
+tokens saved a turn) stops the
+repeat: a reader called for a note whose complete text an earlier read already put into the context answers with a
+one-line reference naming the note and the tool that opened it, an identical repeat of a diary reader's or search's
+call is answered by a stub instead of running again, and a hit card of an already opened note in `entry_grep` or
+`entry_search` shrinks to its heading and one reference line — the dated index is unaffected. With the knob off
+every tool output is byte-for-byte what it was before.
+
+### Links
+
+The `[[wikilinks]]` of a note never depend on the model alone. When a piece is saved — a diary entry, a page, a
+digest the pyramid builder has written — code first normalizes the links the model wrote itself against the existing
+pages (`page_tools::normalizeLinks`: the title canonicalized up to case and spacing, an alias becomes
+`[[<title>|<alias as written>]]`), and then wraps every bare occurrence of an existing page's exact title into a link
+(`page_tools::linkifyPageTitles`): whole words, exactly as the page spells the title, longest name first, nothing
+inside an existing `[[…]]` touched, and a page does not link itself in its own body. Aliases are for resolving, not
+for wrapping — they resolve the model's own links and the lookups of `page_find`; `misc.linkify_page_aliases` turns
+on wrapping them too. Header lines are never prose: an entry's `Users:` line and a page's `Page:` / `ID:` /
+`Aliases:` lines stay bare.
+
+Embeddings are computed from the visible text (`util::visibleText` — `[[target|alias]]` reads as `alias`,
+`[[target]]` as `target`; the same rule the digests follow), so adding links never invalidates a stored vector and a
+linkified old note needs no re-embedding.
+
+Notes written before that rule are migrated in place by
+`kuni diary-linkify [--pages] [--with-aliases] [--apply]`: the same two functions run over the vault — entries by
+default, `--pages` the page bodies below their header lines. Digests are not a scope: digests are never rewritten,
+every new digest gets its links when the pyramid builder creates it. Dry run by default: it reports and writes
+nothing until `--apply`; the report names the mode it ran in, and `--with-aliases` measures the alias mode for one
+run without touching the config. The headers (frontmatter, a page's `# <title>` line) stay byte for byte, the
+newline style survives, and a second `--apply` changes nothing. The run also prints the declension measurement: per
+page, the words that start with the title or an alias minus its last one or two letters (a stem of at least three
+codepoints) and are not the name itself — what the exact matching misses.
+
+Links are made for exact forms only («Пётр» matches, «Петра» does not); the owner decided against a stem rule
+(2026-12-11).
+
+### Maintenance journal
+
+Every maintenance run leaves a complete, parseable trace in `logs/maintenance.jsonl` (next to the per-request LLM
+logs, one JSON object per line, created on first write): the digest pyramid, the linkify, the context dumps, the
+sleep and the page lists of the nightly work. Each line carries `ts` (UTC), `session` (the run id, e.g.
+`20261211-024012`), `trigger`, `event` and the event's fields — per run it answers: did it run and how did it end;
+the pyramid (entries processed, digests built per level, failed, retried, repairs of broken links, links written by
+the model against links added by code, why the run stopped); which pages were written; failed model calls. The
+report over one or more journals, `scripts/maintenance_report.py` (plain Python 3, standard library only), prints a
+row per session, a per-day section for the dumps and a final anomalies list:
+
+```bash
+python <path to the repo>/scripts/maintenance_report.py logs/maintenance.jsonl [--verbose] [--json]
+```
+
+Run it from the working directory of the instance — the journal path is relative to it.
+
 ## Sleeping
 
-Kuni requires sleep, as a human does. It restructures received information, compresses it, finds contradictions and
-reasons.
+Kuni requires sleep, as a human does — but the sleeping phase does not rewrite memory. The diary is append-only:
+an entry is written once (at a context dump) and code never rewrites it. Rewriting memory with an LLM compounds
+error and drifts the facts.
 
-### Diary sleeping consolidation
+The compressing-and-reflecting work that sleep was supposed to do is taken over by the digest pyramid, and the
+sleep itself runs the maintenance: while Kuni sleeps, the nightly consolidator
+(`pyramid::buildIncremental`) builds what the digests folder does not cover yet. It has no time budget of its own
+and runs next to the sleep for as long as it takes: when she is due to wake and the consolidation is still going,
+the sleep is extended until it is done (`sleep.extended` in the journal); when it finishes early, she sleeps on
+idle until the drawn minutes are over — the sleep is never shortened.
 
-This is the process where Kuni “sleeps” and reorganizes its diary memory, similar to how a human might consolidate
-memories overnight.
-
-During sleep, the system:
-- Loads diary entries from storage.
-- Sorts them so recent entries are processed first, but still allows some randomness.
-- Repeatedly picks memory chunks to work on until:
-  - the diary is fully processed, or
-  - a maximum sleep time is reached.
-
-For each chosen chunk:
-- finds related entries using embedding similarity,
-- sends a grouped prompt to the model,
-- asks it to compress, merge, rewrite, or discard redundant memories,
-- writes back new consolidated entries.
-
-The goal is to mimic a human-like sleep cycle:
-- recent experiences are more likely to be revisited,
-- some older random memories can surface too,
-- repeated or low-value memories can be merged into stronger summaries,
-- memory becomes shorter, cleaner, and more useful for future retrieval,
-- combining several similar diary notes into one,
-- keeping the useful emotional or factual parts,
-- discarding weak or duplicate fragments,
-- reassigning new IDs so fresh consolidated memories appear “recent” again.
-
-The intended effect: over time, this should make the diary behave more like human memory:
-- important things stay accessible,
-- similar memories become grouped,
-- the system doesn’t keep re-processing the same raw event forever,
-- sleep creates a sort of memory compression and reflection phase.
+The nightly build picks the same way the old sleeping consolidation did: a seed entry — the most recent one with
+probability 0.8, a random one otherwise — plus its nearest uncovered neighbours by embedding, up to six members; a
+lone entry becomes a digest of one source instead of waiting for neighbours. Level 1 first (the entries no
+level-1 digest names as a source), then the climb: uncovered digests of a level roll up while at least six of
+them have accumulated (fewer wait for a later sleep — they are already readable digests), and at the top of the
+pyramid only past fifty. Existing digest files are never rewritten; numbering continues after the highest
+existing number. Two guards keep the night finite. A dead endpoint stops it: after three requests in a row came
+back with no answer at all, the consolidator stops with an error in the journal, she wakes at the normal time,
+and the rest waits for the next sleep — an answer that came back but was rejected never counts. An indigestible
+cluster (a handful of one-line near-identical entries no honest digest can be built from) is given up after
+three failed nights in `data/diary/.kuni/pyramid_failed.json`: skipped, journaled, and reported by
+`--dry-run`, until `--retry-given-up` retries it once or the file is deleted. The same run can be made by hand:
+`kuni pyramid-build --incremental [--dry-run]` prints what is due and builds it without sleeping. For rehearsals of
+the `sleep` tool itself, start the binary with `kuni --skip-synthetic-sleep` (applies to both the Telegram app and
+the proxy-only instance): no hours are drawn, the planned duration is zero, and the sleep lasts only as long as the
+consolidator runs (`sleep.begin` records `sleep_minutes=0`, `sleep.extended` and `sleep.end` report the actual time).
 ### Working memory
 
 **Def. by cognitive psychology** Working memory is a limited-capacity system that temporarily holds and manipulates
@@ -267,6 +529,10 @@ telegram_api_hash = ""           # get from https://my.telegram.org
 All other sections (`[capabilities]`, `[misc]`) are optional and come with inline comments explaining each field.
 The file is **hot-reloaded** — Kuni picks up changes without a restart.
 
+Before the first start of a **new instance with an existing diary**, run `kuni pages-bootstrap` once (from the
+working directory): it marks the whole diary as seen by the nightly page pass, so the first sleep does not read
+the entire diary again. A fresh instance (empty diary) needs nothing.
+
 ## Run Instructions
 
 ### 1. Run the Application
@@ -382,9 +648,9 @@ If `web_search` is enabled, the proxied session benefits from Kuni's web search 
 
 - **Injects system prompt & hidden context** — prepends the system prompt, hidden tool call history, and Kuni-specific
   tool definitions before forwarding the request to the upstream LLM.
-- **Handles tool calls transparently** — when the LLM returns tool calls (e.g. `#ask`, diary writes), the proxy
-  executes them locally and feeds the results back in follow-up requests. The client never sees the raw tool call
-  round-trips — it just receives the final response.
+- **Handles tool calls transparently** — when the LLM returns tool calls (e.g. `#entry_search`, `#diary_read`,
+  `#web_search`), the proxy executes them locally and feeds the results back in follow-up requests. The client never
+  sees the raw tool call round-trips — it just receives the final response.
 - **Streams via SSE** — responses are streamed back to the client using Server-Sent Events. The `StreamingFilter`
   strips out tool-call artefacts and synthesises a clean `data: [DONE]` terminator.
 - **Passes through other API routes** — `/v1/embeddings`, `/v1/images/generations`, `/v1/audio/*`, `/v1/models`, etc.
@@ -397,6 +663,10 @@ Client  ──POST /v1/chat/completions──►  Proxy
                                           │
                                           ├─ inject system prompt
                                           ├─ merge hidden messages (MessageInjector)
+                                          ├─ prepend diary cards to the last message
+                                          │    (mandatory injection, misc.diary_injection_*:
+                                          │     the page triggers on by default, the entry
+                                          │     cards off; a card lives one request)
                                           ├─ append Kuni tools (OpenAITools)
                                           │
                                           └──► Upstream LLM

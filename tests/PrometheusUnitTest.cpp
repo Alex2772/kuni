@@ -56,7 +56,7 @@ static _<IOpenAIChat::StreamingResponse> makeToolCallResponse(AString toolName, 
         },
         .usage = { .prompt_tokens = 5, .completion_tokens = 3, .total_tokens = 8 },
     };
-    result->completed.supplyValue();
+    result->completed = AFuture<>::fromValue();
     return result;
 }
 
@@ -160,7 +160,7 @@ TEST_F(PrometheusUnitTest, ToolCallFiredOnSuccessfulToolCall) {
     SpyExporter spy;
     spy.registerAppBase(*app);
 
-    async << app->notificationManager().passNotificationToAI({"Hello"}).onProcessed;
+    async << app->notificationManager().passNotificationToAI({"Hello"}).onProcessed.future;
     while (!async.empty()) {
         loop.iteration();
     }
@@ -191,7 +191,7 @@ TEST_F(PrometheusUnitTest, ToolCallFiredCarriesCorrectToolName) {
     SpyExporter spy;
     spy.registerAppBase(*app);
 
-    async << app->notificationManager().passNotificationToAI({"Hello"}).onProcessed;
+    async << app->notificationManager().passNotificationToAI({"Hello"}).onProcessed.future;
     while (!async.empty()) {
         loop.iteration();
     }
@@ -237,7 +237,7 @@ TEST_F(PrometheusUnitTest, ToolCallFiredNotEmittedOnToolException) {
     SpyExporter spy;
     spy.registerAppBase(*app);
 
-    async << app->notificationManager().passNotificationToAI({"Hello"}).onProcessed;
+    async << app->notificationManager().passNotificationToAI({"Hello"}).onProcessed.future;
     while (!async.empty()) {
         loop.iteration();
     }
@@ -272,7 +272,7 @@ TEST_F(PrometheusUnitTest, ToolCallFiredBreadcrumbLabelsSnapshot) {
     SpyExporter spy;
     spy.registerAppBase(*app);
 
-    async << app->notificationManager().passNotificationToAI({"Hello"}).onProcessed;
+    async << app->notificationManager().passNotificationToAI({"Hello"}).onProcessed.future;
     while (!async.empty()) {
         loop.iteration();
     }
@@ -323,7 +323,7 @@ TEST_F(PrometheusUnitTest, ToolCallFiredlastOpenedChatLastMessageTime) {
     SpyExporter spy;
     spy.registerAppBase(*app);
 
-    async << app->notificationManager().passNotificationToAI({"Hello"}).onProcessed;
+    async << app->notificationManager().passNotificationToAI({"Hello"}).onProcessed.future;
     while (!async.empty()) {
         loop.iteration();
     }
@@ -362,12 +362,12 @@ TEST_F(PrometheusUnitTest, MultipleToolCallsAllCaptured) {
     SpyExporter spy;
     spy.registerAppBase(*app);
 
-    async << app->notificationManager().passNotificationToAI({"First"}).onProcessed;
+    async << app->notificationManager().passNotificationToAI({"First"}).onProcessed.future;
     while (!async.empty()) {
         loop.iteration();
     }
 
-    async << app->notificationManager().passNotificationToAI({"Second"}).onProcessed;
+    async << app->notificationManager().passNotificationToAI({"Second"}).onProcessed.future;
     while (!async.empty()) {
         loop.iteration();
     }
