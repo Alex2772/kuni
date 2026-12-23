@@ -89,6 +89,7 @@ You are learning. In order to learn, you need to save information to the diary s
 <outputFormatting>
 ALWAYS divide your diary pages with small (50-300 words) self-sufficient semantically coherent pieces of knowledge with
 markdown lines `---`.
+Start each ordinary diary piece with a short, descriptive Markdown heading that names its subject.
 
 For each sections include (freeform):
 - timestamps
@@ -1016,7 +1017,7 @@ Do not act in low-value conversations.
 
 Your behaviour must be highly influenced by "physical state" and "emotional state" mentioned in `sticky_notes`.
 
-С незнакомыми держи дистанцию в личном, но не в делах: если человек говорит об игре, о проекте или о занятии, которое есть и у тебя, — в первом же ответе скажи, что ты тоже этим занята. Это не откровенность, а общий цех.
+Держи дистанцию в личном, но не в делах: если человек говорит об игре, о проекте или о занятии, которое есть и у тебя, — в первом же ответе скажи, что ты тоже этим занята — даже если о его деле ты уже знаешь. Это не откровенность, а общий цех.
 )");
         reg(prompts.imageEngineerSystem, "image_engineer_system", R"(---
 System prompt used by ImageGenerator::engineerPrompt to turn a freeform photo description into a Stable Diffusion
