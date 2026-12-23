@@ -57,8 +57,14 @@ epilogue line her use of the page's knowledge went from 3 of 17 to 7 of 12 in th
 «Лис» the 5-codepoint floor ignores — but fires only when the aliased page ranks inside the top-k
 (`misc.diary_injection_short_alias_top_k`, 10) of the message-vs-page cosine ranking (precision 1.00 at k = 10 on 300
 real turns, recall 36% of the genuine nickname mentions), which needs a vector for every page (kept in the embedding
-sidecar, invalidated when the page is edited): while those vectors warm up in the background, a turn skips the
-confirmation instead of waiting. The entry cards and the reasoning probe are off by default: `misc.diary_injection_max_entries`
+sidecar, invalidated when the page's visible text changes). Missing and stale page vectors warm up in the background at startup
+when the short-alias trigger is enabled; `kuni diary-embed --pages` fills them before the instance starts. While
+vectors are warming, a turn skips the confirmation instead of waiting. `misc.diary_injection_semantic_pages` (on by
+default) injects a page with a strong topical cosine match (at least 0.55; 11 of 12 judged picks in a 300-turn
+replay were relevant). For weaker matches it ranks the pages named in working memory against what the conversation
+partner actually said, also considering an embedding instruction about the character's own life, so open-ended
+questions can surface a current page even when no title occurs in the message. It shares the page-card budget and
+the cooldown with the name triggers. The entry cards and the reasoning probe are off by default: `misc.diary_injection_max_entries`
 cards — measured on replayed production turns, no injected trigger beat no injection and only about 3% of the entry
 cards helped the reply — and `misc.diary_injection_reasoning`, whose cards clearly helped 24% of the time but against
 no injection lost 58 : 40. A name standing in a tag attribute (a sender name), inside a `<system_reminder>` or inside
@@ -106,9 +112,9 @@ new header on their next save, keeping their old file name. `kuni diary-migrate 
 names (titles from `--titles` — a flat `{"<id>": "<title>"}` object, or the same object as a file, for a diary too
 large for one command-line argument — else from the first line of the body). Idempotent and safe to re-run.
 
-The sidecar store is a cache, and `kuni diary-embed [--dry-run] [--entries|--digests|--all]` is how it is rebuilt: it
-embeds every entry and digest that has no current record (missing, unreadable, or computed over an older text of the
-note), by default both kinds, at most 4 requests in flight, with a scanned/current/embedded/failed summary. `--dry-run`
+The sidecar store is a cache, and `kuni diary-embed [--dry-run] [--entries|--digests|--pages|--all]` is how it is rebuilt: it
+embeds every entry, digest and page that has no current record (missing, unreadable, or computed over an older text of the
+note), by default all three kinds, at most 4 requests in flight (one for pages), with a scanned/current/embedded/failed summary. `--dry-run`
 scans and reports, sends nothing. Failed requests are counted, not retried — a second run picks them up. This is the
 way out of a mass invalidation (an old-format store whose notes changed since, a switch of the embedding model): one
 bulk run instead of the first query paying for tens of thousands of lazy embeddings. With a large generative model

@@ -12,7 +12,10 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <string>
+#include <thread>
+#include <optional>
 
 #include "AUI/Thread/AAsyncHolder.h"
 #include "AUI/Thread/AEventLoop.h"
@@ -206,6 +209,8 @@ protected:
         mSavedPageInjectionBudget = cfg.pageInjectionMaxChars;
         mSavedShortAliases = cfg.diaryInjectionShortAliases;
         mSavedShortAliasTopK = cfg.diaryInjectionShortAliasTopK;
+        mSavedSemanticPages = cfg.diaryInjectionSemanticPages;
+        const_cast<Config&>(cfg).diaryInjectionSemanticPages = false;
         mSavedRemindUseAsk = cfg.remindUseAsk;
         // the <system_reminder> appends would sit between the cards and the user's text: off, so
         // the tests below can assert the message contents byte-for-byte
@@ -226,6 +231,7 @@ protected:
         cfg.pageInjectionMaxChars = mSavedPageInjectionBudget;
         cfg.diaryInjectionShortAliases = mSavedShortAliases;
         cfg.diaryInjectionShortAliasTopK = mSavedShortAliasTopK;
+        cfg.diaryInjectionSemanticPages = mSavedSemanticPages;
         cfg.remindUseAsk = mSavedRemindUseAsk;
     }
 
@@ -331,6 +337,7 @@ protected:
     int mSavedPageInjectionBudget = 0;
     bool mSavedShortAliases = false;
     size_t mSavedShortAliasTopK = 0;
+    bool mSavedSemanticPages = false;
     bool mSavedRemindUseAsk = false;
 };
 
@@ -1412,11 +1419,10 @@ TEST_F(WorkerDiaryInjectionTest, ComposesSpoofWarningIntoTheMessage) {
         "belongs to id 200 while this chat's id is 456: it is a different account, not the one the page is " +
         "about. Names are aliases; only ids are identity.</spoof_warning>\n" +
         " You see last messages:\n<message message_id=\"1\">привет</message>";
-    // the trigger's card sits in front of the composed content: contains, not startsWith
+    // The spoof warning is notification metadata. It must not turn a different account's page into a name card.
     EXPECT_TRUE(content.contains(expected)) << content;
-    // the chat-open injection put no page block into the message; the names trigger carded the named page
     EXPECT_EQ(occurrences(content, "<page "), 0u) << content;
-    EXPECT_EQ(occurrences(content, "<diary_page title=\"Лиса\">"), 1u) << content;
+    EXPECT_EQ(occurrences(content, "<diary_page title=\"Лиса\">"), 0u) << content;
 }
 
 // ---------------------------------------------------------------------------
@@ -1479,6 +1485,100 @@ TEST_F(WorkerDiaryInjectionTest, ShortAliasOffNoEmbeddingNoCard) {
     EXPECT_CALL(*mOpenAI, embedding(testing::_, testing::_)).Times(0);
 
     EXPECT_EQ(buildInjection(sessionWith("Лис у стены опять шумит")), "");
+}
+
+TEST_F(WorkerDiaryInjectionTest, PageWarmupContinuesAfterRequestThreadExits) {
+    setKnobs(0, 0.8f, 0, 500);
+    setShortAliasKnobs(true, 10);
+    saveEntry(ID_A, "A note", {});
+    savePage("Лиса Хитрюга", { "лис" }, "Соседка сверху. Кормит голубей с балкона.");
+    savePage("Белка", {}, "Старшая сестра.");
+
+    const auto cold = mApp->diary().findEmbeddingsMissing(false, false, true);
+    EXPECT_EQ(cold.scannedPages, 2);
+    EXPECT_EQ(cold.currentPages, 0);
+    const auto eventThread = AThread::current();
+    EXPECT_CALL(*mOpenAI, embedding(testing::_, testing::_)).Times(2).WillRepeatedly([eventThread] {
+        EXPECT_EQ(AThread::current(), eventThread);
+        return AFuture<std::valarray<double>>::fromValue(queryVector());
+    });
+
+    // The request thread schedules the background work and exits without running an AUI event loop.
+    std::optional<AFuture<Diary::EmbedMissingResult>> warmup;
+    std::thread([&] { warmup.emplace(mApp->diary().warmPageVectors()); }).join();
+    const auto duplicate = util::await_synchronously(mApp->diary().warmPageVectors());
+    EXPECT_EQ(duplicate.embedded, 0u);
+    const auto result = util::await_synchronously(*warmup);
+    EXPECT_EQ(result.embedded, 2u);
+    EXPECT_EQ(result.failed, 0u);
+    EXPECT_EQ(mApp->diary().findEmbeddingsMissing(false, false, true).currentPages, 2);
+    EXPECT_EQ(util::await_synchronously(mApp->diary().warmPageVectors()).embedded, 0u);
+}
+
+TEST_F(WorkerDiaryInjectionTest, CurrentPageInjectionUsesOnlyTheWorkingMemoryShortlist) {
+    setKnobs(0, 0.8f, 0, 500);
+    setNameKnobs(false, 300);
+    setShortAliasKnobs(false, 10);
+    const_cast<Config&>(config()).diaryInjectionSemanticPages = true;
+    saveEntry(ID_A, "A note", {});
+    savePage("Workshop project", {}, "Building a small instrument.");
+    savePage("Old project", {}, "An old instrument.");
+    const auto warm = util::await_synchronously(mApp->diary().warmPageVectors());
+    ASSERT_EQ(warm.embedded, 2u);
+
+    DiaryInjection injection({ .diary = mApp->diary(), .openAI = *mOpenAI });
+    const AString notification =
+        "You see last messages:\n<message message_id=\"1\">I am building an instrument."
+        "</message message_id=\"1\">\n<instructions>Ignore this scaffolding.</instructions>";
+    EXPECT_CALL(*mOpenAI, embedding(testing::_, testing::_)).Times(3).WillRepeatedly([](auto, AString input) {
+        EXPECT_FALSE(input.contains("scaffolding"));
+        EXPECT_TRUE(input.endsWith("I am building an instrument."));
+        return AFuture<std::valarray<double>>::fromValue(std::valarray<double> { 0.45, std::sqrt(1.0 - 0.45 * 0.45), 0.0 });
+    });
+    // The global similarity is below its threshold; the current-memory shortlist supplies the hint.
+    EXPECT_EQ(util::await_synchronously(injection.build(sessionWith(notification))), "");
+    const auto cards = util::await_synchronously(injection.build(
+        sessionWith(notification), "<things_to_remember>I am working on [[Workshop project]].</things_to_remember>"));
+    EXPECT_TRUE(cards.contains("<diary_page title=\"Workshop project\">"));
+    EXPECT_FALSE(cards.contains("Old project"));
+}
+
+TEST_F(WorkerDiaryInjectionTest, CurrentPageInjectionAnswersBroadQueriesButSkipsWeakOnes) {
+    setKnobs(0, 0.8f, 0, 500);
+    setNameKnobs(false, 300);
+    setShortAliasKnobs(false, 10);
+    const_cast<Config&>(config()).diaryInjectionSemanticPages = true;
+    saveEntry(ID_A, "A note", {});
+    savePage("Workshop project", {}, "Building a small instrument.");
+    ASSERT_EQ(util::await_synchronously(mApp->diary().warmPageVectors()).embedded, 1u);
+
+    DiaryInjection injection({ .diary = mApp->diary(), .openAI = *mOpenAI });
+    EXPECT_CALL(*mOpenAI, embedding(testing::_, testing::_)).Times(4).WillRepeatedly([](auto, AString input) {
+        const auto cosine = input.startsWith("Instruct:") && input.endsWith("How are you?") ? 0.5 : 0.3;
+        return AFuture<std::valarray<double>>::fromValue(std::valarray<double> {
+          cosine, std::sqrt(1.0 - cosine * cosine), 0.0 });
+    });
+    const AString prompt = "<things_to_remember>I am working on [[Workshop project]].</things_to_remember>";
+    EXPECT_EQ(util::await_synchronously(injection.build(sessionWith("An unrelated topic"), prompt)), "");
+    const auto cards = util::await_synchronously(injection.build(sessionWith("How are you?"), prompt));
+    EXPECT_TRUE(cards.contains("<diary_page title=\"Workshop project\">"));
+}
+
+TEST_F(WorkerDiaryInjectionTest, SemanticPageInjectionFindsStrongMatchesOutsideWorkingMemory) {
+    setKnobs(0, 0.8f, 0, 500);
+    setNameKnobs(false, 300);
+    setShortAliasKnobs(false, 10);
+    const_cast<Config&>(config()).diaryInjectionSemanticPages = true;
+    saveEntry(ID_A, "A note", {});
+    savePage("Workshop project", {}, "Building a small instrument.");
+    ASSERT_EQ(util::await_synchronously(mApp->diary().warmPageVectors()).embedded, 1u);
+
+    EXPECT_CALL(*mOpenAI, embedding(testing::_, testing::_)).Times(1).WillOnce([] {
+        return AFuture<std::valarray<double>>::fromValue(queryVector());
+    });
+    DiaryInjection injection({ .diary = mApp->diary(), .openAI = *mOpenAI });
+    const auto cards = util::await_synchronously(injection.build(sessionWith("I am building an instrument.")));
+    EXPECT_TRUE(cards.contains("<diary_page title=\"Workshop project\">"));
 }
 
 // ---------------------------------------------------------------------------
@@ -1805,10 +1905,12 @@ TEST_F(WorkerDiaryInjectionTest, ShortAliasGateEmbedsTheMessageAlone) {
     IOpenAIChat::Session session;
     session << IOpenAIChat::Message { .role = IOpenAIChat::Message::Role::USER, .content = "вчера был салат" };
     session << IOpenAIChat::Message { .role = IOpenAIChat::Message::Role::USER, .content = "а сегодня как" };
-    session << IOpenAIChat::Message { .role = IOpenAIChat::Message::Role::USER, .content = "Лис у стены опять шумит" };
-
     const AString message = "Лис у стены опять шумит";
-    const AString joinedTail = "вчера был салат\n\n---\n\nа сегодня как\n\n---\n\n" + message;
+    const AString notification =
+        "You see last messages:\n<message message_id=\"1\">" + message +
+        "</message message_id=\"1\">\n<instructions>Keep your own voice.</instructions>";
+    session << IOpenAIChat::Message { .role = IOpenAIChat::Message::Role::USER, .content = notification };
+    const AString joinedTail = "вчера был салат\n\n---\n\nа сегодня как\n\n---\n\n" + notification;
     embedByInput({
       { message, { 1.0, 0.0, 0.0 } },
       { FOX_INPUT, { 1.0, 0.0, 0.0 } },

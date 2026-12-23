@@ -43,12 +43,13 @@ TEST(ConfigTolerance, MissingKeysFallBackToDefaults) {
 
 // The defaults the owner pinned on 22 Dec 2026 ("Да, включай верхние четыре"): the page triggers and the
 // two search/repeat rules are on out of the box; the entry cards and the reasoning probe stay off (the
-// entry cards cut her own digging; the reasoning probe lost 58 : 40 pairwise). These four rows are the
-// measured switches - a flipped default here must be a deliberate decision, not an accident.
+// entry cards cut her own digging; the reasoning probe lost 58 : 40 pairwise). The semantic page trigger
+// of 23 Dec also defaults on. A flipped default here must be a deliberate decision.
 TEST(ConfigTolerance, MeasuredSwitchesAreOnByDefault) {
     auto cfg = configLoadFromString("");
     EXPECT_TRUE(cfg.diaryInjectionNames);
     EXPECT_TRUE(cfg.diaryInjectionShortAliases);
+    EXPECT_TRUE(cfg.diaryInjectionSemanticPages);
     EXPECT_TRUE(cfg.searchInflection);
     EXPECT_TRUE(cfg.toolsDedup);
 }

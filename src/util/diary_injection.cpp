@@ -95,11 +95,13 @@ AString pageCooldownKey(const Pages::Page& page) { return "page/{}"_format(page.
  * page its text mentions was never measured to trigger, and the tag removal alone would leave its text
  * standing - the block goes whole.
  */
-AString stripTags(AStringView message) {
+AString stripTags(AStringView message, bool stripInlineTags = true) {
     constexpr std::string_view PAGE_OPEN = "<page ";
     constexpr std::string_view PAGE_CLOSE = "</page>";
     constexpr std::string_view REMINDER_OPEN = "<system_reminder>";
     constexpr std::string_view REMINDER_CLOSE = "</system_reminder>";
+    constexpr std::string_view INSTRUCTIONS_OPEN = "<instructions>";
+    constexpr std::string_view INSTRUCTIONS_CLOSE = "</instructions>";
     const auto bytes = message.bytes();
     AString result;
     result.reserve(bytes.size());
@@ -114,7 +116,10 @@ AString stripTags(AStringView message) {
             // the whole block is scaffolding, not something that was said: the text goes with the tags
             const auto close = bytes.find(REMINDER_CLOSE, i);
             i = close == std::string_view::npos ? bytes.size() : close + REMINDER_CLOSE.length();
-        } else if (bytes[i] == '<') {
+        } else if (bytes.substr(i).starts_with(INSTRUCTIONS_OPEN)) {
+            const auto close = bytes.find(INSTRUCTIONS_CLOSE, i);
+            i = close == std::string_view::npos ? bytes.size() : close + INSTRUCTIONS_CLOSE.length();
+        } else if (stripInlineTags && bytes[i] == '<') {
             const auto close = bytes.find('>', i);
             i = close == std::string_view::npos ? bytes.size() : close + 1;
         } else {
@@ -127,6 +132,60 @@ AString stripTags(AStringView message) {
         copied = i;
     }
     return result + AString(bytes.substr(copied));
+}
+
+/**
+ * @brief What the conversation partner said, without the notification's chat header, page blocks and epilogue.
+ * @details Telegram's closing message tag can repeat the opening tag's attributes. The proxy also accepts plain
+ *          user text, so notifications without message blocks use the visible text of the user message.
+ */
+AString spokenText(AStringView notification) {
+    auto bytes = notification.bytes();
+    if (const auto history = bytes.find("You see last messages:"); history != std::string_view::npos) {
+        bytes.remove_prefix(history);
+    }
+    if (const auto instructions = bytes.find("<instructions>"); instructions != std::string_view::npos) {
+        bytes = bytes.substr(0, instructions);
+    }
+    AString result;
+    bool foundMessage = false;
+    for (auto begin = bytes.find("<message "); begin != std::string_view::npos;) {
+        const auto start = bytes.find('>', begin);
+        const auto end = start == std::string_view::npos ? start : bytes.find("</message", start + 1);
+        if (end == std::string_view::npos) {
+            break;
+        }
+        // Media descriptions are part of what the character saw. Keep their inline tags for the embedding;
+        // the name matcher still strips the attributes when it checks an explicit name.
+        const auto text = stripTags(AStringView(bytes.substr(start + 1, end - start - 1)), false);
+        if (!result.empty()) {
+            result += "\n";
+        }
+        result += AString(util::trimAscii(text.bytes()));
+        foundMessage = true;
+        begin = bytes.find("<message ", end + 1);
+    }
+    if (foundMessage) {
+        return result;
+    }
+    const auto text = stripTags(notification, false);
+    return AString(util::trimAscii(text.bytes()));
+}
+
+AStringView workingMemory(AStringView prompt) {
+    constexpr std::string_view OPEN = "<things_to_remember>";
+    constexpr std::string_view CLOSE = "</things_to_remember>";
+    auto bytes = prompt.bytes();
+    auto start = bytes.rfind(OPEN);
+    if (start == std::string_view::npos) {
+        return {};
+    }
+    start += OPEN.size();
+    const auto end = bytes.find(CLOSE, start);
+    if (end == std::string_view::npos) {
+        return {};
+    }
+    return AStringView(bytes.substr(start, end - start));
 }
 
 /**
@@ -507,12 +566,81 @@ PageCards buildPageCards(
     return result;
 }
 
+struct RankedPage {
+    const Pages::Page* page;
+    double cosine;
+};
+
+AOptional<AVector<RankedPage>>
+rankAllPages(Diary& diary, const AVector<Pages::Page>& pages, const std::valarray<double>& query) {
+    if (query.size() == 0) {
+        return std::nullopt;
+    }
+    AVector<RankedPage> ranking;
+    for (const auto& page : pages) {
+        const auto vector = diary.pageVector(page, query.size());
+        if (!vector) {
+            return std::nullopt;
+        }
+        ranking << RankedPage { .page = &page, .cosine = util::cosine_similarity(query, *vector) };
+    }
+    std::stable_sort(ranking.begin(), ranking.end(), [](const RankedPage& a, const RankedPage& b) {
+        return a.cosine > b.cosine;
+    });
+    return ranking;
+}
+
+/**
+ * @brief Rank pages mentioned in the character's working memory. Missing vectors defer the selection until the
+ *        shortlist is warm, just like short-alias confirmation.
+ */
+AOptional<AVector<const Pages::Page*>>
+rankCurrentPages(Diary& diary, const NamedPages& current, const std::valarray<double>& raw, const std::valarray<double>& instructed) {
+    if (raw.size() == 0 || raw.size() != instructed.size()) {
+        return std::nullopt;
+    }
+    struct Ranked {
+        const Pages::Page* page;
+        double score;
+    };
+    AVector<Ranked> ranking;
+    double bestRaw = -1;
+    double bestInstructed = -1;
+    for (const auto& named : current.regular) {
+        const auto vector = diary.pageVector(*named.page, raw.size());
+        if (!vector) {
+            return std::nullopt;
+        }
+        const auto rawCosine = util::cosine_similarity(raw, *vector);
+        const auto instructedCosine = util::cosine_similarity(instructed, *vector);
+        bestRaw = std::max(bestRaw, rawCosine);
+        bestInstructed = std::max(bestInstructed, instructedCosine);
+        ranking << Ranked { .page = named.page, .score = 0.75 * rawCosine + 0.25 * instructedCosine };
+    }
+    // Alex2772 (23 Dec 2026): on the frozen working-memory shortlist, ordinary topical queries
+    // found the current project in 4/4 cases (3/4 across-chat questions), while an instruction
+    // that improves the best cosine substantially also admits open-ended questions about her life.
+    const auto broadQuery = bestInstructed >= 0.38 && bestInstructed - bestRaw >= 0.07;
+    const auto minScore = broadQuery ? 0.25 : 0.39;
+    std::stable_sort(ranking.begin(), ranking.end(), [](const Ranked& a, const Ranked& b) {
+        return a.score > b.score;
+    });
+    AVector<const Pages::Page*> result;
+    for (const auto& ranked : ranking | ranges::view::take(MAX_PAGE_CARDS)) {
+        if (ranked.score < minScore) {
+            break;
+        }
+        result << ranked.page;
+    }
+    return result;
+}
+
 }   // namespace
 
 bool DiaryInjection::enabled() const {
     const auto& cfg = config();
     return (cfg.diaryInjectionMaxEntries != 0 || cfg.diaryInjectionNames || cfg.diaryInjectionReasoning ||
-            cfg.diaryInjectionShortAliases) &&
+            cfg.diaryInjectionShortAliases || cfg.diaryInjectionSemanticPages) &&
            !mDiary.list().empty();
 }
 
@@ -539,7 +667,7 @@ void DiaryInjection::logGateRequestFailure(const AException& e) {
     }
 }
 
-AFuture<AString> DiaryInjection::build(IOpenAIChat::Session recentMessages) {
+AFuture<AString> DiaryInjection::build(IOpenAIChat::Session recentMessages, AString systemPrompt) {
     if (!enabled()) {
         // every trigger is off (or the diary is empty): no embedding request, context untouched
         co_return "";
@@ -599,12 +727,13 @@ AFuture<AString> DiaryInjection::build(IOpenAIChat::Session recentMessages) {
     NamedPages named;
     AVector<Pages::Page> pages;
     AOptional<AFuture<std::valarray<double>>> shortAliasVector;
-    if (config().diaryInjectionNames || config().diaryInjectionShortAliases) {
+    const auto messageText = spokenText(tail.last().content);
+    if (config().diaryInjectionNames || config().diaryInjectionShortAliases || config().diaryInjectionSemanticPages) {
         pages = mDiary.pages().list();
-        named = namedPages(mDiary, pages, tail.last().content);
+        named = namedPages(mDiary, pages, messageText);
         if (!named.shortAliases.empty() && config().diaryInjectionShortAliases) {
             try {
-                shortAliasVector = mOpenAI.embedding({ .config = config().embedding }, tail.last().content);
+                shortAliasVector = mOpenAI.embedding({ .config = config().embedding }, messageText);
             } catch (const AException& e) {
                 logGateRequestFailure(e);
             }
@@ -654,19 +783,18 @@ AFuture<AString> DiaryInjection::build(IOpenAIChat::Session recentMessages) {
     // signal alone equalled or beat every fusion with lexical or route signals, so v1 needs no lexical index,
     // no route vectors and no model call beyond embeddings.
     std::size_t shortAliasCardCount = 0;
-    if (!named.shortAliases.empty() && config().diaryInjectionShortAliases) {
+    AOptional<std::valarray<double>> rawPageQuery;
+    AOptional<AVector<RankedPage>> allPageRanking;
+    if (shortAliasVector) {
         // the query of the gate is the embedding of the incoming message alone - the trigger's own request,
         // started above, before anything was awaited. Never the message probe's three-message vector: that
         // one is a different, unmeasured query, and the rule ranks with the message.
-        std::valarray<double> queryVector;
-        bool gateQueryReady = true;
         try {
-            queryVector = co_await *shortAliasVector;
+            rawPageQuery = co_await *shortAliasVector;
         } catch (const AException& e) {
             // the gate is optional by nature: the failed request costs this turn its confirmation and
             // nothing else - the message probe above and the entry cards are unaffected (a request refused
             // outright never reaches here: the catch at the creation site answered it)
-            gateQueryReady = false;
             logGateRequestFailure(e);
         }
 
@@ -674,23 +802,10 @@ AFuture<AString> DiaryInjection::build(IOpenAIChat::Session recentMessages) {
         // stale (a note edited in Obsidian) or of another dimension (the embedding model was switched) and
         // the ranking would be a lottery. Skip the confirmation for this turn - a turn never waits for the
         // whole set - and fill the gaps in the background (at most one warm-up in flight).
-        if (gateQueryReady) {
-            struct Ranked {
-                double cosine;
-                const Pages::Page* page;
-            };
-            bool warm = true;
-            AVector<Ranked> ranking;
-            for (const auto& page : pages) {
-                if (auto vector = mDiary.pageVector(page, queryVector.size())) {
-                    ranking << Ranked { .cosine = util::cosine_similarity(queryVector, *vector), .page = &page };
-                } else {
-                    warm = false;
-                    break;
-                }
-            }
-            if (!warm) {
-                startPageVectorWarmup(queryVector.size());
+        if (rawPageQuery && rawPageQuery->size() != 0) {
+            allPageRanking = rankAllPages(mDiary, pages, *rawPageQuery);
+            if (!allPageRanking) {
+                startPageVectorWarmup(rawPageQuery->size());
                 std::unique_lock lock(mWarmupLock);
                 if (!mNotWarmLogged) {
                     mNotWarmLogged = true;
@@ -700,8 +815,6 @@ AFuture<AString> DiaryInjection::build(IOpenAIChat::Session recentMessages) {
             } else {
                 // the candidate pages ranked inside the top-k fire (subject to the names trigger's guards); the
                 // rest are left out - the gate is what separates a nickname reading from an ordinary-word one
-                std::stable_sort(ranking.begin(), ranking.end(),
-                                 [](const Ranked& a, const Ranked& b) { return a.cosine > b.cosine; });
                 const auto opened = context_dedup::openedNotes(recentMessages);
                 const auto maxChars = config().diaryInjectionNameChars;
                 const auto topK = config().diaryInjectionShortAliasTopK;
@@ -709,10 +822,11 @@ AFuture<AString> DiaryInjection::build(IOpenAIChat::Session recentMessages) {
                     if (pageCardCount + shortAliasCardCount >= MAX_PAGE_CARDS) {
                         break;   // the budget is shared with the names trigger
                     }
-                    const auto rankIt =
-                        ranges::find_if(ranking, [&](const Ranked& ranked) { return ranked.page == shortNamed.page; });
-                    AUI_ASSERT(rankIt != ranking.end());   // every listing page is ranked
-                    if (std::distance(ranking.begin(), rankIt) >= std::ptrdiff_t(topK)) {
+                    const auto rankIt = ranges::find_if(*allPageRanking, [&](const RankedPage& ranked) {
+                        return ranked.page == shortNamed.page;
+                    });
+                    AUI_ASSERT(rankIt != allPageRanking->end());   // every listing page is ranked
+                    if (std::distance(allPageRanking->begin(), rankIt) >= std::ptrdiff_t(topK)) {
                         continue;   // outside the top-k: nothing fires
                     }
                     const auto& page = *shortNamed.page;
@@ -724,6 +838,74 @@ AFuture<AString> DiaryInjection::build(IOpenAIChat::Session recentMessages) {
                     ++shortAliasCardCount;
                 }
             }
+        }
+    }
+
+    std::size_t globalPageCardCount = 0;
+    std::size_t currentPageCardCount = 0;
+    if (config().diaryInjectionSemanticPages && pageCardCount + shortAliasCardCount == 0 && !messageText.empty() &&
+        !pages.empty() && (!shortAliasVector || rawPageQuery)) {
+        try {
+            if (!rawPageQuery) {
+                rawPageQuery = co_await mOpenAI.embedding({ .config = config().embedding }, messageText);
+            }
+            const auto& raw = *rawPageQuery;
+            if (!allPageRanking) {
+                allPageRanking = rankAllPages(mDiary, pages, raw);
+            }
+            const auto opened = context_dedup::openedNotes(recentMessages);
+            // Alex2772 (23 Dec 2026): on 300 real turns, a raw page cosine of at least 0.55 fired 15
+            // times; 11 of the 12 judged picks were relevant. Give a clear topical match precedence
+            // over the working-memory shortlist, including pages that have not been active recently.
+            if (!allPageRanking) {
+                if (raw.size() != 0) {
+                    startPageVectorWarmup(raw.size());
+                }
+            } else if (!allPageRanking->empty() && allPageRanking->front().cosine >= 0.55) {
+                const auto& page = *allPageRanking->front().page;
+                if (pageCardAllowed(page, tail.last().content, opened, recentMessages, onCooldown)) {
+                    cards += pageCard(page, config().diaryInjectionNameChars);
+                    injectedNow << pageCooldownKey(page);
+                    ++globalPageCardCount;
+                }
+            }
+
+            // The Worker supplies its cached system prompt; the proxy carries the system message in its session.
+            // The shortlist contains pages already named in the character's working memory, whatever their subject.
+            if (systemPrompt.empty()) {
+                for (const auto& message : recentMessages) {
+                    if (message.role == IOpenAIChat::Message::Role::SYSTEM_PROMPT) {
+                        systemPrompt = message.content;
+                        break;
+                    }
+                }
+            }
+            const auto current = namedPages(mDiary, pages, workingMemory(systemPrompt));
+            if (globalPageCardCount == 0 && !current.regular.empty() && raw.size() != 0) {
+                const auto instructed = co_await mOpenAI.embedding(
+                    { .config = config().embedding },
+                    "Instruct: Retrieve a note about the character’s own life that shares the specific activity "
+                    "described by the conversation partner or answers their question about the character.\nQuery: " +
+                        messageText);
+                const auto ranked = rankCurrentPages(mDiary, current, raw, instructed);
+                if (!ranked) {
+                    if (raw.size() == instructed.size()) {
+                        startPageVectorWarmup(raw.size());
+                    }
+                } else {
+                    for (const auto* selected : *ranked) {
+                        const auto& page = *selected;
+                        if (!pageCardAllowed(page, tail.last().content, opened, recentMessages, onCooldown)) {
+                            continue;
+                        }
+                        cards += pageCard(page, config().diaryInjectionNameChars);
+                        injectedNow << pageCooldownKey(page);
+                        ++currentPageCardCount;
+                    }
+                }
+            }
+        } catch (const AException& e) {
+            mLogger.warn(LOG_TAG) << "Semantic page injection skipped: " << e;
         }
     }
 
@@ -838,9 +1020,11 @@ AFuture<AString> DiaryInjection::build(IOpenAIChat::Session recentMessages) {
     if (cards.empty()) {
         co_return "";
     }
-    const auto logLine = "Diary injection: {} page card(s) (names), {} page card(s) (short aliases), {} reasoning "
-                         "card(s), {} entry card(s) (embedding); {} chars"_format(
-                           pageCardCount, shortAliasCardCount, reasoningCardCount, messageCardCount, cards.length());
+    const auto logLine =
+        "Diary injection: {} page card(s) (names), {} page card(s) (short aliases), {} reasoning "
+        "card(s), {} entry card(s) (embedding); {} chars; {} page card(s) (semantic), "
+        "{} page card(s) (current)"_format(
+            pageCardCount, shortAliasCardCount, reasoningCardCount, messageCardCount, cards.length(), globalPageCardCount, currentPageCardCount);
     mLogger.info(LOG_TAG) << logLine;
     co_return cards;
 }

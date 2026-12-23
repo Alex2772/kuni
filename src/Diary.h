@@ -7,6 +7,7 @@
 #include "AUI/IO/APath.h"
 #include "AUI/Thread/AAsyncHolder.h"
 #include "AUI/Thread/AEventLoop.h"
+#include "AUI/Thread/AThread.h"
 #include "AUI/Util/kAUI.h"
 #include "Digests.h"
 #include "EmbeddingStore.h"
@@ -17,6 +18,7 @@
 #include "util/frontmatter.h"
 
 #include <chrono>
+#include <atomic>
 #include <filesystem>
 #include <list>
 #include <mutex>
@@ -503,6 +505,9 @@ public:
          * @brief The digests without a current record, in listing order.
          */
         AVector<Digests::Digest> digests;
+
+        int scannedPages = 0;
+        int currentPages = 0;
     };
 
     /**
@@ -516,11 +521,12 @@ public:
      *
      * @param scanEntries count and collect the entries of the vault root.
      * @param scanDigests count and collect the digests of the pyramid.
+     * @param scanPages count the page vectors, whose gaps are filled by warmPageVectors().
      * @return the counts and the notes to embed. The listing the scan runs over is the cached one: the first call
      *       parses the vault, {@link embedMissing} then reuses it instead of reading the folder a second time.
      */
     [[nodiscard]]
-    MissingEmbeddings findEmbeddingsMissing(bool scanEntries, bool scanDigests);
+    MissingEmbeddings findEmbeddingsMissing(bool scanEntries, bool scanDigests, bool scanPages = false);
 
     /**
      * @brief Generates and stores the embeddings of the named digests, so a rebuild of the store leaves the
@@ -536,15 +542,15 @@ public:
     AFuture<EmbedMissingResult> embedMissingDigests(AVector<Digests::Digest> digests);
 
     /**
-     * @brief The exact text a page's whole-text embedding is computed over: the title and the note.
+     * @brief The exact text a page's whole-text embedding is computed over: the title and the visible note text.
      * @details
      * The one definition shared by the page-vector reader ({@link pageVector}) and the warm-up ({@link
      * warmPageVectors}): the sidecar record's fingerprint (see {@link EmbeddingStore}) is taken over this
-     * string, so an edit made in Obsidian invalidates the stored vector without a model call.
+     * string, so an edit of the visible text in Obsidian invalidates the stored vector without a model call.
      */
     [[nodiscard]]
     static AString pageEmbeddingInput(const Pages::Page& page) {
-        return page.title + "\n" + page.note;
+        return page.title + "\n" + embeddingInput(page.note);
     }
 
     /**
@@ -558,7 +564,7 @@ public:
 
     /**
      * @brief The page's stored vector when the sidecar holds a record that is current for the page's current
-     *       text ({@link pageEmbeddingInput}) and has the expected dimension.
+     *       text ({@link pageEmbeddingInput}) and has the expected dimension (0 accepts any nonempty vector).
      * @details
      * The read-only half of the lazy page-vector path - the page analogue of the record check in {@link
      * entryIsRelated}. Never talks to the embedding endpoint and writes nothing. Nullopt means "not warm":
@@ -577,10 +583,11 @@ public:
      * EmbeddingGate} (at most one request of this warm-up in flight), the record stored with the fingerprint
      * of {@link pageEmbeddingInput}. The `dimension` is the vector size the confirmation ranks with (the
      * caller passes its query vector's size): a record of another dimension - the embedding model was
-     * switched - counts as missing and is replaced. A request that fails is retried by the next warm-up;
-     * nothing fails the caller. Returns how many requests were made (zero when the set was already warm).
+     * switched - counts as missing and is replaced. At startup and from the CLI, dimension 0 fills missing or
+     * stale vectors before the first query determines the dimension. A request that fails is retried by the
+     * next warm-up. Concurrent warm-ups on this diary share the same guard.
      */
-    AFuture<std::size_t> warmPageVectors(std::size_t dimension);
+    AFuture<EmbedMissingResult> warmPageVectors(std::size_t dimension = 0);
 
     /**
      * @brief Stamps the fingerprint of each note's current embedding input into its fingerprintless sidecar record,
@@ -865,6 +872,12 @@ private:
      * one and the same embedding endpoint, so they share one gate.
      */
     _<EmbeddingGate> mEmbeddingGate = _new<EmbeddingGate>(mInit.maxEmbeddingsInFlight);
+
+    // Shared by copies of a Diary, like the embedding gate.
+    _<std::atomic_bool> mPageWarmupRunning = _new<std::atomic_bool>(false);
+
+    // The Diary is constructed on the application's event-loop thread, before proxy handlers start.
+    _<AAbstractThread> mEventThread = AThread::current();
 
     /**
      * @brief Lazily cached list of parsed diary entries.

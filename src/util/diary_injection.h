@@ -124,9 +124,11 @@ public:
      * @param recentMessages the recent conversation as it is sent to the LLM. System messages are
      *        ignored: the query is the embedding of the contents of the last three conversation
      *        messages, and every conversation message is checked for verbatim duplicates.
+     * @param systemPrompt cached character system prompt in Worker mode, containing the working memory.
+     *        When omitted the current-page trigger reads the system message of a proxy session.
      * @return the cards text, empty when the feature is off or nothing qualifies.
      */
-    AFuture<AString> build(IOpenAIChat::Session recentMessages);
+    AFuture<AString> build(IOpenAIChat::Session recentMessages, AString systemPrompt = {});
 
 private:
     /**

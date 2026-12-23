@@ -182,7 +182,7 @@ static int diaryMigrateCmd(AStringVector args) {
 }
 
 /**
- * @brief "diary-embed" mode: rebuilds the embedding sidecar store — embeds every entry and every digest that has
+ * @brief "diary-embed" mode: rebuilds the embedding sidecar store — embeds every entry, digest and page that has
  *       no current record ({@link EmbeddingStore::isCurrent}: a record is missing, unreadable, or was computed
  *       over an older text of the note).
  * @details
@@ -194,9 +194,9 @@ static int diaryMigrateCmd(AStringVector args) {
  * Diary::embedMissingDigests}; at most 4 requests are in flight (the shared gate). Writes only the embedding
  * sidecar: the notes of the vault are rewritten byte for byte (what a save does), digest notes are not touched.
  * Failed requests are counted, not retried — a second run picks them up. `--dry-run` scans and reports, sends
- * nothing. `--entries` / `--digests` restrict the kinds; `--all` and the default (no flag) mean both. `--diary
- * <path>` names the diary directory (the application's working directory is not always the diary's); the default
- * is `data/diary` next to the config of the working directory. `--in-flight <n>` narrows how many embedding
+ * nothing. `--entries` / `--digests` / `--pages` restrict the kinds; `--all` and the default (no flag) mean all three.
+ * `--diary <path>` names the diary directory (the application's working directory is not always the diary's); the
+ * default is `data/diary` next to the config of the working directory. `--in-flight <n>` narrows how many embedding
  * requests run at once (at most 4): on a host where a large generative model lives next to the embedding model,
  * four in flight make the server swap the models for every request, and one at a time is faster.
  */
@@ -204,6 +204,7 @@ static int diaryEmbedCmd(AStringVector args) {
     bool dryRun = false;
     bool doEntries = false;
     bool doDigests = false;
+    bool doPages = false;
     AOptional<AString> diaryDir;
     int inFlight = 0;
     for (size_t i = 0; i < args.size(); ++i) {
@@ -213,23 +214,29 @@ static int diaryEmbedCmd(AStringVector args) {
             doEntries = true;
         } else if (args[i] == "--digests") {
             doDigests = true;
+        } else if (args[i] == "--pages") {
+            doPages = true;
         } else if (args[i] == "--all") {
             doEntries = true;
             doDigests = true;
+            doPages = true;
         } else if (args[i] == "--diary" && i + 1 < args.size()) {
             diaryDir = args[++i];
         } else if (args[i] == "--in-flight" && i + 1 < args.size()) {
             inFlight = args[++i].toInt().valueOr(0);
         } else {
-            std::cerr << "unknown option: " << args[i].toStdString() << "\n"
-                      << "usage: kuni diary-embed [--dry-run] [--entries|--digests|--all]"
-                         " [--diary <path>] [--in-flight <n>]" << std::endl;
+            std::cerr
+                << "unknown option: " << args[i].toStdString() << "\n"
+                << "usage: kuni diary-embed [--dry-run] [--entries|--digests|--pages|--all]"
+                   " [--diary <path>] [--in-flight <n>]"
+                << std::endl;
             return 2;
         }
     }
-    if (!doEntries && !doDigests) {
+    if (!doEntries && !doDigests && !doPages) {
         doEntries = true;
-        doDigests = true;   // by default both kinds
+        doDigests = true;
+        doPages = true;
     }
     if (inFlight < 0) {
         std::cerr << "--in-flight must be a positive number" << std::endl;
@@ -248,7 +255,7 @@ static int diaryEmbedCmd(AStringVector args) {
           .maxEmbeddingsInFlight = inFlightLimit,
         });
 
-        const auto missing = diary.findEmbeddingsMissing(doEntries, doDigests);
+        const auto missing = diary.findEmbeddingsMissing(doEntries, doDigests, doPages);
         AString scanned;
         if (doEntries) {
             scanned += "{} entr{} ({} current)"_format(missing.scannedEntries,
@@ -263,7 +270,14 @@ static int diaryEmbedCmd(AStringVector args) {
                                                          missing.scannedDigests == 1 ? "" : "s",
                                                          missing.currentDigests);
         }
-        const auto toEmbed = missing.entryIds.size() + missing.digests.size();
+        if (doPages) {
+            if (!scanned.empty()) {
+                scanned += " and ";
+            }
+            scanned += "{} page{} ({} current)"_format(
+                missing.scannedPages, missing.scannedPages == 1 ? "" : "s", missing.currentPages);
+        }
+        const auto toEmbed = missing.entryIds.size() + missing.digests.size() + missing.scannedPages - missing.currentPages;
         const auto inFlightLimit =
           inFlight == 0 ? Diary::MAX_LAZY_EMBEDDINGS_IN_FLIGHT
                         : std::min<std::size_t>(inFlight, Diary::MAX_LAZY_EMBEDDINGS_IN_FLIGHT);
@@ -289,6 +303,15 @@ static int diaryEmbedCmd(AStringVector args) {
         }
         if (!missing.digests.empty()) {
             auto future = diary.embedMissingDigests(std::move(missing.digests));
+            while (!future.hasResult()) {
+                gEventLoop.iteration();
+            }
+            const auto r = *future;
+            result.embedded += r.embedded;
+            result.failed += r.failed;
+        }
+        if (missing.scannedPages != missing.currentPages) {
+            auto future = diary.warmPageVectors();
             while (!future.hasResult()) {
                 gEventLoop.iteration();
             }
@@ -863,6 +886,7 @@ AUI_ENTRY {
     _<App> app;
     _<proxy_server::IProxyServer> proxyServer;
     _<proxy_server::ContextBridge> contextBridge;
+    AAsyncHolder pageWarmup;
 
     if (config().telegramEnabled) {
         auto telegram = _new<TelegramClientImpl>();
@@ -881,6 +905,9 @@ AUI_ENTRY {
         AObject::connect(telegram->loggedIn, telegram, [&] {
             auto openAI = _new<OpenAIChatMeasurable>(std::make_unique<OpenAIChatImpl>());
             app = _new<App>(telegram, openAI, App::Options { .skipSyntheticSleep = skipSyntheticSleep });
+            if (config().diaryInjectionShortAliases || config().diaryInjectionSemanticPages) {
+                pageWarmup << [](_<App> app) -> AFuture<> { co_await app->diary().warmPageVectors(); }(app);
+            }
             if (auto plugin = kuni_private_plugin_init(*app)) {
                 app->plugins << std::move(plugin);
             }
@@ -918,6 +945,9 @@ AUI_ENTRY {
         auto openAI = _new<OpenAIChatMeasurable>(std::make_unique<OpenAIChatImpl>());
         if (config().proxyEnabled) {
             auto diary = std::make_shared<Diary>(Diary::Init { .diaryDir = "data/diary", .openAI = openAI });
+            if (config().diaryInjectionShortAliases || config().diaryInjectionSemanticPages) {
+                pageWarmup << [](_<Diary> diary) -> AFuture<> { co_await diary->warmPageVectors(); }(diary);
+            }
             proxyServer = proxy_server::init({
               .upstreamEndpoint = config().llm.endpoint,
               .port = config().proxyPort,

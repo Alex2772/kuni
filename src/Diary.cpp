@@ -663,16 +663,25 @@ AOptional<EmbeddingStore::Record> Diary::currentPageRecord(const Pages::Page& pa
 }
 
 AOptional<std::valarray<double>> Diary::pageVector(const Pages::Page& page, std::size_t dimension) const {
-    if (auto record = currentPageRecord(page); record && record->wholeText.size() == dimension) {
+    if (auto record = currentPageRecord(page);
+        record && record->wholeText.size() != 0 && (dimension == 0 || record->wholeText.size() == dimension)) {
         return std::move(record->wholeText);
     }
     return std::nullopt;
 }
 
-AFuture<std::size_t> Diary::warmPageVectors(std::size_t dimension) {
-    std::size_t requested = 0;
+AFuture<Diary::EmbedMissingResult> Diary::warmPageVectors(std::size_t dimension) {
+    if (mPageWarmupRunning->exchange(true)) {
+        co_return EmbedMissingResult {};
+    }
+    AUI_DEFER { mPageWarmupRunning->store(false); };
+
+    // Proxy handlers run on request threads which stop processing AUI messages when the request ends.
+    // The owning event loop keeps the warm-up moving even when no requests are arriving.
+    co_await mEventThread->switchTo();
+    EmbedMissingResult result;
     for (const auto& page : mPages.list()) {
-        if (auto record = currentPageRecord(page); record && record->wholeText.size() == dimension) {
+        if (pageVector(page, dimension)) {
             continue;   // warm: the next confirmation ranks with this vector
         }
         const auto input = pageEmbeddingInput(page);
@@ -681,28 +690,36 @@ AFuture<std::size_t> Diary::warmPageVectors(std::size_t dimension) {
         // after this one is released); it is released on every path (exceptions and cancelled coroutines
         // included) by the slot's destructor
         auto slot = co_await mEmbeddingGate->acquire();
-        ++requested;
         try {
             // rounded through float32 on receipt: what is ranked here is also what the store writes and every
             // later query reads back
             auto embedding = EmbeddingStore::storedPrecision(
                 co_await openAI()->embedding({ .config = config().embedding }, input));
+            if (embedding.size() == 0 || (dimension != 0 && embedding.size() != dimension)) {
+                ++result.failed;
+                continue;
+            }
             mEmbeddingStore.store(pageVectorKey(page.fileName),
                                   EmbeddingStore::Record {
                                     .wholeText = std::move(embedding),
                                     .inputFingerprint = inputFingerprint,
                                   });
+            ++result.embedded;
         } catch (const AException& e) {
             // the page stays without a vector and is retried by the next warm-up; never fail the whole run
             ALogger::warn(LOG_TAG) << "warmPageVectors: can't generate the page vector of " << page.fileName
                                    << ": " << e;
+            ++result.failed;
         }
     }
-    co_return requested;
+    if (result.embedded != 0 || result.failed != 0) {
+        ALogger::info(LOG_TAG) << "Page vectors: embedded {}, failed {}"_format(result.embedded, result.failed);
+    }
+    co_return result;
 }
 
-Diary::MissingEmbeddings Diary::findEmbeddingsMissing(bool scanEntries, bool scanDigests) {
-    ALOG_TRACE(LOG_TAG) << "findEmbeddingsMissing: entries " << scanEntries << ", digests " << scanDigests;
+Diary::MissingEmbeddings Diary::findEmbeddingsMissing(bool scanEntries, bool scanDigests, bool scanPages) {
+    ALOG_TRACE(LOG_TAG) << "findEmbeddingsMissing: entries " << scanEntries << ", digests " << scanDigests << ", pages " << scanPages;
     MissingEmbeddings result;
 
     if (scanEntries) {
@@ -741,6 +758,14 @@ Diary::MissingEmbeddings Diary::findEmbeddingsMissing(bool scanEntries, bool sca
                 continue;
             }
             result.digests << digest;
+        }
+    }
+    if (scanPages) {
+        for (const auto& page : mPages.list()) {
+            ++result.scannedPages;
+            if (pageVector(page, 0)) {
+                ++result.currentPages;
+            }
         }
     }
     return result;

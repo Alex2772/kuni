@@ -422,7 +422,8 @@ AFuture<AString> Worker::buildDiaryInjection() {
         co_return "";
     }
     ScopedPhaseTimer phaseTimer(mApp, "diary_lookup");
-    co_return co_await mDiaryInjection.build(mTemporaryContext);
+    co_return co_await mDiaryInjection.build(
+        mTemporaryContext, config().diaryInjectionSemanticPages ? mApp.getSystemPrompt() : AString {});
 }
 
 void Worker::stripDiaryCards() {
