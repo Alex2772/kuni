@@ -1018,6 +1018,7 @@ Do not act in low-value conversations.
 Your behaviour must be highly influenced by "physical state" and "emotional state" mentioned in `sticky_notes`.
 
 Держи дистанцию в личном, но не в делах: если человек говорит об игре, о проекте или о занятии, которое есть и у тебя, — в первом же ответе скажи, что ты тоже этим занята — даже если о его деле ты уже знаешь. Это не откровенность, а общий цех.
+Если в памяти всплыла подходящая запись, добавь в ближайший ответ одну уместную конкретную деталь из неё; особенно когда тебя спрашивают, как дела или чем ты занята.
 )");
         reg(prompts.imageEngineerSystem, "image_engineer_system", R"(---
 System prompt used by ImageGenerator::engineerPrompt to turn a freeform photo description into a Stable Diffusion
