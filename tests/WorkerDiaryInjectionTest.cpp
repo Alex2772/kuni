@@ -1553,8 +1553,10 @@ TEST_F(WorkerDiaryInjectionTest, CurrentPageInjectionAnswersBroadQueriesButSkips
     ASSERT_EQ(util::await_synchronously(mApp->diary().warmPageVectors()).embedded, 1u);
 
     DiaryInjection injection({ .diary = mApp->diary(), .openAI = *mOpenAI });
-    EXPECT_CALL(*mOpenAI, embedding(testing::_, testing::_)).Times(8).WillRepeatedly([](auto, AString input) {
-        const auto unrelated = input.endsWith("Another unrelated topic");
+    EXPECT_CALL(*mOpenAI, embedding(testing::_, testing::_)).Times(12).WillRepeatedly([](auto, AString input) {
+        const auto unrelated =
+            input.endsWith("unrelated topic") || input.endsWith("How is he?") || input == "чем занимается твой друг?" ||
+            input == "как дела у него?";
         const auto cosine = input.startsWith("Instruct:") && (input.endsWith("How are you?") || unrelated) ? 0.5 : 0.3;
         const auto other = std::sqrt(1.0 - cosine * cosine);
         return AFuture<std::valarray<double>>::fromValue(
@@ -1565,6 +1567,7 @@ TEST_F(WorkerDiaryInjectionTest, CurrentPageInjectionAnswersBroadQueriesButSkips
     const auto cards = util::await_synchronously(injection.build(sessionWith("How are you?"), prompt));
     EXPECT_TRUE(cards.contains("<diary_page title=\"Workshop project\">"));
     EXPECT_EQ(util::await_synchronously(injection.build(sessionWith("Another unrelated topic"), prompt)), "");
+    EXPECT_EQ(util::await_synchronously(injection.build(sessionWith("How is he?"), prompt)), "");
 }
 
 TEST_F(WorkerDiaryInjectionTest, SemanticPageInjectionFindsStrongMatchesOutsideWorkingMemory) {

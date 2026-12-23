@@ -614,7 +614,6 @@ AOptional<CurrentPageRanking> rankCurrentPages(
         double instructed;
     };
     AVector<Ranked> ranking;
-    double bestInstructed = -1;
     for (const auto& named : current.regular) {
         const auto vector = diary.pageVector(*named.page, raw.size());
         if (!vector) {
@@ -622,7 +621,6 @@ AOptional<CurrentPageRanking> rankCurrentPages(
         }
         const auto rawCosine = util::cosine_similarity(raw, *vector);
         const auto instructedCosine = util::cosine_similarity(instructed, *vector);
-        bestInstructed = std::max(bestInstructed, instructedCosine);
         ranking << Ranked { .page = named.page, .score = 0.75 * rawCosine + 0.25 * instructedCosine, .instructed = instructedCosine };
     }
     std::stable_sort(ranking.begin(), ranking.end(), [](const Ranked& a, const Ranked& b) {
@@ -634,15 +632,18 @@ AOptional<CurrentPageRanking> rankCurrentPages(
     // indirect project queries while rejecting most of those incidental matches.
     CurrentPageRanking result;
     for (const auto& ranked : ranking) {
-        if (allPages && ranked.score >= 0.39 && ranked.instructed >= 0.38 && result.topical.size() < MAX_PAGE_CARDS) {
+        if (allPages && ranked.score >= 0.36 && result.topical.size() < MAX_PAGE_CARDS) {
             const auto rank = ranges::find_if(*allPages, [&](const RankedPage& candidate) {
                 return candidate.page == ranked.page;
             });
-            if (rank != allPages->end() && std::distance(allPages->begin(), rank) < 40) {
+            const auto position = std::distance(allPages->begin(), rank);
+            const auto strongRawRank = position < 15 && ranked.instructed >= 0.32;
+            const auto agreedTopic = position < 40 && ranked.score >= 0.39 && ranked.instructed >= 0.38;
+            if (rank != allPages->end() && (strongRawRank || agreedTopic)) {
                 result.topical << ranked.page;
             }
         }
-        if (bestInstructed >= 0.38 && ranked.score >= 0.25 && result.openEnded.size() < MAX_PAGE_CARDS) {
+        if (ranked.score >= 0.25 && result.openEnded.size() < MAX_PAGE_CARDS) {
             result.openEnded << ranked.page;
         }
     }
@@ -684,21 +685,24 @@ void DiaryInjection::logGateRequestFailure(const AException& e) {
 AFuture<bool> DiaryInjection::isCurrentLifeQuestion(const std::valarray<double>& query) {
     const auto embedding = config().embedding;
     const auto matches = [&](const AVector<std::valarray<double>>& references) {
-        return ranges::any_of(references, [&](const auto& reference) {
-            return util::cosine_similarity(query, reference) >= 0.60;
-        });
+        const auto ownLife =
+            std::max(util::cosine_similarity(query, references[0]), util::cosine_similarity(query, references[1]));
+        const auto otherPerson =
+            std::max(util::cosine_similarity(query, references[2]), util::cosine_similarity(query, references[3]));
+        return ownLife >= 0.60 && ownLife - otherPerson >= 0.03;
     };
     {
         std::unique_lock lock(mWarmupLock);
-        if (!mLifeQuestionReferences.empty() && mLifeQuestionReferences.front().size() == query.size() &&
+        if (mLifeQuestionReferences.size() == 4 && mLifeQuestionReferences.front().size() == query.size() &&
             mLifeQuestionModel == embedding.model && mLifeQuestionEndpoint == embedding.endpoint.baseUrl) {
             co_return matches(mLifeQuestionReferences);
         }
     }
-    // These are semantic examples of asking about someone's present life or activity. The same
-    // embedding model ranks them and the conversation text, so paraphrases can match as well.
+    // Ask about the character's own present life or activity, rather than a similar question about
+    // someone else. The same embedding model ranks these examples and the incoming message.
     AVector<std::valarray<double>> references;
-    for (const auto& text : AVector<AString> { "как дела?", "чем занимаешься сейчас?" }) {
+    for (const auto& text :
+         AVector<AString> { "как дела?", "чем занимаешься сейчас?", "чем занимается твой друг?", "как дела у него?" }) {
         auto reference = co_await mOpenAI.embedding({ .config = embedding }, text);
         if (reference.size() != query.size()) {
             co_return false;
