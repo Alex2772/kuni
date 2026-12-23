@@ -12,7 +12,7 @@ OpenAITools::Tool tools::groupAdminBanUser(_<ITelegramClient> telegram, _<td::td
         .description = "Administrative tool for \"{}\" chat. Permanently deletes the specified user from the group "
                        "chat. Use this if you consistently feel this user is offensive to you, other people or "
                        "otherwise not worth the time (e.g., is consistently rude, toxic, or the "
-                       "user brings no value to others). This is a serious, irreversible decision - use #ask "
+                       "user brings no value to others). This is a serious, irreversible decision - use #entry_search "
                        "beforehand to double check your reasoning if unsure. This tool is only available in "
                        "group chats; for a private chat/DM with a specific person, use #remove_and_ban_chat "
                        "instead"_format(chat->title_),

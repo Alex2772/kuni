@@ -1,8 +1,8 @@
 //
-// entry_search: semantic (embedding + lexical) search over diary entries. Unlike #ask, it hands the
+// entry_search: semantic (embedding + lexical) search over diary entries. It hands the
 // raw matching entries to the model as skimming cards shaped like #entry_grep's hits - a `## [[name]]`
 // heading, the attribute line (id, relatedness, the page attributes, the read stats) and the passage of
-// the entry that matches the query's words - not as a sub-agent's summary.
+// the entry that matches the query's words.
 //
 // The query decides what is shown, in this order: the page named by the query (the note and its links
 // only — the newest-first attached list is #diary_read's answer to "what is new about this person"),

@@ -221,7 +221,8 @@ when a chat opens it only resolves the page references (the chat's id, the sende
 loaded and composed into the message by the notification cycle itself (`page_injection::injectPages`), whatever
 the channel is. Kuni herself is the application's part that knows both.
 
-The model reaches all of it through tools that hand over the raw notes — `entry_search`, `entry_grep`, `page_find`, `digest_overview`, and `diary_read` — next to the summarising `ask`.
+The model reaches all of it through tools that hand over the raw notes — `entry_search`, `entry_grep`, `page_find`, `digest_overview`, and `diary_read`.
+When enabled in `capabilities.web_search`, `web_search` searches public information and `web_fetch` opens a public web page.
 `diary_read` takes one `note` (an ID, name, alias or `[[wikilink]]`), and resolves the note among entries, pages and
 digests. If names collide, it lists the matching relative paths. `entry_grep` is the one
 exact-text search over every kind of note — entries, digests and pages alike: a single `pattern`, a list of `any_of`
@@ -255,7 +256,7 @@ also match inflected forms: a letters-only term of at
 least five codepoints (in any script) also matches its stems — the term without its last one or two codepoints,
 at least four remaining — as the beginning of a longer word («картотека» finds «картотеку»), and a stem the note
 uses is bolded the way a prefix match is. The flag reaches into the lexical boost of `Diary::query` — the
-keyword re-ranking under `entry_search` and `ask` — so a query word in one form boosts an entry holding another
+keyword re-ranking under `entry_search` — so a query word in one form boosts an entry holding another
 form of the same word. Set it to false to match the exact spelling only. The page head itself answers to `misc.search_page_head_chars` (default 0, the whole note
 as before): a value of 1 or more shows a page named by the query as a compact card — the heading, its aliases
 and the passage of the page's lines around the query's words within the budget, then an open hint. The per-page
@@ -647,8 +648,8 @@ If `web_search` is enabled, the proxied session benefits from Kuni's web search 
 
 - **Injects system prompt & hidden context** — prepends the system prompt, hidden tool call history, and Kuni-specific
   tool definitions before forwarding the request to the upstream LLM.
-- **Handles tool calls transparently** — when the LLM returns tool calls (e.g. `#ask`, `#entry_search`,
-  `#diary_read`), the proxy executes them locally and feeds the results back in follow-up requests. The client never
+- **Handles tool calls transparently** — when the LLM returns tool calls (e.g. `#entry_search`, `#diary_read`,
+  `#web_search`), the proxy executes them locally and feeds the results back in follow-up requests. The client never
   sees the raw tool call round-trips — it just receives the final response.
 - **Streams via SSE** — responses are streamed back to the client using Server-Sent Events. The `StreamingFilter`
   strips out tool-call artefacts and synthesises a clean `data: [DONE]` terminator.

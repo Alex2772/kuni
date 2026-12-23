@@ -8,28 +8,6 @@
 
 static constexpr auto LOG_TAG = "ChatDatabase";
 
-void ChatDatabase::patchAskTool(OpenAITools& tools, int64_t chatId) {
-    for (auto& i : tools.handlers()) {
-        if (i.first != "ask") {
-            continue;
-        }
-        i.second.handler = [path = getChatPath(chatId), original = std::move(i.second.handler)](OpenAITools::Ctx ctx) -> AFuture<AString> {
-            auto result = co_await original(std::move(ctx));
-            AFileOutputStream(path / "last_ask.md") << result;
-            co_return result;
-        };
-        return;
-    }
-    AUI_ASSERT_NO_CONDITION("no ask tool to patch");
-}
-
-AOptional<AString> ChatDatabase::getLastAskResult(int64_t chatId) {
-    if (auto path = getChatPath(chatId) / "last_ask.md"; path.isRegularFileExists()) {
-        return AString::fromUtf8(AByteBuffer::fromStream(AFileInputStream(path)));
-    }
-    return std::nullopt;
-}
-
 AOptional<int> ChatDatabase::getPriorityOverrideFor(int64_t chatId) {
     if (chatId == config().papikChatId) {
         return 1000;

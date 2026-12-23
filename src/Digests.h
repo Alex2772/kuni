@@ -370,7 +370,7 @@ private:
     /**
      * @brief The mutable state of the cache, guarded by its own mutex which is never held across a co_await.
      * @details
-     * Lives behind a shared pointer: a copied Diary is a real thing (#ask runs on a copy), and the copies serve one
+     * Lives behind a shared pointer: Diary handles may be copied, and the copies serve one
      * and the same folder, so they share one cache instead of racing each other with their own mutexes.
      */
     struct Cache {

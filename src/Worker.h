@@ -31,7 +31,6 @@ private:
     ASet<AString> mWorkerPins;
     std::shared_ptr<bool> mAliveToken = std::make_shared<bool>(true);
     bool mWakeUp = false;
-    bool mAskCalledThisTurn = false;
 
     /**
      * @brief The cooldown ring of the mandatory diary injection lives here: one per conversation.

@@ -578,9 +578,6 @@ static const std::unordered_map<AStringView, AStringView> CONFIG_COMMENTS = {
       "capabilities.prometheus.listen",
       "Address and port of the Prometheus metrics endpoint.",
     },
-    { "misc.remind_use_ask",
-      "Remind to use #ask tool (main RAG fetch) more proactively.\n"
-      "Some LLMs forget about using this. If true, the system inserts reminders if LLM doesn't use #ask." },
     {
       "misc.typing_simulation_min_wpm",
       "Minimum simulated typing speed (words per minute) used to delay sending consecutive messages.\n"

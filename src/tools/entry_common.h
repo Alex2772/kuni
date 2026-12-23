@@ -15,9 +15,8 @@
 #include "util/word_stems.h"
 
 // Alex2772 (10 Dec 2026):
-// The model browses raw diary entries itself (entry_search/entry_grep/diary_read) instead of
-// delegating to the summarising `ask` sub-agent: reading a memory in first person beats reading a
-// retelling of it. These helpers are shared by that tool family.
+// The model browses raw diary entries itself (entry_search/entry_grep/diary_read).
+// These helpers are shared by that tool family.
 
 namespace entry_tools {
 

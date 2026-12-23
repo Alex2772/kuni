@@ -270,12 +270,12 @@ TEST(ToolsDedupTest, FlagIsSetOnReadersAndSearchesOnly) {
     auto openAI = _new<OpenAIMock>();
     Diary diary({.diaryDir = makeDiaryDir("tools_dedup_diary"), .openAI = openAI});
 
-    auto tools = tools::proxyToolSet(diary, openAI, {}, std::nullopt);
+    auto tools = tools::proxyToolSet(diary, std::nullopt);
 
     for (const char* name : { "diary_read", "entry_grep", "entry_search" }) {
         EXPECT_TRUE(tools.handlers().at(name).dedupWhenRepeated) << name << " must carry the dedup flag";
     }
-    for (const char* name : { "ask", "page_find", "digest_overview" }) {
+    for (const char* name : { "page_find", "digest_overview" }) {
         EXPECT_FALSE(tools.handlers().at(name).dedupWhenRepeated) << name << " must not carry the dedup flag";
     }
 

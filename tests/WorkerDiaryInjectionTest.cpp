@@ -211,10 +211,6 @@ protected:
         mSavedShortAliasTopK = cfg.diaryInjectionShortAliasTopK;
         mSavedSemanticPages = cfg.diaryInjectionSemanticPages;
         const_cast<Config&>(cfg).diaryInjectionSemanticPages = false;
-        mSavedRemindUseAsk = cfg.remindUseAsk;
-        // the <system_reminder> appends would sit between the cards and the user's text: off, so
-        // the tests below can assert the message contents byte-for-byte
-        const_cast<Config&>(config()).remindUseAsk = false;
     }
 
     void restoreKnobs() {
@@ -232,7 +228,6 @@ protected:
         cfg.diaryInjectionShortAliases = mSavedShortAliases;
         cfg.diaryInjectionShortAliasTopK = mSavedShortAliasTopK;
         cfg.diaryInjectionSemanticPages = mSavedSemanticPages;
-        cfg.remindUseAsk = mSavedRemindUseAsk;
     }
 
     void saveEntry(const AString& id, const AString& body, std::valarray<double> embedding) {
@@ -338,7 +333,6 @@ protected:
     bool mSavedShortAliases = false;
     size_t mSavedShortAliasTopK = 0;
     bool mSavedSemanticPages = false;
-    bool mSavedRemindUseAsk = false;
 };
 
 // ---------------------------------------------------------------------------

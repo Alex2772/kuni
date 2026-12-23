@@ -868,7 +868,7 @@ private:
     /**
      * @brief The gate of the lazy embedding path, shared by the entry and the digest paths of this diary.
      * @details
-     * Lives behind a shared pointer: a copied Diary is a real thing (#ask runs on a copy), and the copies talk to
+     * Lives behind a shared pointer: Diary handles may be copied, and the copies talk to
      * one and the same embedding endpoint, so they share one gate.
      */
     _<EmbeddingGate> mEmbeddingGate = _new<EmbeddingGate>(mInit.maxEmbeddingsInFlight);

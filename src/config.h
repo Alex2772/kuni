@@ -62,7 +62,6 @@
   X(std::chrono::seconds, requestTimeoutSecs, std::chrono::seconds(30), "misc.request_timeout_secs") \
   X(size_t, videoMaxFrames, 16, "misc.video_max_frames") \
   X(size_t, videoMinStepMs, 1000, "misc.video_min_step_ms") \
-  X(bool, remindUseAsk, true, "misc.remind_use_ask") \
   X(int, typingSimulationMinWpm, 120, "misc.typing_simulation_min_wpm") \
   X(int, typingSimulationMaxWpm, 150, "misc.typing_simulation_max_wpm") \
   X(bool, checkChatsOnStartup, true, "misc.check_chats_on_startup") \

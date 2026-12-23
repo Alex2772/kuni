@@ -10,16 +10,15 @@
 #include <range/v3/algorithm/any_of.hpp>
 #include <range/v3/range/conversion.hpp>
 #include <range/v3/view/take.hpp>
-#include <range/v3/view/take_last.hpp>
 #include <range/v3/view/iota.hpp>
 
 #include "AUI/Logging/ALogger.h"
 #include "AUI/Util/kAUI.h"
 #include "config.h"
 #include "MetricsBreadcumbs.h"
-#include "WebSearch.h"
 #include "AUI/IO/AFileInputStream.h"
-#include "tools/ask.h"
+#include "tools/web_search.h"
+#include "tools/web_fetch.h"
 #include "tools/digest_overview.h"
 #include "tools/entry_grep.h"
 #include "tools/diary_read.h"
@@ -220,9 +219,15 @@ void AppBase::reportPhaseTiming(AString phase, std::chrono::milliseconds duratio
     });
 }
 
-void AppBase::updateTools(OpenAITools& actions, const IOpenAIChat::Session& temporaryContext) {
+void AppBase::updateTools(OpenAITools& actions, const IOpenAIChat::Session&) {
     ALOG_TRACE(LOG_TAG) << "updateTools";
-    actions.insertIfNotContains(toolAsk(temporaryContext));
+    if (config().capabilityWebSearch) {
+        actions.insert(tools::webSearch());
+        actions.insert(tools::webFetch());
+    } else {
+        actions.handlers().erase("web_search");
+        actions.handlers().erase("web_fetch");
+    }
     actions.insert(tools::entrySearch(mDiary));
     actions.insert(tools::diaryRead(mDiary));
     actions.insert(tools::entryGrep(mDiary));
@@ -250,24 +255,12 @@ void AppBase::updateTools(OpenAITools& actions, const IOpenAIChat::Session& temp
             .toolCallDuration = duration,
         });
     };
-
 }
 
 void AppBase::wakeUpIfSleeping() {
     for (const auto& worker : mWorkers) {
         worker->wakeUpIfSleeping();
     }
-}
-
-OpenAITools::Tool AppBase::toolAsk(const IOpenAIChat::Session& temporaryContext) {
-    return tools::ask([&temporaryContext] {
-            AString out;
-            for (const auto& msg : temporaryContext | ranges::view::take_last(2)) {
-                out += msg.content;
-                out += "\n";
-            }
-            return out;
-        }, openAI(), mDiary);
 }
 
 AString AppBase::getSystemPrompt()

@@ -174,7 +174,7 @@ TEST(DiaryStorageUnit, UnknownKeysSurviveSave) {
                                                              "user content\n");
     diary.reload();
 
-    // the save path: exactly what #ask and the Worker do after mutating a scored entry
+    // the save path: exactly what diary retrieval does after mutating a scored entry
     auto modified = *diary.list().begin();
     modified.metadata.score = 0.75f;
     modified.incrementUsageCount();

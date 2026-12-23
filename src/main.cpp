@@ -916,17 +916,19 @@ AUI_ENTRY {
                   .upstreamEndpoint = config().llm.endpoint,
                   .port = config().proxyPort,
                   .host = config().proxyHost,
-              .toolsFactory = [openAI, diary](IOpenAIChat::Session ctx) {
-                  // with Telegram on, the proxy's tool set stays without sleep: any proxy client or a prompt
-                  // injection through one must not be able to put the live account to sleep for hours.
-                  return tools::proxyToolSet(*diary, openAI, std::move(ctx), std::nullopt);
-              },
-              .diary = diary,
-              .openAI = openAI,
-            });
-            contextBridge = _new<proxy_server::ContextBridge>(proxy_server::ContextBridge::Config { .endpoint = config().llm.endpoint, .diary = diary });
-            AObject::connect(proxyServer->sentRequestToLLM, AUI_SLOT(contextBridge)::collectRequestToLLM);
-            app->chatHistoryMessageProcessors << contextBridge;
+                  .toolsFactory =
+                      [diary](IOpenAIChat::Session) {
+                          // with Telegram on, the proxy's tool set stays without sleep: any proxy client or a prompt
+                          // injection through one must not be able to put the live account to sleep for hours.
+                          return tools::proxyToolSet(*diary, std::nullopt);
+                      },
+                  .diary = diary,
+                  .openAI = openAI,
+                });
+                contextBridge = _new<proxy_server::ContextBridge>(proxy_server::ContextBridge::Config {
+                  .endpoint = config().llm.endpoint, .diary = diary });
+                AObject::connect(proxyServer->sentRequestToLLM, AUI_SLOT(contextBridge)::collectRequestToLLM);
+                app->chatHistoryMessageProcessors << contextBridge;
             }
             prometheus = prometheus::setup(app->metricBreadcumbs(), config().prometheusListen);
             prometheus->registerOpenAI(*openAI);
@@ -950,13 +952,11 @@ AUI_ENTRY {
               .port = config().proxyPort,
               .host = config().proxyHost,
               .toolsFactory =
-                  [openAI, diary, skipSyntheticSleep](IOpenAIChat::Session ctx) {
+                  [openAI, diary, skipSyntheticSleep](IOpenAIChat::Session) {
                       // the autonomous instance: no Telegram, no account on the line - it may sleep, and it is
                       // supposed to consolidate its diary by itself. onOffline is a no-op: there is no account.
                       return tools::proxyToolSet(
                           *diary,
-                          openAI,
-                          std::move(ctx),
                           tools::sleep(
                               [] {},
                               [diary, openAI](const maintenance_log::Session& session) -> AFuture<sleep_consolidation::Outcome> {

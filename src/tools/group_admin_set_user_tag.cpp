@@ -15,7 +15,7 @@ OpenAITools::Tool tools::groupAdminSetUserTag(_<ITelegramClient> telegram, _<td:
                        "just a nickname that sticks. Unlike a one-off insult in chat, a tag is persistent and "
                        "visible on literally everything that person says afterwards, so this is a real vibe-check: "
                        "only tag someone if you've actually formed an opinion about them worth broadcasting "
-                       "permanently, not on a whim. Set a tag based on your perception of the user (use #ask). Max 16"
+                       "permanently, not on a whim. Set a tag based on your perception of the user (use #entry_search). Max 16"
                        "characters, no emoji. Pass an empty tag to remove an existing one."_format(chat->title_),
         .parameters = {
             .properties = {

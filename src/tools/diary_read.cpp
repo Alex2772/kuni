@@ -117,7 +117,7 @@ AString readEntry(
             return alreadyOpened(requestedId, *openedWith);
         }
     }
-    // Diary::list() is const-only, but the cached entry itself is mutable, as in #ask.
+    // Diary::list() is const-only, but the cached entry itself is mutable, for usage tracking.
     auto& entry = const_cast<Diary::EntryEx&>(found);
     // Opening a raw entry counts as reading; skimming cards and opening derivative notes do not.
     entry.incrementUsageCount();

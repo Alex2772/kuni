@@ -130,7 +130,6 @@ AFuture<> Worker::handleNotification(std::shared_ptr<bool> alive, NotificationMa
     AUI_ASSERT(AThread::current() == getThread());
     AUI_DEFER { mApp.onOffline(); };
     AUI_ASSERT(*alive);
-    mAskCalledThisTurn = false;
     try {
         bool canIgnore = true;
 
@@ -213,18 +212,6 @@ AFuture<> Worker::handleNotification(std::shared_ptr<bool> alive, NotificationMa
 
     naxyi_preserve_ctx:
         updateTools(notification.actions);
-        if (!mAskCalledThisTurn) {
-            // remind LLM to call #ask before responding.
-            // Injected as a system-level checkpoint so LLM sees it right before generating its next
-            // action.
-            if (config().remindUseAsk) {
-                mTemporaryContext.last().content +=
-                    "\n<system_reminder>Have you called #ask yet this turn? "
-                    "If the message involves personal topics, past events, questions, or people you "
-                    "know — "
-                    "call #ask BEFORE send_telegram_message.</system_reminder>";
-            }
-        }
         auto escape = [&](OpenAITools::Ctx ctx) -> AFuture<AString> {
             pauseFlag = true;
             if (mApp.isActingProactively()) {
@@ -362,21 +349,8 @@ AFuture<> Worker::handleNotification(std::shared_ptr<bool> alive, NotificationMa
         }
         if (!notification.actions.handlers().empty()) {
             mTemporaryContext.last().content +=
-                "\nWhat's your next action? Use a `tool` to act. Use #ask to consult with your "
-                "knowledge database. The following tools available: " +
+                "\nWhat's your next action? Use a `tool` to act. The following tools available: " +
                 AStringVector(notification.actions.handlers().keyVector()).join(", ");
-        }
-        if (ranges::any_of(botAnswer.choices.at(0).message.tool_calls, [](const IOpenAIChat::Message::ToolCall& t) {
-                return t.function.name == "send_telegram_message";
-            })) {
-            // if LLM sent a message without ever calling #ask this turn,
-            // inject a reminder into the next turn's context.
-            if (!mAskCalledThisTurn && config().remindUseAsk) {
-                mTemporaryContext.last().content +=
-                    "\n<system_reminder>You sent a message without consulting #ask this turn. "
-                    "Next time, call #ask before send_telegram_message to enrich your response "
-                    "with memories and context.</system_reminder>";
-            }
         }
         // the diary injection above is deliberately skipped here: it must not run between the tool
         // calls of one turn.
@@ -441,11 +415,6 @@ void Worker::stripDiaryCards() {
 
 void Worker::updateTools(OpenAITools& tools) {
     mApp.updateTools(tools, mTemporaryContext);
-    tools.onAfterToolCall << [this](const AString& toolName, std::chrono::milliseconds duration) {
-        if (toolName == "ask") {
-            mAskCalledThisTurn = true;
-        }
-    };
 }
 
 AFuture<> Worker::diaryDumpMessages() {
