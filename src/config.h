@@ -22,10 +22,31 @@
   X(float, randomlyGoSleepChance, 0.05f, "misc.randomly_go_sleep_chance") \
   X(float, toolReminderProbability, 0.02f, "misc.tool_reminder_probability") \
   X(size_t, diaryTokenCountTrigger, 40000, "misc.diary_token_count_trigger") \
-  X(size_t, diaryInjectionMaxLength, 0, "misc.diary_injection_max_length") \
+  X(size_t, diaryInjectionMaxEntries, 0, "misc.diary_injection_max_entries") \
+  X(float, diaryInjectionMinRelatedness, 0.7f, "misc.diary_injection_min_relatedness") \
+  X(size_t, diaryInjectionCooldown, 20, "misc.diary_injection_cooldown") \
+  X(size_t, diaryInjectionMaxChars, 500, "misc.diary_injection_max_chars") \
+  X(bool, diaryInjectionNames, true, "misc.diary_injection_names") \
+  X(size_t, diaryInjectionNameChars, 300, "misc.diary_injection_name_chars") \
+  X(bool, diaryInjectionReasoning, false, "misc.diary_injection_reasoning") \
+  X(float, diaryInjectionReasoningMinRelatedness, 0.75f, "misc.diary_injection_reasoning_min_relatedness") \
+  X(size_t, diaryInjectionMaxAgeDays, 0, "misc.diary_injection_max_age_days") \
+  X(bool, diaryInjectionShortAliases, true, "misc.diary_injection_short_aliases") \
+  X(size_t, diaryInjectionShortAliasTopK, 10, "misc.diary_injection_short_alias_top_k") \
+  X(bool, diaryInjectionSemanticPages, true, "misc.diary_injection_semantic_pages") \
+  X(int, pageInjectionMaxChars, 2000, "misc.page_injection_max_chars") \
+  X(bool, linkifyPageAliases, false, "misc.linkify_page_aliases") \
   X(float, diaryPlagiarismThreshold, 0.97, "misc.diary_plagiarism_threshold") \
   X(float, diaryMinRelatedness, 0.80, "misc.diary_min_relatedness") \
   X(float, diaryLexicalWeight, 0.5f, "misc.diary_lexical_weight") \
+  X(int, grepColinesCap, 0, "misc.grep_colines_cap") \
+  X(bool, grepTruncationHint, false, "misc.grep_truncation_hint") \
+  X(bool, toolsDedup, true, "misc.tools_dedup") \
+  X(bool, searchInflection, true, "misc.search_inflection") \
+  X(int, searchCardLines, 3, "misc.search_card_lines") \
+  X(int, searchCardChars, 400, "misc.search_card_chars") \
+  X(int, searchPageHeadChars, 0, "misc.search_page_head_chars") \
+  X(int, searchPageTailCards, 10, "misc.search_page_tail_cards") \
   X(size_t, chatMaxHistoryLength, 2000, "misc.chat_max_history_length") \
   X(AOptional<float>, llmTemperature, 0.2, "misc.llm_temperature") \
   X(AOptional<float>, llmTopP, std::nullopt, "misc.llm_top_p") \
@@ -41,7 +62,6 @@
   X(std::chrono::seconds, requestTimeoutSecs, std::chrono::seconds(30), "misc.request_timeout_secs") \
   X(size_t, videoMaxFrames, 16, "misc.video_max_frames") \
   X(size_t, videoMinStepMs, 1000, "misc.video_min_step_ms") \
-  X(bool, remindUseAsk, true, "misc.remind_use_ask") \
   X(int, typingSimulationMinWpm, 120, "misc.typing_simulation_min_wpm") \
   X(int, typingSimulationMaxWpm, 150, "misc.typing_simulation_max_wpm") \
   X(bool, checkChatsOnStartup, true, "misc.check_chats_on_startup") \
@@ -49,6 +69,7 @@
   X(bool, canJoinChats, false, "misc.can_join_chats") \
   X(bool, canLeaveChats, true, "misc.can_leave_chats") \
   X(size_t, workerCount, 1, "misc.worker_count") \
+  X(size_t, pyramidBuildStreams, 1, "misc.pyramid_build_streams") \
   X(float, priorityAgingPerSecond, 0.001f, "misc.priority_aging_per_second") \
   X(int, notificationHotPinBoost, 50, "misc.notification_hot_pin_boost") \
   X(bool, capabilityWebSearch, false, "capabilities.web_search.enabled") \
@@ -74,15 +95,15 @@
   X(AString, recordVoiceOpenAIFormat, "mp3", "capabilities.record_voice.openai.response_format") \
   X(int, recordVoiceOpenAIPcmSampleRate, 24000, "capabilities.record_voice.openai.pcm_sample_rate") \
   X(bool, proxyEnabled, false, "capabilities.proxy.enabled") \
+  X(int, proxyPort, 10'434, "capabilities.proxy.port") \
+  X(AString, proxyHost, "0.0.0.0", "capabilities.proxy.host") \
+  X(AString, prometheusListen, "0.0.0.0:9464", "capabilities.prometheus.listen")
 
 // clang-format on
 
 struct Config {
-    // these are technical constants that are not interesting for consumers
-    static constexpr auto SLEEP_MAX_TIME = std::chrono::hours(6);
-
     enum class LockdownMode {
-        NONE, // public
+        NONE,   // public
         CONTACTS_ONLY,
         PAPIK_ONLY,
     };
@@ -100,3 +121,14 @@ struct Config {
 extern emits<> gConfigUpdated;
 
 const Config& config();
+
+#ifdef AUI_TESTS_MODULE
+/**
+ * @brief Runs the production config loading path (defaults population, value reading, unknown-key
+ * scan) over the given TOML text, without touching config.toml on disk.
+ * @details
+ * Exists to prove that keys the current model does not know about (e.g. keys removed from the model
+ * but still present in a live config.toml) are tolerated on load and hot reload.
+ */
+Config configLoadFromString(AStringView tomlText);
+#endif

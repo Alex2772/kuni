@@ -8,7 +8,7 @@
 // whether it belongs to a tool call that is handled locally (injected tools).
 //
 // Usage:
-//   StreamingFilter filter({"ask", "search"});
+//   StreamingFilter filter({"diary_read", "entry_search"});
 //   // for each SSE line (without the trailing \n\n):
 //   filter.processLine(line, writeLine, handleToolCall);
 //

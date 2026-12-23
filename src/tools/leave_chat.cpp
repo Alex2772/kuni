@@ -11,13 +11,14 @@ static constexpr auto LOG_TAG = "tools::leaveChat";
 OpenAITools::Tool tools::leaveChat(_<ITelegramClient> telegram, _<td::td_api::chat> chat) {
     return {
         .name = "leave_chat",
-        .description = "Permanently leaves the current group chat \"{}\". Use this if you consistently feel this group"
-                       "chat is offensive to you or "
-                       "otherwise not worth your time (e.g., participants are consistently rude, toxic, or the "
-                       "chat brings no value to you). This is a serious, irreversible decision - use #ask "
-                       "beforehand to double check your reasoning if unsure. This tool is only available in "
-                       "group chats; for a private chat/DM with a specific person, use #remove_and_ban_chat "
-                       "instead."_format(chat->title_),
+        .description =
+            "Permanently leaves the current group chat \"{}\". Use this if you consistently feel this group"
+            "chat is offensive to you or "
+            "otherwise not worth your time (e.g., participants are consistently rude, toxic, or the "
+            "chat brings no value to you). This is a serious, irreversible decision - use #entry_search "
+            "beforehand to double check your reasoning if unsure. This tool is only available in "
+            "group chats; for a private chat/DM with a specific person, use #remove_and_ban_chat "
+            "instead."_format(chat->title_),
         .parameters = {},
         .handler = [telegram, chat](OpenAITools::Ctx ctx) -> AFuture<AString> {
             switch (chat->type_->get_id()) {

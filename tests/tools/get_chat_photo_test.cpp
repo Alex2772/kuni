@@ -90,8 +90,8 @@ TEST(GetChatPhotoTest, NoPhoto) {
     auto result = util::await_synchronously(tool.handler({
         .tools = tools,
         .args = AJson::Object{},
-        .temporaryContext = {},
-        .allToolCalls = {},
+        .temporaryContext = emptySession(),
+        .allToolCalls = noToolCalls(),
     }));
 
     EXPECT_TRUE(result.contains("has no photo")) << "result = " << result;
@@ -153,8 +153,8 @@ TEST(GetChatPhotoTest, HasPhotoSuccess) {
     auto result = util::await_synchronously(tool.handler({
         .tools = tools,
         .args = AJson::Object{},
-        .temporaryContext = {},
-        .allToolCalls = {},
+        .temporaryContext = emptySession(),
+        .allToolCalls = noToolCalls(),
     }));
 
     EXPECT_TRUE(result.contains("Photo Chat")) << "result = " << result;

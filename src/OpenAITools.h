@@ -6,6 +6,18 @@
 #include "IOpenAIChat.h"
 #include "MetricsBreadcumbs.h"
 
+namespace page_injection {
+struct OpenChatInjection;
+}
+
+/**
+ * @brief The default tool-call context: an empty conversation.
+ * @note Alex2772 (14 Dec 2026): a named object with static storage, not a `{}` default argument on purpose: a
+ * temporary bound to the reference parameter of a coroutine dies with the caller's full-expression, and a call
+ * that stores the returned future instead of co_awaiting it right away would then read a dead session.
+ */
+inline const IOpenAIChat::Session kEmptyTemporaryContext {};
+
 struct OpenAITools {
     struct Ctx {
         ALogger& logger = ALogger::global();
@@ -13,6 +25,16 @@ struct OpenAITools {
         AJson args;
         const IOpenAIChat::Session& temporaryContext;
         const AVector<IOpenAIChat::Message::ToolCall>& allToolCalls;
+
+        /**
+         * @brief Where the chat-open handler reports what the conversation is about: the header line and the
+         *       page references it resolved.
+         * @details
+         * Set only when the handler runs as a notification's shortcut open (see processShortcutOpen): the
+         * handler fills it and the notification cycle composes the message around the returned body. A plain
+         * tool call passes null and composes its own result text.
+         */
+        page_injection::OpenChatInjection* openChatInjection = nullptr;
     };
     using Handler = std::function<AFuture<AString>(Ctx ctx)>;
 
@@ -52,6 +74,16 @@ struct OpenAITools {
             bool additionalProperties = false;
         } parameters;
         bool strict = true;
+
+        /**
+         * @brief Marks a stateless diary tool (the reader diary_read and the searches
+         *       entry_grep/entry_search) whose repeated call is answered by a stub when misc.tools_dedup is on:
+         *       the context already holds this exact call with JSON-equal arguments and its result. Never set on
+         *       a tool with side effects or one whose answer changes with time. Not serialised: the LLM-visible
+         *       schema of the tool is untouched.
+         */
+        bool dedupWhenRepeated = false;
+
         Handler handler;
     };
 
@@ -65,7 +97,11 @@ struct OpenAITools {
      */
     AVector<std::function<void(const AString& toolName, std::chrono::milliseconds duration)>> onAfterToolCall;
 
-    AFuture<IOpenAIChat::Session> handleToolCalls(const AVector<IOpenAIChat::Message::ToolCall>& toolCalls, const _<MetricsBreadcumbs>& metricsBreadCumbs = nullptr, const IOpenAIChat::Session& temporaryContext = {}, ALogger& logger = ALogger::global());
+    AFuture<IOpenAIChat::Session> handleToolCalls(
+        const AVector<IOpenAIChat::Message::ToolCall>& toolCalls,
+        const _<MetricsBreadcumbs>& metricsBreadCumbs = nullptr,
+        const IOpenAIChat::Session& temporaryContext = kEmptyTemporaryContext,
+        ALogger& logger = ALogger::global());
 
     AJson asJson() const;
 

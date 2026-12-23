@@ -1,5 +1,6 @@
 #pragma once
-#include "IOpenAIChat.h"
+#include "AUI/Json/AJson.h"
+#include "AUI/Common/AVector.h"
 #include "AUI/Common/AString.h"
 #include "AUI/Thread/AFuture.h"
 
@@ -23,4 +24,5 @@ struct Result {
 };
 
 AFuture<AVector<Result>> search(AString query, int maxResult = 0);
+AFuture<AJson> fetch(AString url);
 }   // namespace web

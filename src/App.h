@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <random>
 #include <range/v3/action/insert.hpp>
 #include <range/v3/algorithm/any_of.hpp>
@@ -52,6 +53,7 @@
 #include "tools/forward_message.h"
 #include "ui/debug/KuniDebugWindow.h"
 #include "util/is_accessible_from_lockdown.h"
+#include "util/page_injection.h"
 #include "util/post_message.h"
 
 #include <range/v3/action/reverse.hpp>
@@ -64,12 +66,16 @@
 
 #include <range/v3/view/take.hpp>
 #include <proxy_server/proxy_server.h>
-#include "tools/ask.h"
 #include "tools/group_admin_ban_user.h"
 #include "tools/group_admin_remove_message.h"
 #include "tools/group_admin_set_user_tag.h"
 #include "tools/remove_message.h"
 #include "tools/search_photo_in_gallery.h"
+#include "tools/sleep.h"
+
+#include "PyramidBuild.h"
+#include "SleepConsolidation.h"
+#include "PageLifecycle.h"
 
 
 #include <Diary.h>
@@ -77,25 +83,25 @@
 extern "C" AStringView project_version_info();
 extern std::default_random_engine gRandomEngine;
 
-static AFuture<AString> deepsleepImpl() {
-    const auto timeToSleep = std::chrono::minutes(std::uniform_int_distribution(120, 360)(gRandomEngine));
-    ALogger::info("App") << "Deepsleep: " << "{:%R}"_format(timeToSleep);
-    co_await AThread::asyncSleep(timeToSleep);
-    co_return "Success.\n\nYou have been sleeping for {} minutes. Current time: "_format(timeToSleep.count(), std::chrono::system_clock::now());
-}
+struct AppOptions {
+    bool skipSyntheticSleep = false;
+};
 
 class App : public AppBase {
 private:
     static constexpr auto LOG_TAG = "App";
 
 public:
+    using Options = AppOptions;
+
     AVector<AArc<IChatHistoryMessageProcessor>> chatHistoryMessageProcessors;
     AVector<AArc<IPlugin>> plugins;
 
-    App(_<ITelegramClient> telegram, _<IOpenAIChat> openAI)
-      : AppBase({ .workingDir = "data", .openAI = std::move(openAI) }), mTelegram(std::move(telegram)),
-        mChatDatabase(mTelegram)
-    {
+    App(_<ITelegramClient> telegram, _<IOpenAIChat> openAI, Options options = {})
+      : AppBase({ .workingDir = "data", .openAI = std::move(openAI) })
+      , mTelegram(std::move(telegram))
+      , mOptions(options)
+      , mChatDatabase(mTelegram) {
         ALOG_TRACE(LOG_TAG) << "App::App";
         connect(mTelegram->onEvent, [this](AArc<const td::td_api::Object> event) {
             td::td_api::downcast_call(const_cast<td::td_api::Object&>(*event), [&](const auto& u) {
@@ -242,15 +248,13 @@ public:
             actions.insert(tools::stickers::save(telegram()));
         }
 
-        actions.insertIfNotContains({
-          .name = "sleep",
-          .description = "Use this if you want to sleep. Use after you have wished a good night.",
-          .handler = [this](OpenAITools::Ctx) -> AFuture<AString> {
-              onOffline();
-              co_return co_await deepsleepImpl();
-          },
-        });
-
+        actions.insertIfNotContains(tools::sleep(
+            [this] { onOffline(); },
+            [this](const maintenance_log::Session& session) -> AFuture<sleep_consolidation::Outcome> {
+                co_return co_await this->consolidateWhileAsleep(session);
+            },
+            &sleep_consolidation::asyncSleeper,
+            { .skipSyntheticSleep = mOptions.skipSyntheticSleep }));
     }
 
     AFuture<> sendNotificationsOnInit() {
@@ -270,6 +274,15 @@ public:
             notification->message_ = std::move(chat->last_message_);
             co_await handleTelegramEvent(std::move(notification));
         }
+    }
+
+    /**
+     * @brief The work of one sleep, running next to it without a time budget of its own (see
+     *       sleep_consolidation::consolidateDiary, where the stages compose and journal); the outcome tells the
+     *       sleep how the night ended.
+     */
+    AFuture<sleep_consolidation::Outcome> consolidateWhileAsleep(const maintenance_log::Session& session) {
+        co_return co_await sleep_consolidation::consolidateDiary(diary(), openAI(), session);
     }
 
 
@@ -303,6 +316,7 @@ private:
     };
 
     _<ITelegramClient> mTelegram;
+    Options mOptions;
     std::list<MetricsBreadcumbs::Point> mLastOpenedChatLastMetrics;
     AOptional<CurrentlyOpenedChat> mCurrentlyOpenedChat;
     ChatDatabase mChatDatabase;
@@ -480,7 +494,8 @@ private:
                 .name = "open",
                 .description = "Open \"{}\" chat. Use this if you'd like to reply or see messages."_format(chat->title_),
                 .handler = [this, chatId = chat->id_](OpenAITools::Ctx ctx) -> AFuture<AString> {
-                    return llmuiOpenTelegramChat(ctx.logger, ctx.tools, chatId, ctx.temporaryContext);
+                    return llmuiOpenTelegramChat(
+                        ctx.logger, ctx.tools, chatId, ctx.temporaryContext, false, ctx.openChatInjection);
                 },
               },
             },
@@ -502,7 +517,13 @@ private:
 
 
 public:
-    AFuture<AString> llmuiOpenTelegramChat(ALogger& logger, OpenAITools& tools, int64_t chatId, const IOpenAIChat::Session& temporaryContext, bool isChannelComments = false) {
+    AFuture<AString> llmuiOpenTelegramChat(
+        ALogger& logger,
+        OpenAITools& tools,
+        int64_t chatId,
+        const IOpenAIChat::Session& temporaryContext,
+        bool isChannelComments = false,
+        page_injection::OpenChatInjection* openChatInjection = nullptr) {
         // Check lockdown mode - only allow PAPIK_CHAT_ID if lockdown is enabled
         if (!co_await util::isAccessibleFromLockdown(*telegram(), chatId)) {
             logger.err(LOG_TAG) << "Error: Lockdown mode is enabled. You can only open chat with ID {} (PAPIK_CHAT_ID)."_format(
@@ -674,27 +695,26 @@ public:
                 chat->unread_mention_count_ = 0;
             }
 
-            auto prefix = "You switched to the chat \"{}\" in Telegram."_format(chat->title_);
-
-            // Alex2772 (Sep 1 2026):
-            // commented out: this apparently is the wrong place for "prev ask result optimization" because LLM starts
-            // to rely on a possibly outdated ask result only and refrains to make a new ask call.
-            //
-            // After introducing previous_history here, Kuni started to "lose the thread" (Russian: куня теряет нить
-            // диалога). When I commented this out, Kuni returned to keeping the thread normally.
-            // {
-            //     const auto tag = "<previous_history chat_id=\"{}\">"_format(chatId);
-            //     if (!ranges::any_of(temporaryContext, [&](const IOpenAIChat::Message& ctx) {
-            //         return ctx.content.contains(tag);
-            //     })) {
-            //         if (auto lastAsk = mChatDatabase.getLastAskResult(chatId)) {
-            //             prefix += "\n{}\n{}\n</previous_history>\n"_format(tag, *lastAsk);
-            //         }
-            //     }
-            // }
-
-            prefix += " You see last messages:\n";
-            result = prefix + result;
+            // Alex2772 (20 Dec 2026): the chat-open page injection moved into the notification cycle: this path
+            // only resolves what the conversation is about - the header line and the page references (the peer
+            // id, the senders, the title) - and the notification carries them; the Worker loads the pages and
+            // composes the message (Worker::handleNotification). A plain tool call has no notification to carry
+            // them, so its result is still composed here, through the same core injector.
+            const auto pageBudget = std::size_t(std::max(0, config().pageInjectionMaxChars));
+            auto openChatHeader = llmui::formatOpenChatLine(*chat, chatId, mTelegram->myId());
+            auto openChatReferences = llmui::openChatPageReferences(chatId, *chat, messages);
+            if (openChatInjection != nullptr) {
+                openChatInjection->header = std::move(openChatHeader);
+                openChatInjection->pageReferences = std::move(openChatReferences);
+                result = " You see last messages:\n" + result;
+            } else {
+                AString prefix = std::move(openChatHeader);
+                auto injectedPages = page_injection::injectPages(diary().pages(), openChatReferences, pageBudget);
+                if (!injectedPages.empty()) {
+                    prefix += "\n" + std::move(injectedPages);
+                }
+                result = prefix + " You see last messages:\n" + result;
+            }
 
             // Mirror the official Telegram client behavior: if you open a group chat/channel you haven't joined,
             // you only see a "Join" button (plus the ability to react to messages) instead of a text field.
@@ -895,9 +915,6 @@ Do NOT forward ads, sponsored posts, or low-value content.
             default:
                 break;
         }
-
-        tools.insert(toolAsk(temporaryContext));
-        mChatDatabase.patchAskTool(tools, chatId);
 
         co_return result;
     }

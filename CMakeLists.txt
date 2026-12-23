@@ -28,7 +28,7 @@ option(BUILD_SHARED_LIBS OFF)
 option(KUNI_USE_FFMPEG "Enable FFmpeg. Enables video transcription" OFF)
 
 
-set(AUI_VERSION 68ccbe0833fef786a2ae32bd1a50c83e2e5487a1)
+set(AUI_VERSION 6178933475f8f91ada2d2f4cb9712266fbb71cc1)
 
 # Use AUI.Boot
 include(aui.boot.cmake)

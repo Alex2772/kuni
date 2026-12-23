@@ -10,16 +10,21 @@
 #include <range/v3/algorithm/any_of.hpp>
 #include <range/v3/range/conversion.hpp>
 #include <range/v3/view/take.hpp>
-#include <range/v3/view/take_last.hpp>
 #include <range/v3/view/iota.hpp>
 
 #include "AUI/Logging/ALogger.h"
 #include "AUI/Util/kAUI.h"
 #include "config.h"
 #include "MetricsBreadcumbs.h"
-#include "WebSearch.h"
 #include "AUI/IO/AFileInputStream.h"
-#include "tools/ask.h"
+#include "tools/web_search.h"
+#include "tools/web_fetch.h"
+#include "tools/digest_overview.h"
+#include "tools/entry_grep.h"
+#include "tools/diary_read.h"
+#include "llmui/context_ids.h"
+#include "tools/entry_search.h"
+#include "tools/page_find.h"
 #include "util/diary_save_entries.h"
 #include "util/important_things_to_remember.h"
 
@@ -111,10 +116,18 @@ AFuture<> AppBase::diaryDumpMessages(IOpenAIChat::Session& temporaryContext) {
     }
     auto importantThingsToRemember = util::importantThingsToRemember(*this, *openAI(), temporaryContext, previousWorkingMemory);
 
-    co_await util::diarySaveEntries(mDiary, temporaryContext, {
-        .systemPrompt = getSystemPrompt(),
-        // no tools should be involved.
-    });
+    // Alex2772 (11 Dec 2026): the list the nightly page pass left is carried in the tail of the dump prompt —
+    // the only place new information may go mid-session. Empty when nothing waits, and the prompt is then what
+    // it always was; taking the tail journals pages.list_delivered and clears the pending list.
+    // Alex2772 (12 Dec 2026): the ids of the dumped context are collected here, on the application side — the
+    // only place that knows the message format. The diary's save path receives the plain set of numbers.
+    co_await util::diarySaveEntries(mDiary, temporaryContext,
+                                    {
+                                      .systemPrompt = getSystemPrompt(),
+                                      // no tools should be involved.
+                                    },
+                                    llmui::collectContextIds(temporaryContext),
+                                    page_lifecycle::takeDumpTail(mDiary));
     {
         // do it in separate lines: first, we wait for LLM response, second, we overwrite file (destructive operation).
         auto workingMemoryMd = co_await importantThingsToRemember;
@@ -206,9 +219,20 @@ void AppBase::reportPhaseTiming(AString phase, std::chrono::milliseconds duratio
     });
 }
 
-void AppBase::updateTools(OpenAITools& actions, const IOpenAIChat::Session& temporaryContext) {
+void AppBase::updateTools(OpenAITools& actions, const IOpenAIChat::Session&) {
     ALOG_TRACE(LOG_TAG) << "updateTools";
-    actions.insertIfNotContains(toolAsk(temporaryContext));
+    if (config().capabilityWebSearch) {
+        actions.insert(tools::webSearch());
+        actions.insert(tools::webFetch());
+    } else {
+        actions.handlers().erase("web_search");
+        actions.handlers().erase("web_fetch");
+    }
+    actions.insert(tools::entrySearch(mDiary));
+    actions.insert(tools::diaryRead(mDiary));
+    actions.insert(tools::entryGrep(mDiary));
+    actions.insert(tools::pageFind(mDiary));
+    actions.insert(tools::digestOverview(mDiary));
     mStickyNotes.updateTools(actions);
     actions.onAfterToolCall << [this](const AString& toolName, std::chrono::milliseconds duration) {
         if (toolName == "wait") {
@@ -231,24 +255,12 @@ void AppBase::updateTools(OpenAITools& actions, const IOpenAIChat::Session& temp
             .toolCallDuration = duration,
         });
     };
-
 }
 
 void AppBase::wakeUpIfSleeping() {
     for (const auto& worker : mWorkers) {
         worker->wakeUpIfSleeping();
     }
-}
-
-OpenAITools::Tool AppBase::toolAsk(const IOpenAIChat::Session& temporaryContext) {
-    return tools::ask([&temporaryContext] {
-            AString out;
-            for (const auto& msg : temporaryContext | ranges::view::take_last(2)) {
-                out += msg.content;
-                out += "\n";
-            }
-            return out;
-        }, openAI(), mDiary);
 }
 
 AString AppBase::getSystemPrompt()

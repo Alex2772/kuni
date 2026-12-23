@@ -12,8 +12,9 @@ AFuture<AString> importantThingsToRemember(AppBase& app, IOpenAIChat& openAI, IO
     using namespace std::chrono_literals;
 
     AString prompt = "What are important things in timespan {} (3 days) you should remember?\n"_format(formatPastHours(24h * 3));
-    prompt += "Do not attempt to make tool_calls or #ask. Your job is to summarize your current tasks and "
-              "revisit tasks from previous session.\n";
+    prompt +=
+        "Do not attempt to call tools. Your job is to summarize your current tasks and "
+        "revisit tasks from previous session.\n";
     if (!previousWorkingMemory.empty()) {
         prompt += "\nHere is the PREVIOUS <things_to_remember> from the last session. "
                   "You MUST preserve ALL items verbatim from it, except:\n"
@@ -60,7 +61,7 @@ AFuture<AString> importantThingsToRemember(AppBase& app, IOpenAIChat& openAI, IO
             .systemPrompt = app.getSystemPrompt(),
             .config = config().llm,
         }, context)).choices.at(0).message.content;
-        if (content.contains("tool_calls") || content.contains("ask")) {
+        if (content.contains("tool_calls") || content.contains("#entry_search") || content.contains("#diary_read")) {
             // deepseek bug - attempts to use DSML to make a tool call.
             if (!shitCheckTriggered) {
                 shitCheckTriggered = true;

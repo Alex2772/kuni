@@ -3,6 +3,7 @@
 #include <toml.hpp>
 #include <fstream>
 #include <iterator>
+#include <sstream>
 #include <stdexcept>
 
 #include "AUI/IO/APath.h"
@@ -234,9 +235,119 @@ static const std::unordered_map<AStringView, AStringView> CONFIG_COMMENTS = {
       "Requires context window >= this value + some headroom.",
     },
     {
-      "misc.diary_injection_max_length",
-      "Maximum number of tokens injected from diary into the context per message.\n"
-      "0 means unlimited. Tune this if diary recall is too verbose.",
+      "misc.diary_injection_max_entries",
+      "How many diary entry cards are injected into the context when a new message arrives\n"
+      "(\"what she suddenly remembers\"). Default is 0 - the injection is off: in two A/B rounds on\n"
+      "replayed production turns no injected trigger beat no injection; with the entry cards the model\n"
+      "made about 38% fewer tool calls per turn, and only about 3% of the entry cards helped the reply.\n"
+      "Each card is prepended to the last message of the context (never to the system prompt) and\n"
+      "carries the entry id, the relatedness, the entry's first line, up to\n"
+      "diary_injection_max_chars of the body and a diary_read pointer. A card lives exactly one\n"
+      "turn: the worker removes it from the context before the next injection and before the\n"
+      "context is dumped to the diary.",
+    },
+    {
+      "misc.diary_injection_min_relatedness",
+      "Minimum relatedness for a diary entry to be injected by the mandatory diary injection. Unlike\n"
+      "diary_min_relatedness this is the embedding similarity alone (0.5 = unrelated, 1.0 = the same text),\n"
+      "without the keyword boost. Measured 2026-12-10 with qwen3-embedding:0.6b: the entries that answer a\n"
+      "short question sit at 0.70-0.75, so 0.8 leaves such a question without a single card, while a bare\n"
+      "\"привет\" scores 0.835. The value does not tell a relevant memory from an irrelevant one; it only keeps\n"
+      "out the cards for messages far away from the diary's topics. The same bar decides which digests\n"
+      "entry_search lists: they are ranked by the embedding alone.",
+    },
+    {
+      "misc.diary_injection_cooldown",
+      "The same diary entry is not injected again within this many injections.",
+    },
+    {
+      "misc.diary_injection_max_chars",
+      "Body excerpt length (in UTF-8 bytes) per injected diary card.",
+    },
+    {
+      "misc.diary_injection_names",
+      "When on (the default), a page whose title or alias the incoming message names - whole words,\n"
+      "case-insensitively, Cyrillic included - is injected as a compact <diary_page> card (the beginning of\n"
+      "the note and a diary_read pointer), at most two pages, in order of first occurrence, before the diary\n"
+      "entry cards. Set it to false to turn the trigger off. The card is not a <page> block, so it never\n"
+      "counts as an already opened page. A name standing in a tag attribute (a sender name) or inside a\n"
+      "<system_reminder> block never triggers. With diary_injection_max_entries = 0 (the default) only page\n"
+      "cards are built and no embedding request is made.",
+    },
+    {
+      "misc.diary_injection_name_chars",
+      "Page card excerpt length (in characters) for diary_injection_names: the beginning of the page's\n"
+      "note, cut to this many Unicode characters - the same codepoint-budgeted formatter the chat-open\n"
+      "page injection uses. The page cards are additive to the diary_injection_max_chars budget and\n"
+      "bounded by 2 x (diary_injection_name_chars + a fixed per-card overhead).",
+    },
+    {
+      "misc.diary_injection_reasoning",
+      "When on, the first assistant message with a non-empty reasoning of the PREVIOUS turn - strictly\n"
+      "between the previous user message and the incoming one - is embedded, and the most related diary\n"
+      "entry rides along as one extra card, before the message-probe cards, when its relatedness reaches\n"
+      "diary_injection_reasoning_min_relatedness. Off by default. Measured on production logs: the\n"
+      "previous turn's reasoning clearly helps on 46% of the turns where memory was needed. The reasoning\n"
+      "is never mixed into the message probe's query: it is the model's own train of thought, not what\n"
+      "was said. An entry the message probe already selected is not repeated by the reasoning probe.",
+    },
+    {
+      "misc.diary_injection_reasoning_min_relatedness",
+      "Minimum relatedness for the reasoning probe of the mandatory diary injection - the same relatedness\n"
+      "unit as diary_injection_min_relatedness.",
+    },
+    {
+      "misc.diary_injection_max_age_days",
+      "When not 0, an entry card of the mandatory diary injection (the message probe and the reasoning\n"
+      "probe; page cards are unaffected) is built only for an entry whose age is at most this many days.\n"
+      "The entry's date is the one its note name carries (the YYYY-MM-DD HH-MM-SS prefix, else the numeric\n"
+      "id as unix seconds); an entry dated in the future passes, an entry whose date cannot be determined\n"
+      "is left out. 0 (the default) means no limit. A filtered candidate is skipped, not a stop: a younger\n"
+      "lower-ranked entry can take its place.",
+    },
+    {
+      "misc.diary_injection_short_aliases",
+      "When on (the default), a page whose title or alias of 3-4 characters (codepoints) the incoming message\n"
+      "names - whole words, case-insensitively, Cyrillic included - is injected as a <diary_page> card too,\n"
+      "but only when the page also ranks inside the diary_injection_short_alias_top_k closest pages to the\n"
+      "message by the embedding similarity. A short ordinary word matched alone is wrong about 40% of the\n"
+      "time (measured on 300 real turns: 12 of 31 alias turns read the word in its ordinary meaning); the\n"
+      "ranking gate is what separates a nickname reading from an ordinary-word one, and with the gate the\n"
+      "measured precision was 1.00 at k = 10 (17 of 17 pairs) and the recall 36% of the genuine nickname\n"
+      "mentions. Names shorter than 3 characters never match. It costs one embedding request on about 10% of\n"
+      "the turns (the turns that carry a short name) and a one-time background warm-up of the page vectors.\n"
+      "With the flag off no embedding request is made and no page vector is written (byte-identical\n"
+      "behaviour). The ranking needs the vector of every page of the vault (stored in the embedding sidecar,\n"
+      "invalidated when the page is edited); a turn never waits for the whole set: while the page vectors are\n"
+      "warming up in the background, the confirmation is skipped for the turn.",
+    },
+    {
+      "misc.diary_injection_short_alias_top_k",
+      "How close a page must rank to the incoming message (by the embedding similarity against every page of the\n"
+      "vault) for its 3-4 character alias to inject the page card - see diary_injection_short_aliases. Measured\n"
+      "2026-12 on 300 real turns: precision 1.00 at k = 10 (17 of 17 pairs), recall 36% of the genuine nickname\n"
+      "mentions.",
+    },
+    {
+      "misc.diary_injection_semantic_pages",
+      "When on (the default), a strong topical match by cosine similarity can inject a page without\n"
+      "mentioning its name. For weaker matches the pages named in working memory are ranked using a second\n"
+      "embedding about the character's own life. Topical matches must also rank among the first 40 pages.\n"
+      "For broad questions, a cached semantic intent check distinguishes the character from other people\n"
+      "before permitting a weaker current-page match.\n"
+      "At most two cards, after the name triggers, through the same cooldown and opened-page guards.\n"
+      "Warm page vectors are required.",
+    },
+    {
+      "misc.page_injection_max_chars",
+      "Budget (in characters) for the pages injected when a chat is opened: the page of the chat itself, the pages\n"
+      "of up to 3 distinct senders (in groups), and pages matched by name. Each note is truncated to the remaining\n"
+      "budget. 0 disables the injection (the spoofing warning is still shown).",
+    },
+    {
+      "misc.linkify_page_aliases",
+      "Code-added links wrap exact page titles only. True also wraps unambiguous page aliases\n"
+      "as [[<title>|<alias>]] — in the save path, the digest builder and kuni diary-linkify.",
     },
     {
       "misc.diary_plagiarism_threshold",
@@ -254,6 +365,65 @@ static const std::unordered_map<AStringView, AStringView> CONFIG_COMMENTS = {
       "text-based queries (Diary::query(AString, ...)). Blended with embedding similarity so that\n"
       "entries literally mentioning the query's keywords/names rank higher, reducing unrelated\n"
       "results that happen to have a close embedding.",
+    },
+    {
+      "misc.grep_colines_cap",
+      "Cap on the co-occurrence bonus of entry_grep: at most this many lines per note count as lines that\n"
+      "carry every matched term of the query. 0 (or a negative value) counts every such line, as before -\n"
+      "a positive value saturates the bonus the way BM25 saturates the term frequency, so a digest that\n"
+      "mentions a name on fifty lines stops outranking the entry that states a fact once.",
+    },
+    {
+      "misc.grep_truncation_hint",
+      "When true, a truncated entry_grep result (shown smaller than notes_matched) ends with one extra line:\n"
+      "how many of the matching notes are shown and that titles_by_day=true lists every matching entry as a\n"
+      "dated index, one line each. Off by default: the result ends with the usual footer and nothing else.",
+    },
+    {
+      "misc.tools_dedup",
+      "When on (the default), the diary tools do not repeat what the conversation context already holds: a\n"
+      "reader (diary_read) called for a note whose complete content an earlier read\n"
+      "already put into the context answers with a one-line reference instead of the content, an identical\n"
+      "repeat of a marked tool call (the diary reader and searches) is answered by a stub naming the tool,\n"
+      "and a hit card of an already opened note in entry_grep or entry_search shrinks to its heading and one\n"
+      "reference line (the dated index is untouched) - hundreds of tokens saved a turn. Set it to false and\n"
+      "every tool output stays byte-identical to the ungated one.",
+    },
+    {
+      "misc.search_inflection",
+      "Exact-text search matches a term as it is spelled and (on by default) also its inflected forms in\n"
+      "entry_grep and in the passages of entry_search: a letters-only term of at least 5 codepoints (in any\n"
+      "script) also matches its stems - the term without its last 1 or 2 codepoints, at least 4 remaining -\n"
+      "as the beginning of a longer word (\"картотека\" finds \"картотеку\"). Terms shorter than 5 codepoints and\n"
+      "terms carrying a digit or a separator never get stems; the exact spelling keeps matching either way.\n"
+      "The lexical boost of Diary::query matches the inflected forms of the query's words too. Measured: with\n"
+      "the inflection the four carriers of a reference fact sit at ranks 1, 2, 9 and 16 of the search results\n"
+      "where one of them was first; it costs about 0.1 s per call. Set it to false to match the exact spelling\n"
+      "only.",
+    },
+    {
+      "misc.search_card_lines",
+      "How many lines at most the passage of an entry_search card of the main list shows (a page's\n"
+      "attached-entries tail always shows one). A value below 1 means the default of 3.",
+    },
+    {
+      "misc.search_card_chars",
+      "The passage of an entry_search card of the main list is cut to about this many codepoints before the\n"
+      "bolding, so ** never dangles (a page's attached-entries tail is cut to 200). A value below 1 means the\n"
+      "default of 400.",
+    },
+    {
+      "misc.search_page_head_chars",
+      "How a page named by an entry_search query is shown. 0 (the default) shows the page's whole note as the\n"
+      "head block, as before. A value of 1 or more shows the page as a compact card instead: the heading, its\n"
+      "aliases and the passage of the page's lines around the query's words, cut at this many codepoints, then\n"
+      "an (open with #diary_read) hint.",
+    },
+    {
+      "misc.search_page_tail_cards",
+      "How many of a page's remaining attached entries an entry_search result lists after its main cards (best\n"
+      "first; the newest-first list is diary_read's). A negative value means the default of 10; 0 lists no tail\n"
+      "cards for that page.",
     },
     {
       "misc.chat_max_history_length",
@@ -395,9 +565,19 @@ static const std::unordered_map<AStringView, AStringView> CONFIG_COMMENTS = {
       "When enabled, Kuni exposes an API endpoint that forwards requests through her LLM,\n"
       "allowing external tools (e.g. VS Code Copilot) to use Kuni as a model backend.",
     },
-    { "misc.remind_use_ask",
-      "Remind to use #ask tool (main RAG fetch) more proactively.\n"
-      "Some LLMs forget about using this. If true, the system inserts reminders if LLM doesn't use #ask." },
+    {
+      "capabilities.proxy.port",
+      "TCP port of the built-in proxy server.",
+    },
+    {
+      "capabilities.proxy.host",
+      "Address the built-in proxy server listens on. \"0.0.0.0\" exposes it to the network,\n"
+      "\"127.0.0.1\" keeps it local.",
+    },
+    {
+      "capabilities.prometheus.listen",
+      "Address and port of the Prometheus metrics endpoint.",
+    },
     {
       "misc.typing_simulation_min_wpm",
       "Minimum simulated typing speed (words per minute) used to delay sending consecutive messages.\n"
@@ -450,8 +630,7 @@ static const std::unordered_map<AStringView, AStringView> CONFIG_COMMENTS = {
       "- \"off\" - reasoning completely disabled (replaced by \"none\")\n"
       "- \"low\" - low reasoning effort\n"
       "- \"medium\" - medium reasoning effort\n"
-      "- \"high\" - high reasoning effort\n"
-        ,
+      "- \"high\" - high reasoning effort\n",
     },
 };
 
@@ -549,7 +728,7 @@ namespace {
 struct ConfigError : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
-}
+}   // namespace
 
 static void scanUnaccessedValues(const toml::ordered_table& table) {
     for (const auto& [k, v] : table) {
@@ -561,23 +740,11 @@ static void scanUnaccessedValues(const toml::ordered_table& table) {
     }
 }
 
-static Config load(bool saveBack = false) {
-    // if (!APath(CONFIG_TOML).isRegularFileExists()) {
-    //     // config.toml does not exist - so we create one.
-    //     save(toml::value(Config {}));
-    //     ALogger::info(LOG_TAG) << "Created fresh config file";
-    // }
-    bool aNewFile = false;
-    if (auto file = APath(CONFIG_TOML); !file.isRegularFileExists()) {
-        if (!saveBack) {
-            // hot reload: the file is being replaced/removed by someone; keep the current config.
-            throw ConfigError("{} does not exist"_format(CONFIG_TOML).toStdString());
-        }
-        file.touch();
-        ALogger::info(LOG_TAG) << "Created fresh config file";
-        aNewFile = true;
-    }
-    toml::ordered_value toml = toml::parse<toml::ordered_type_config>(CONFIG_TOML);
+/**
+ * @brief Populates defaults and comments into the parsed TOML tree, reads the values out of it and
+ * warns about unknown keys. Shared by the file loader and the test hook.
+ */
+static Config parseConfig(toml::ordered_value& toml) {
 #define X(cppType, cppName, cppDefaultValue, tomlPath) \
     populate<cppType>(findOrEmplaceEmpty(toml, tomlPath), cppDefaultValue);
     CONFIG_MODEL
@@ -609,6 +776,48 @@ static Config load(bool saveBack = false) {
     toml.at("capabilities").comments() = std::vector<std::string> { " Optional builtin modules" };
     toml.at("misc").comments() = std::vector<std::string> { " Technical stuff you probably don't want to adjust" };
 
+    Config out;
+#define X(cppType, cppName, cppDefaultValue, tomlPath)    \
+    {                                                     \
+        auto keys = AString(tomlPath).split('.');         \
+        toml::ordered_value* v = &toml;                   \
+        for (auto& k : keys) v = &v->at(k.toStdString()); \
+        out.cppName = toml::get<cppType>(*v);             \
+    }
+    CONFIG_MODEL
+#undef X
+
+    scanUnaccessedValues(toml.as_table());
+    return out;
+}
+
+#ifdef AUI_TESTS_MODULE
+Config configLoadFromString(AStringView tomlText) {
+    auto stream = std::istringstream(AString(tomlText).toStdString());
+    toml::ordered_value toml = toml::parse<toml::ordered_type_config>(stream);
+    return parseConfig(toml);
+}
+#endif
+
+static Config load(bool saveBack = false) {
+    // if (!APath(CONFIG_TOML).isRegularFileExists()) {
+    //     // config.toml does not exist - so we create one.
+    //     save(toml::value(Config {}));
+    //     ALogger::info(LOG_TAG) << "Created fresh config file";
+    // }
+    bool aNewFile = false;
+    if (auto file = APath(CONFIG_TOML); !file.isRegularFileExists()) {
+        if (!saveBack) {
+            // hot reload: the file is being replaced/removed by someone; keep the current config.
+            throw ConfigError("{} does not exist"_format(CONFIG_TOML).toStdString());
+        }
+        file.touch();
+        ALogger::info(LOG_TAG) << "Created fresh config file";
+        aNewFile = true;
+    }
+    toml::ordered_value toml = toml::parse<toml::ordered_type_config>(CONFIG_TOML);
+    Config out = parseConfig(toml);
+
 #ifndef AUI_TESTS_MODULE
     if (aNewFile) {
         save(toml);
@@ -622,19 +831,6 @@ static Config load(bool saveBack = false) {
         throw ConfigError("fresh config file created, please populate it");
     }
 #endif
-
-    Config out;
-#define X(cppType, cppName, cppDefaultValue, tomlPath)    \
-    {                                                     \
-        auto keys = AString(tomlPath).split('.');         \
-        toml::ordered_value* v = &toml;                   \
-        for (auto& k : keys) v = &v->at(k.toStdString()); \
-        out.cppName = toml::get<cppType>(*v);             \
-    }
-    CONFIG_MODEL
-#undef X
-
-    scanUnaccessedValues(toml.as_table());
 
     // save back: if an instance owner updates kuni kernel, new fields will be added here
     if (saveBack) {

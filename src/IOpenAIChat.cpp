@@ -71,6 +71,12 @@ void AJsonConv<IOpenAIChat::Session, void>::fromJson(AJson json, IOpenAIChat::Se
         if (in["tool_calls"].isArray()) {
             aui::from_json(in["tool_calls"], out.tool_calls);
         }
+        // without the role every message of a parsed session looks like an assistant's; whatever sorts the
+        // conversation by role (the diary injection skips system prompts) then works on a wrong picture
+        if (in["role"].isString()) {
+            out.role = aui::from_json<IOpenAIChat::Message::Role>(in["role"]);
+        }
+        out.tool_call_id = in["tool_call_id"].asStringOpt().valueOr("");
         out.reasoning = in["reasoning"].asStringOpt().valueOr("");
         out.reasoning_content  = in["reasoning_content"].asStringOpt().valueOr("");
         out.content  = in["content"].asStringOpt().valueOr("");

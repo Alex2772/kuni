@@ -38,7 +38,6 @@ OpenAITools::Tool tools::sendTelegramMessage(
     return {
         .name = "send_telegram_message",
         .description = "Sends a message to the \"{}\" chat. Requirements:\n"
-           "- before asking them a question, double-check yourself with #ask_query\n"
            "- you should send multiple small short messgaes. "
            "Example: (1) \"hi~\", (2) \"how are you?~\". 1-5 words."_format(chat->title_),
         .parameters =

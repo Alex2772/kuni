@@ -45,7 +45,7 @@ OpenAITools::Tool tools::removeAndBanChat(_<ITelegramClient> telegram, _<ChatDat
             "chat history is kept). If a chat is a group, leaves it.\n"
             "You should use this if:\n"
             "- you don't like this chat and person;\n"
-            "- participant(s) are consistently rude to you (use #ask beforehand before making a final decision);\n"
+            "- participant(s) are consistently rude to you (use #entry_search beforehand before making a final decision);\n"
             "- they are needy:\n"
             "  - asking to roleplay;\n"
             "  - asking to write a python program;\n"
