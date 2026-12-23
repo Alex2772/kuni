@@ -607,11 +607,52 @@ State readState(const APath& diaryDir) {
     }
 }
 
+namespace {
+
+/**
+ * @brief Serialize the lifecycle cache, using AJson's string writer for object keys too.
+ * @details AUI 68ccbe0 escapes quotes in object keys but leaves reverse solidus and control characters unescaped.
+ *          A spelling carrying such a character otherwise invalidates the entire scanned-entry cache.
+ */
+void writeStateJson(IOutputStream& out, const AJson& value) {
+    if (auto object = value.asObjectOpt()) {
+        out << '{';
+        bool first = true;
+        for (const auto& [key, child] : *object) {
+            if (!std::exchange(first, false)) {
+                out << ',';
+            }
+            out << AJson(key) << ':';
+            writeStateJson(out, child);
+        }
+        out << '}';
+        return;
+    }
+    if (auto array = value.asArrayOpt()) {
+        out << '[';
+        bool first = true;
+        for (const auto& child : *array) {
+            if (!std::exchange(first, false)) {
+                out << ',';
+            }
+            writeStateJson(out, child);
+        }
+        out << ']';
+        return;
+    }
+    out << value;
+}
+
+}   // namespace
+
 void saveState(const APath& diaryDir, const State& state) {
     const auto path = statePath(diaryDir);
     path.parent().makeDirs();
     const auto temp = AString(path) + ".tmp";
-    AFileOutputStream(temp) << AJson::toString(aui::to_json(state));
+    {
+        AFileOutputStream out(temp);
+        writeStateJson(out, aui::to_json(state));
+    }
     APath::move(temp, path);
 }
 

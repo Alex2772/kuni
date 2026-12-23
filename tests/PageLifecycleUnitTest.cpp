@@ -192,6 +192,27 @@ namingByBody(std::initializer_list<std::pair<AString, AString>> bodyMarkerToName
 
 // ---------------------------------------------------------------- page creation
 
+TEST(PageLifecycleUnit, StateRoundTripsEscapedMapKeys) {
+    const auto dir = makeLifecycleDiaryDir("page_lifecycle_escaped_keys");
+    const AString key = "path\\asset\"quoted\"\n";
+    page_lifecycle::State state;
+    state.names[key].spellings << key;
+    state.names[key].spellingCounts << 1;
+    state.pages[key].title = key;
+    state.entryFailures[key] = 2;
+
+    page_lifecycle::saveState(dir, state);
+    const auto serialized = AString::fromUtf8(AByteBuffer::fromStream(AFileInputStream(dir / ".kuni" / "pages_state.json")));
+    EXPECT_TRUE(serialized.contains(AJson::toString(AJson(key)) + ":"));
+    const auto loaded = page_lifecycle::readState(dir);
+    ASSERT_TRUE(loaded.names.contains(key));
+    EXPECT_EQ(loaded.names.at(key).spellings, AStringVector { key });
+    ASSERT_TRUE(loaded.pages.contains(key));
+    EXPECT_EQ(loaded.pages.at(key).title, key);
+    ASSERT_TRUE(loaded.entryFailures.contains(key));
+    EXPECT_EQ(loaded.entryFailures.at(key), 2);
+}
+
 TEST(PageLifecycleUnit, ThreeEntriesCreatePageFromTheBuilder) {
     MaintenanceJournalGuard guard("pages_lifecycle_create.jsonl");
     Fixture f("pages_lifecycle_create_diary");
