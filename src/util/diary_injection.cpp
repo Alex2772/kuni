@@ -727,8 +727,10 @@ AFuture<AString> DiaryInjection::build(IOpenAIChat::Session recentMessages, AStr
     NamedPages named;
     AVector<Pages::Page> pages;
     AOptional<AFuture<std::valarray<double>>> shortAliasVector;
-    const auto messageText = spokenText(tail.last().content);
-    if (config().diaryInjectionNames || config().diaryInjectionShortAliases || config().diaryInjectionSemanticPages) {
+    // A proxy client may continue an existing turn with a tool result. It is not a new conversation-partner message.
+    const auto messageText = tail.last().role == IOpenAIChat::Message::Role::USER ? spokenText(tail.last().content) : AString {};
+    if (!messageText.empty() &&
+        (config().diaryInjectionNames || config().diaryInjectionShortAliases || config().diaryInjectionSemanticPages)) {
         pages = mDiary.pages().list();
         named = namedPages(mDiary, pages, messageText);
         if (!named.shortAliases.empty() && config().diaryInjectionShortAliases) {

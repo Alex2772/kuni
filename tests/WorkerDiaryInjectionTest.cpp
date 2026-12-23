@@ -1581,6 +1581,22 @@ TEST_F(WorkerDiaryInjectionTest, SemanticPageInjectionFindsStrongMatchesOutsideW
     EXPECT_TRUE(cards.contains("<diary_page title=\"Workshop project\">"));
 }
 
+TEST_F(WorkerDiaryInjectionTest, PageInjectionSkipsToolContinuation) {
+    setKnobs(0, 0.8f, 0, 500);
+    setNameKnobs(true, 300);
+    setShortAliasKnobs(true, 10);
+    const_cast<Config&>(config()).diaryInjectionSemanticPages = true;
+    saveEntry(ID_A, "A note", {});
+    savePage("Workshop project", { "amp" }, "Building a small instrument.");
+    ASSERT_EQ(util::await_synchronously(mApp->diary().warmPageVectors()).embedded, 1u);
+
+    DiaryInjection injection({ .diary = mApp->diary(), .openAI = *mOpenAI });
+    auto session = sessionWith("How are you?");
+    session << IOpenAIChat::Message { .role = IOpenAIChat::Message::Role::TOOL, .content = "Workshop project amp" };
+    EXPECT_CALL(*mOpenAI, embedding(testing::_, testing::_)).Times(0);
+    EXPECT_EQ(util::await_synchronously(injection.build(session)), "");
+}
+
 // ---------------------------------------------------------------------------
 // The alias fires when the page ranks inside the top-k. The first turn only
 // warms the page vectors (the confirmation is skipped for a turn instead of
