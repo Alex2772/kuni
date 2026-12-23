@@ -685,15 +685,18 @@ void DiaryInjection::logGateRequestFailure(const AException& e) {
 AFuture<bool> DiaryInjection::isCurrentLifeQuestion(const std::valarray<double>& query) {
     const auto embedding = config().embedding;
     const auto matches = [&](const AVector<std::valarray<double>>& references) {
-        const auto ownLife =
-            std::max(util::cosine_similarity(query, references[0]), util::cosine_similarity(query, references[1]));
+        const auto ownLife = std::max(
+            { util::cosine_similarity(query, references[0]),
+              util::cosine_similarity(query, references[1]),
+              util::cosine_similarity(query, references[2]),
+              util::cosine_similarity(query, references[3]) });
         const auto otherPerson =
-            std::max(util::cosine_similarity(query, references[2]), util::cosine_similarity(query, references[3]));
+            std::max(util::cosine_similarity(query, references[4]), util::cosine_similarity(query, references[5]));
         return ownLife >= 0.60 && ownLife - otherPerson >= 0.03;
     };
     {
         std::unique_lock lock(mWarmupLock);
-        if (mLifeQuestionReferences.size() == 4 && mLifeQuestionReferences.front().size() == query.size() &&
+        if (mLifeQuestionReferences.size() == 6 && mLifeQuestionReferences.front().size() == query.size() &&
             mLifeQuestionModel == embedding.model && mLifeQuestionEndpoint == embedding.endpoint.baseUrl) {
             co_return matches(mLifeQuestionReferences);
         }
@@ -701,8 +704,14 @@ AFuture<bool> DiaryInjection::isCurrentLifeQuestion(const std::valarray<double>&
     // Ask about the character's own present life or activity, rather than a similar question about
     // someone else. The same embedding model ranks these examples and the incoming message.
     AVector<std::valarray<double>> references;
-    for (const auto& text :
-         AVector<AString> { "как дела?", "чем занимаешься сейчас?", "чем занимается твой друг?", "как дела у него?" }) {
+    for (
+        const auto& text : AVector<AString> {
+          "как дела?",
+          "чем занимаешься сейчас?",
+          "что нового?",
+          "как ты?",
+          "чем занимается твой друг?",
+          "как дела у него?" }) {
         auto reference = co_await mOpenAI.embedding({ .config = embedding }, text);
         if (reference.size() != query.size()) {
             co_return false;

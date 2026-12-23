@@ -1553,7 +1553,7 @@ TEST_F(WorkerDiaryInjectionTest, CurrentPageInjectionAnswersBroadQueriesButSkips
     ASSERT_EQ(util::await_synchronously(mApp->diary().warmPageVectors()).embedded, 1u);
 
     DiaryInjection injection({ .diary = mApp->diary(), .openAI = *mOpenAI });
-    EXPECT_CALL(*mOpenAI, embedding(testing::_, testing::_)).Times(12).WillRepeatedly([](auto, AString input) {
+    EXPECT_CALL(*mOpenAI, embedding(testing::_, testing::_)).Times(14).WillRepeatedly([](auto, AString input) {
         const auto unrelated =
             input.endsWith("unrelated topic") || input.endsWith("How is he?") || input == "чем занимается твой друг?" ||
             input == "как дела у него?";
