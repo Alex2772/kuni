@@ -842,6 +842,103 @@ TEST(PageLifecycleUnit, WithoutAListThePromptStillExplainsTheWriteModes) {
     EXPECT_TRUE(f.chatContexts[0].last().content.contains("Mode: full-overwrite is destructive"));
 }
 
+TEST(PageLifecycleUnit, PageFeedbackRepairsWrongIdWithAReadCard) {
+    Fixture f("pages_feedback_verified_diary");
+    f.diary.pages().save({ .title = "Орбита (9000001001)",
+                           .properties = { { .key = "ID", .value = "9000001001" } }, .note = "Existing memory." });
+    const auto target = f.diary.pages().list().first();
+    IOpenAIChat::Session context {
+        { .role = IOpenAIChat::Message::Role::ASSISTANT,
+          .tool_calls = { { .id = "read-page", .type = "function",
+                           .function = { .name = "diary_read", .arguments = "{}" } } } },
+        { .role = IOpenAIChat::Message::Role::TOOL, .content = page_tools::renderPageFull(f.diary, target),
+          .tool_call_id = "read-page" },
+        { .role = IOpenAIChat::Message::Role::USER,
+          .content = "<message sender=\"Орбита\" sender_id=\"9000001001\" chat_id=\"9000001001\">"
+                     "My workshop opens at nine. Please save that to my page.</message>" },
+        { .role = IOpenAIChat::Message::Role::USER,
+          .content = "Then a different chat opened. The current chat is Meridian, chat ID 9000002002." },
+    };
+    f.onChat = [&](const IOpenAIChat::Params&, const IOpenAIChat::Session& messages) -> AString {
+        if (f.requests == 1) {
+            return "Page: Орбита\nMode: append\nID: 9000002002\n\nThe workshop opens at nine.";
+        }
+        EXPECT_EQ(f.diary.pages().byId(9'000'001'001)->note, target.note);
+        EXPECT_EQ(page_drafts::pending(f.diary).size(), 1);
+        EXPECT_TRUE(messages.last().content.contains("page-id-mismatch"));
+        EXPECT_TRUE(messages.last().content.contains("9000002002"));
+        EXPECT_TRUE(messages.last().content.contains("verified_page"));
+        EXPECT_TRUE(messages.last().content.contains("9000001001"));
+        return R"([{"draft":"1","decision":"retry","id":"9000001001"}])";
+    };
+    util::await_synchronously(util::diarySaveEntries(f.diary, context, {}, { 9'000'001'001, 9'000'002'002 }));
+    EXPECT_EQ(f.requests, 2);
+    EXPECT_TRUE(f.diary.pages().byId(9'000'001'001)->note.contains("The workshop opens at nine."));
+    EXPECT_FALSE(f.diary.pages().byId(9'000'002'002));
+    EXPECT_TRUE(page_drafts::pending(f.diary).empty());
+}
+
+TEST(PageLifecycleUnit, PageFeedbackKeepsTheDraftWhenTheIdHasNoReadProof) {
+    Fixture f("pages_feedback_unverified_diary");
+    f.diary.pages().save({ .title = "Орбита (9000001001)",
+                           .properties = { { .key = "ID", .value = "9000001001" } }, .note = "Existing memory." });
+    const auto target = f.diary.pages().list().first();
+    const AString piece = "Page: Орбита\nMode: append\nID: 9000002002\n\nThe workshop opens at nine.";
+    IOpenAIChat::Session context {
+        { .role = IOpenAIChat::Message::Role::USER,
+          .content = "The open chat is Meridian, chat ID 9000002002. There is also a page for Orbita." },
+    };
+    f.onChat = [&](const IOpenAIChat::Params&, const IOpenAIChat::Session& messages) -> AString {
+        if (f.requests == 1) {
+            return piece;
+        }
+        EXPECT_TRUE(messages.last().content.contains("page-id-mismatch"));
+        EXPECT_FALSE(messages.last().content.contains("9000001001"));
+        return R"([{"draft":"1","decision":"retry","id":"9000001001"}])";
+    };
+    util::await_synchronously(util::diarySaveEntries(f.diary, context, {}, { 9'000'002'002 }));
+    EXPECT_EQ(f.requests, 2);
+    Diary reopened({ .diaryDir = f.diaryDir, .openAI = f.openAI });
+    EXPECT_EQ(reopened.pages().byId(9'000'001'001)->revision, target.revision);
+    EXPECT_FALSE(reopened.pages().byId(9'000'002'002));
+    EXPECT_TRUE(reopened.list().empty());
+    const auto pending = page_drafts::pending(reopened);
+    ASSERT_EQ(pending.size(), 1);
+    EXPECT_EQ(pending.first().text, piece);
+    EXPECT_EQ(pending.first().reason, "page-id-mismatch");
+}
+
+TEST(PageLifecycleUnit, TemporaryPageWriteFailureCanBeRetriedWithoutAChatRequest) {
+    Fixture f("pages_feedback_io_diary");
+    const auto target = f.diary.pages().directory() / "Clockwork.md";
+    target.makeDirs();
+    util::await_synchronously(util::diarySaveEntries(f.diary, "Page: Clockwork\n\nThe workshop opens at nine."));
+    const auto pending = page_drafts::pending(f.diary);
+    ASSERT_EQ(pending.size(), 1);
+    ASSERT_EQ(pending.first().reason, "write-failed");
+    target.removeFileRecursive();
+    Diary reopened({ .diaryDir = f.diaryDir, .openAI = f.openAI });
+    page_drafts::retryWrites(reopened);
+    EXPECT_TRUE(page_drafts::pending(reopened).empty());
+    ASSERT_EQ(reopened.pages().list().size(), 1);
+    EXPECT_EQ(reopened.pages().list().first().note, "The workshop opens at nine.");
+    EXPECT_EQ(f.requests, 0);
+}
+
+TEST(PageLifecycleUnit, PageFeedbackDistinguishesStorageFailureFromDamagedContext) {
+    Fixture f("pages_feedback_storage_diary");
+    const auto hidden = f.diaryDir / ".kuni";
+    hidden.makeDirs();
+    AFileOutputStream(hidden / "page_drafts") << AString("Block creation of the draft directory.");
+    try {
+        util::await_synchronously(util::diarySaveEntries(f.diary, "Page: Clockwork\n\nThe workshop opens at nine."));
+        FAIL() << "The dump must fail when the draft cannot be retained.";
+    } catch (const AException& e) {
+        EXPECT_FALSE(e.getMessage().lowercase().contains("json"));
+    }
+    EXPECT_TRUE(f.diary.pages().list().empty());
+}
+
 TEST(PageLifecycleUnit, DiarySaveSeedAsksForSeeAlso) {
     // the <pages> rule: a page she writes in a dump ends with `## See also` citing what it was drawn from.
     // Pinned against the seed, not the runtime file: prompts are data, and a runtime file may have diverged on

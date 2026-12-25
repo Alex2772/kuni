@@ -951,6 +951,21 @@ the entire desired body after a blank line. The owner handles full overwrites of
 Use Update: to replace a single assertion.
 
 For a genuinely new page use Mode: create and give it a title, body and any initial properties.)");
+        reg(prompts.pageFeedback, "page_feedback", R"(---
+Feedback for rejected pages, followed by the kernel's JSON report. The reply is parsed as a JSON array.
+---
+
+The diary kernel rejected the Page drafts below. They have been saved as pending, outside the diary search.
+An ID from a chat or message identifies its source. Copying that ID onto a page about a different subject is an error.
+For each draft, check the original conversation and decide if the exact proposed text belongs to its verified_page.
+Use retry only if verified_page is present AND the conversation supports this text for that specific page identity.
+Copy the verified page ID exactly. With no verified page, a different subject, or ambiguous evidence, use defer.
+Do not guess an ID or move facts to the person whose chat happened to be open. The kernel applies the original draft text.
+Reply with only a JSON array. Include a short diagnosis identifying where the submitted ID came from, if the
+conversation shows it. Example:
+[{"draft":"1","decision":"retry","id":"123","diagnosis":"I used the ID of the other chat."},
+ {"draft":"2","decision":"defer","diagnosis":"The target ID is unverified."}]
+)");
         reg(prompts.memoryUpdates, "memory_updates", R"(---
 Optional memory updates in the diary dump. The channel verifies the quoted message and its author.
 ---

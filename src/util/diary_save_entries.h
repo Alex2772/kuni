@@ -9,7 +9,7 @@
 #include <prompts.h>
 #include "tools/page_common.h"
 #include "util/diary_piece.h"
-#include "util/page_edits.h"
+#include "util/page_drafts.h"
 #include "util/visible_text.h"
 
 namespace util {
@@ -102,21 +102,7 @@ inline UsersLine extractUsersLine(AStringView piece, const ASet<std::int64_t>& c
  *       `page.written` (the entry links of a page note are what the diary tools follow from a page).
  */
 inline int countEntryLinks(Diary& diary, AStringView note) {
-    int count = 0;
-    const auto bytes = note.bytes();
-    for (auto pos = bytes.find("[["); pos != std::string_view::npos; pos = bytes.find("[[", pos + 2)) {
-        const auto end = bytes.find("]]", pos + 2);
-        if (end == std::string_view::npos) {
-            break;
-        }
-        auto target = bytes.substr(pos + 2, end - pos - 2);
-        target = util::trimAscii(target.substr(0, target.find('|')));
-        if (diary.entryByNoteName(target)) {
-            ++count;
-        }
-        pos = end;
-    }
-    return count;
+    return static_cast<int>(page_drafts::entryLinks(diary, note).size());
 }
 
 // Alex2772 (14 Dec 2026): the tail is owned by the frame, not borrowed. A coroutine's reference parameter is not
@@ -125,8 +111,15 @@ inline int countEntryLinks(Diary& diary, AStringView note) {
 // first co_await (the pages.list_acted journal line). With ready mocks the coroutine never suspends before the
 // read, and GCC's frame layout happened to keep the dead temporary intact, so the garbage read stayed invisible
 // until AddressSanitizer on a Clang 22 build reported it.
-inline AFuture<AVector<Diary::EntryEx>>
-diarySaveEntries(Diary& diary, AString llmSummartization, ASet<std::int64_t> contextIds,
+struct SavedDiaryDump {
+    AVector<Diary::EntryEx> entries;
+    AVector<page_drafts::Draft> rejectedPages;
+    ASet<AString> updatedPageFiles;
+    ASet<std::int64_t> updatedPageIds;
+};
+
+inline AFuture<SavedDiaryDump>
+saveDiaryDump(Diary& diary, AString llmSummartization, ASet<std::int64_t> contextIds,
                  page_lifecycle::DumpTail tail = {}, memory_update::SourceChannel updateSource = {},
                  ASet<AString> pageRevisionsRead = {}) {
     auto id = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
@@ -154,6 +147,7 @@ diarySaveEntries(Diary& diary, AString llmSummartization, ASet<std::int64_t> con
     }
     split << dump.substr(begin);
     AVector<Diary::EntryEx> result;
+    AVector<page_drafts::Draft> rejectedPages;
     AVector<memory_update::Update> savedCorrections;
     ASet<AString> correctedPageFiles;
     ASet<std::int64_t> correctedPageIds;
@@ -245,29 +239,26 @@ diarySaveEntries(Diary& diary, AString llmSummartization, ASet<std::int64_t> con
         // not in the prompt — the same rules for entries and pages (see page_tools::normalizeLinks)
         // Page drafts are handled here. Even a rejected draft must stay out of the raw diary.
         if (Pages::isPagePiece(sanitized.text)) {
-            auto page = Pages::fromPiece(page_tools::normalizeLinks(diary, sanitized.text));
-            if (!page) {
+            auto page = Pages::fromPiece(sanitized.text);
+            // A correction and a page draft may be emitted together in either order. The verified entry
+            // owns this change; an unverified rewrite from the same dump would bypass the source check.
+            if (page && ((page->id() && correctedPageIds.contains(*page->id())) ||
+                         correctedPageFiles.contains(Diary::sanitizeFileName(page->title)))) {
                 ++piecesRejected;
+                rejectedPages << page_drafts::stage(diary, std::move(sanitized.text), pageRevisionsRead,
+                                                    "verified-update-in-same-dump");
                 continue;
             }
-            // The verified entry owns this change when a correction and a draft share the dump.
-            if ((page->id() && correctedPageIds.contains(*page->id())) ||
-                correctedPageFiles.contains(Diary::sanitizeFileName(page->title))) {
-                ++piecesRejected;
-                continue;
-            }
-            const auto title = page->title;
-            page_edits::Result edit;
-            try {
-                edit = page_edits::apply(diary, std::move(*page), pageRevisionsRead);
-            } catch (const AException& e) {
-                ALogger::warn("diarySaveEntries") << "Page write failed: " << e.getMessage();
-                edit.reason = "write-failed";
-            }
+            const auto title = page ? page->title : AString();
+            auto draft = page_drafts::stage(diary, std::move(sanitized.text), pageRevisionsRead);
+            auto attempted = page_drafts::attempt(diary, std::move(draft));
+            auto& edit = attempted.result;
             if (!edit.reason.empty()) {
                 ++piecesRejected;
+                rejectedPages << std::move(attempted.draft);
                 maintenance_log::log(session, "page.write_rejected",
-                    { .reason = std::move(edit.reason), .title = title, .mode = std::move(edit.mode) });
+                    { .id = page ? page->property("id") : AOptional<AString>(),
+                      .reason = std::move(edit.reason), .title = title, .mode = std::move(edit.mode) });
                 continue;
             }
             if (!edit.changed) {
@@ -348,7 +339,19 @@ diarySaveEntries(Diary& diary, AString llmSummartization, ASet<std::int64_t> con
         maintenance_log::log(session, "pages.list_acted",
                              { .writtenTitles = std::move(written), .notWrittenTitles = std::move(notWritten) });
     }
-    co_return result;
+    co_return SavedDiaryDump { .entries = std::move(result), .rejectedPages = std::move(rejectedPages),
+                              .updatedPageFiles = std::move(correctedPageFiles),
+                              .updatedPageIds = std::move(correctedPageIds) };
+}
+
+inline AFuture<AVector<Diary::EntryEx>>
+diarySaveEntries(Diary& diary, AString summary, ASet<std::int64_t> contextIds,
+                 page_lifecycle::DumpTail tail = {}, memory_update::SourceChannel updateSource = {},
+                 ASet<AString> revisions = {}) {
+    page_drafts::retryWrites(diary);
+    auto dump = co_await saveDiaryDump(diary, std::move(summary), std::move(contextIds), std::move(tail),
+                                      std::move(updateSource), std::move(revisions));
+    co_return std::move(dump.entries);
 }
 
 /**
@@ -382,6 +385,7 @@ inline AFuture<AVector<Diary::EntryEx>> diarySaveEntries(
     ASet<std::int64_t> contextIds,
     page_lifecycle::DumpTail tail = {},
     memory_update::SourceChannel updateSource = {}) {
+    page_drafts::retryWrites(diary);
     AString prompt = prompts().diarySave;
     if (!tail.prompt.empty()) {
         prompt += "\n\n" + tail.prompt;
@@ -406,8 +410,29 @@ naxyi:
         };
         goto naxyi;
     }
-    co_return co_await diarySaveEntries(diary, botAnswer.choices.at(0).message.content, std::move(contextIds),
-                                        std::move(tail), std::move(updateSource), std::move(pageRevisionsRead));
+    auto dump = co_await saveDiaryDump(diary, botAnswer.choices.at(0).message.content, std::move(contextIds),
+                                      std::move(tail), std::move(updateSource), pageRevisionsRead);
+    auto repairs = page_drafts::repairs(diary, dump.rejectedPages, pageRevisionsRead);
+    for (auto& repair : repairs) {
+        if (repair.target && (dump.updatedPageIds.contains(*repair.target->id()) ||
+                              dump.updatedPageFiles.contains(repair.target->fileName))) {
+            repair.target.reset();
+        }
+    }
+    if (!repairs.empty()) {
+        context << botAnswer.choices.at(0).message;
+        context << IOpenAIChat::Message { .role = IOpenAIChat::Message::Role::USER,
+                                         .content = page_drafts::feedbackPrompt(repairs) };
+        try {
+            const auto reply = co_await diary.openAI()->chat(chatParams, context);
+            if (!reply.choices.empty()) {
+                page_drafts::applyDecisions(diary, repairs, reply.choices.front().message.content);
+            }
+        } catch (const AException& e) {
+            ALogger::warn("PageDrafts") << "Could not complete page feedback: " << e.getMessage();
+        }
+    }
+    co_return std::move(dump.entries);
 }
 
 /**

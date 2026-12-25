@@ -206,7 +206,11 @@ together with `--force` do hand-made and hand-edited ones among them get rebuilt
 Names with one or two entries are not pages, and a page with ten or more linked entries newer than its file has
 grown: both are listed in the tail of the next dump (`prompts/page_lists_append.md`). Existing pages use
 `Mode: append` for new material. A destructive `Mode: full-overwrite` requires a full read of the current
-revision and an unchanged harness-owned page. Both edits preserve frontmatter. A name belongs to one page: a
+revision and an unchanged harness-owned page. Both edits preserve frontmatter. Page drafts wait in
+`data/diary/.kuni/page_drafts/` until the kernel confirms the write. A rejected draft stays outside diary search.
+The model gets one round of feedback before the dump ends. To repair an append with the wrong ID, it must approve
+the exact ID from a full read of the target's current page. The kernel retries transient write failures on the
+next dump. A name belongs to one page: a
 new page with an alias that folds onto
 another page's title, or onto an alias another page already carries, loses that alias — the first page to claim a
 name keeps it — and the dropped names are journaled (`dropped_aliases` on `page.written`). The whole of it is

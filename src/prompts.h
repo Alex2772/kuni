@@ -14,6 +14,7 @@ struct Prompts {
     AString antiRepeatPrompt;
     AString diarySave;
     AString pageWrites;
+    AString pageFeedback;
     AString memoryUpdates;
     AString telegramUpdateSource;
     AString entityExtract;
