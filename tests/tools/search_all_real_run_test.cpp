@@ -14,7 +14,9 @@
 #include "AUI/Thread/AAsyncHolder.h"
 #include "AUI/Thread/AEventLoop.h"
 #include "util/await_synchronously.h"
+#include "util/diary_injection.h"
 
+#include <AUI/IO/AFileInputStream.h>
 #include <AUI/IO/AFileOutputStream.h>
 
 #include <chrono>
@@ -239,4 +241,32 @@ TEST(SearchAllRealRun, OnTheRuntimeVault) {
               << grep2.toStdString() << "\n"
               << std::endl;
     EXPECT_TRUE(grep2.contains("notes_matched=")) << "result = " << grep2;
+}
+
+TEST(SearchAllRealRun, RecallExperimentBaseline) {
+    const auto* vault = std::getenv("KUNI_RECALL_SNAPSHOT");
+    const auto* input = std::getenv("KUNI_RECALL_MESSAGES");
+    if (!vault || !input) {
+        GTEST_SKIP() << "Set KUNI_RECALL_SNAPSHOT and KUNI_RECALL_MESSAGES to use the copied vault";
+    }
+    const auto read = [](const APath& path) {
+        return AString::fromUtf8(AByteBuffer::fromStream(AFileInputStream(path)));
+    };
+    const auto messages = AJson::fromString(read(input));
+    const auto workingMemoryPath = APath("working_memory.md");
+    AString system;
+    if (workingMemoryPath.isRegularFileExists()) {
+        system = "<things_to_remember>\n" + read(workingMemoryPath) + "\n</things_to_remember>";
+    }
+
+    auto openAI = _new<OpenAIChatImpl>();
+    Diary diary({ .diaryDir = APath(vault), .openAI = openAI });
+    AJson::Array result;
+    for (const auto& text : messages.asArray()) {
+        DiaryInjection injection({ .diary = diary, .openAI = *openAI });
+        IOpenAIChat::Session session { { .role = IOpenAIChat::Message::Role::USER, .content = text.asString() } };
+        const auto cards = util::await_synchronously(injection.build(session, system));
+        result << AJson(AJson::Object { { "message", text }, { "cards", cards } });
+    }
+    AFileOutputStream("native_cards.json") << AJson::toString(result);
 }
