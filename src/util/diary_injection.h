@@ -7,6 +7,7 @@
 #include "Diary.h"
 #include "IOpenAIChat.h"
 #include "util/page_injection.h"
+#include "util/reasoning_recall.h"
 
 /**
  * @brief Mandatory compact diary injection ("what she suddenly remembers").
@@ -133,6 +134,10 @@ public:
      */
     AFuture<AString> build(IOpenAIChat::Session recentMessages, AString systemPrompt = {},
                           AVector<page_injection::RecallMessage> recallHistory = {});
+
+    _<ReasoningRecall> startReasoningRecall(_<IOpenAIChat> openAI, const IOpenAIChat::Session& recentMessages);
+    AString reasoningCard(const ReasoningRecall::Match& match, const IOpenAIChat::Session& recentMessages);
+    void rememberReasoningPage(AStringView fileName);
 
 private:
     /**

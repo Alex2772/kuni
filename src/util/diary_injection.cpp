@@ -579,19 +579,6 @@ AFuture<AOptional<RecentEvidence>> recentPageEvidence(
 }
 
 /**
- * @brief The reasoning text of an assistant message.
- * @details
- * The response parser fills either spelling depending on the provider: deepseek sends
- * reasoning_content (see the comment in IOpenAIChat.h), OpenRouter-style providers send reasoning.
- */
-AString reasoningTextOf(const IOpenAIChat::Message& message) {
-    if (!message.reasoning_content.empty()) {
-        return AString(message.reasoning_content);
-    }
-    return AString(message.reasoning);
-}
-
-/**
  * @brief The reasoning text of the previous turn: the FIRST assistant message with a non-empty
  *       reasoning standing strictly between the previous user message and the incoming one; empty when
  *       there is none.
@@ -622,8 +609,8 @@ AString previousTurnReasoning(const IOpenAIChat::Session& session) {
         if (message.role != IOpenAIChat::Message::Role::ASSISTANT) {
             continue;
         }
-        if (auto reasoning = reasoningTextOf(message); !reasoning.empty()) {
-            return reasoning;
+        if (auto reasoning = ReasoningRecall::textOf(message); !reasoning.empty()) {
+            return AString(reasoning);
         }
     }
     return {};
@@ -945,6 +932,7 @@ bool pageCardAllowed(
     const IOpenAIChat::Session& recentMessages,
     const ADeque<AString>& onCooldown) {
     if (incoming.contains("<page title=\"{}\""_format(page.title)) ||
+        incoming.contains("<diary_page title=\"{}\""_format(page.title)) ||
         context_dedup::pageShown(recentMessages, page.title)) {
         // Alex2772 (22 Dec 2026): the chat-open injection has already put this page into the message as a
         // <page> block (the block is written unescaped, see page_injection::injectPages): a card of the same
@@ -1720,4 +1708,65 @@ AFuture<AString> DiaryInjection::build(IOpenAIChat::Session recentMessages, AStr
             pageCardCount, confirmedNameCardCount, reasoningCardCount, messageCardCount, cards.length(), globalPageRecallCount, currentPageRecallCount, questionEvidenceCount);
     mLogger.info(LOG_TAG) << logLine;
     co_return cards;
+}
+
+_<ReasoningRecall> DiaryInjection::startReasoningRecall(_<IOpenAIChat> openAI,
+                                                      const IOpenAIChat::Session& recentMessages) {
+    if (!config().diaryInjectionSemanticPages || !config().diaryInjectionStreamingReasoning ||
+        config().diaryInjectionNameChars == 0 || recentMessages.empty()) {
+        return {};
+    }
+
+    const auto opened = context_dedup::openedNotes(recentMessages);
+    ADeque<AString> cooldown;
+    {
+        std::unique_lock lock(mCooldownLock);
+        cooldown = mRecentlyInjected;
+    }
+    AVector<ReasoningRecall::Page> pages;
+    const auto& vault = mDiary.pages();
+    for (const auto& page : vault.list()) {
+        if (!pageCardAllowed(page, recentMessages.last().content, opened, recentMessages, cooldown)) {
+            continue;
+        }
+        if (auto vector = mDiary.pageVector(page, 0)) {
+            pages << ReasoningRecall::Page {
+                .fileName = page.fileName,
+                .title = page.title,
+                .aliases = page.aliases,
+                .text = page.note,
+                .excerpt = entry_tools::excerpt(vault.noteForModel(page), config().diaryInjectionNameChars),
+                .vector = std::move(*vector),
+            };
+        }
+    }
+    if (pages.empty()) {
+        return {};
+    }
+    return _new<ReasoningRecall>(std::move(openAI), std::move(pages));
+}
+
+AString DiaryInjection::reasoningCard(const ReasoningRecall::Match& match,
+                                     const IOpenAIChat::Session& recentMessages) {
+    const auto& vault = mDiary.pages();
+    const auto pages = vault.list();
+    const auto page = std::ranges::find(pages, match.fileName, &Pages::Page::fileName);
+    if (page == pages.end() || recentMessages.empty() ||
+        entry_tools::excerpt(vault.noteForModel(*page), config().diaryInjectionNameChars) != match.excerpt) {
+        return {};
+    }
+    std::unique_lock lock(mCooldownLock);
+    if (!pageCardAllowed(*page, recentMessages.last().content, context_dedup::openedNotes(recentMessages),
+                         recentMessages, mRecentlyInjected)) {
+        return {};
+    }
+    return pageCard(vault, *page, config().diaryInjectionNameChars);
+}
+
+void DiaryInjection::rememberReasoningPage(AStringView fileName) {
+    std::unique_lock lock(mCooldownLock);
+    mRecentlyInjected << "page/{}"_format(fileName);
+    while (mRecentlyInjected.size() > config().diaryInjectionCooldown) {
+        mRecentlyInjected.pop_front();
+    }
 }

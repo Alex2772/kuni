@@ -18,6 +18,9 @@ struct Prompts {
     AString memoryUpdates;
     AString telegramUpdateSource;
     AString entityExtract;
+    AString reasoningRecallPage;
+    AString reasoningRecallNeed;
+    AString reasoningRecallEvidence;
     AString pageLists;
 
 #ifdef AUI_TESTS_MODULE

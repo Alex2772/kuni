@@ -338,6 +338,12 @@ static const std::unordered_map<AStringView, AStringView> CONFIG_COMMENTS = {
       "question word matches the entry and its embedding passes diary_injection_min_relatedness.",
     },
     {
+      "misc.diary_injection_streaming_reasoning",
+      "Search for diary pages in short windows of the current streamed reasoning. Rare words help shortlist "
+      "pages and general.llm_diary verifies evidence. A verified card can trigger one more request before "
+      "the worker executes any tools. The search shares the semantic page switch and cooldown.",
+    },
+    {
       "misc.page_injection_max_chars",
       "Budget (in characters) for the pages injected when a chat is opened: the page of the chat itself, the pages\n"
       "of up to 3 distinct senders (in groups), and pages matched by name. Each note is truncated to the remaining\n"

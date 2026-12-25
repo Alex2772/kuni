@@ -116,6 +116,15 @@ AFuture<IOpenAIChat::Response> IOpenAIChat::chat(Params params, IOpenAIChat::Ses
     co_return *streaming->response;
 }
 
+AFuture<AVector<std::valarray<double>>> IOpenAIChat::embeddings(Params params, AVector<AString> inputs) {
+    AVector<std::valarray<double>> vectors;
+    vectors.reserve(inputs.size());
+    for (auto& input : inputs) {
+        vectors << co_await embedding(params, std::move(input));
+    }
+    co_return vectors;
+}
+
 void AJsonConv<IOpenAIChat::Response::Usage, void>::fromJson(const AJson& v, IOpenAIChat::Response::Usage& dst) {
     aui::zero(dst);
     if (!v.isObject()) {

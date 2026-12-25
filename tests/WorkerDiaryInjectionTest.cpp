@@ -451,6 +451,100 @@ TEST_F(WorkerDiaryInjectionTest, CardsSurviveToolRounds) {
     EXPECT_TRUE(mCaptured[1].session.first().content.startsWith("<diary_entry id="));
 }
 
+TEST_F(WorkerDiaryInjectionTest, StreamingReasoningReplaysBeforeDispatchingActions) {
+    setKnobs(0, 0.8f, 20, 500);
+    setNameKnobs(false, 300);
+    setShortAliasKnobs(false, 10);
+    auto& cfg = const_cast<Config&>(config());
+    const auto oldStreamingRecall = std::exchange(cfg.diaryInjectionStreamingReasoning, true);
+    AUI_DEFER { cfg.diaryInjectionStreamingReasoning = oldStreamingRecall; };
+    cfg.diaryInjectionSemanticPages = true;
+    const AString notification = "Oh, really";
+    const AString fact = "Morgan and I released the puzzle game together.";
+    const AString thought = "Morgan just said he made a game. It was about me.";
+    savePage("Workshop journal", {}, fact);
+    embedByInput({ { "Workshop journal\n" + fact, queryVector() },
+                   { "Morgan just said he made a game", queryVector() },
+                   { "said he made a game. It was", queryVector() } });
+    ASSERT_EQ(util::await_synchronously(mApp->diary().warmPageVectors()).embedded, 1u);
+
+    int verifierCalls = 0;
+    int discardedActions = 0;
+    int sentActions = 0;
+    ON_CALL(*mOpenAI, chatStreaming(testing::_, testing::_))
+        .WillByDefault([&](IOpenAIChat::Params params, IOpenAIChat::Session session) {
+            if (params.responseFormat) {
+                if (++verifierCalls == 1) {
+                    EXPECT_TRUE(session.back().content.contains("Workshop journal"));
+                    return makeTextResponse(AJson::toString(AJson::Object {
+                        { "page", "Workshop journal" }, { "quote", fact },
+                    }));
+                }
+                if (verifierCalls == 2) {
+                    return makeTextResponse(R"({"lookup":false,"cue":""})");
+                }
+                return makeTextResponse(R"({"match":true,"reason_span":"Morgan just said he made a game."})");
+            }
+            mCaptured << CapturedRequest { .session = std::move(session) };
+            if (mCaptured.size() == 1) {
+                auto stream = makeToolCallResponse("draft_action", "{}");
+                auto finalResponse = *stream->response;
+                stream->response = {};
+                auto completed = ManualFuture<>::create();
+                stream->completed = completed.future;
+                AThread::current()->enqueue([&, stream, completed = std::move(completed),
+                                             finalResponse = std::move(finalResponse)]() mutable {
+                    finalResponse.choices.front().message.reasoning_content = "Morgan just said he made a ga";
+                    stream->response = finalResponse;
+                    EXPECT_EQ(embeddedCount("Morgan just said he made a ga"), 0);
+                    finalResponse.choices.front().message.reasoning_content = "Morgan just said he made a game. ";
+                    stream->response = finalResponse;
+                    EXPECT_EQ(embeddedCount("Morgan just said he made a game"), 1);
+                    EXPECT_FALSE(stream->completed.hasResult());
+                    finalResponse.choices.front().message.reasoning_content = thought;
+                    stream->response = std::move(finalResponse);
+                    completed.resolve();
+                });
+                return stream;
+            }
+            if (mCaptured.size() == 2) {
+                return makeToolCallResponse("final_action", "{}");
+            }
+            return makeWaitToolCallResponse();
+        });
+
+    NotificationManager::Notification incoming { .message = notification };
+    incoming.actions.insert({ .name = "draft_action", .description = "Draft",
+      .handler = [&](OpenAITools::Ctx) -> AFuture<AString> {
+          ++discardedActions;
+          co_return "draft";
+      } });
+    incoming.actions.insert({ .name = "final_action", .description = "Final",
+      .handler = [&](OpenAITools::Ctx) -> AFuture<AString> {
+          ++sentActions;
+          co_return "sent";
+      } });
+    processNotification(std::move(incoming));
+
+    EXPECT_EQ(discardedActions, 0);
+    EXPECT_EQ(sentActions, 1);
+    EXPECT_EQ(verifierCalls, 3);
+    ASSERT_EQ(mCaptured.size(), 3u);
+    ASSERT_EQ(capturedSession(0).size(), capturedSession(1).size());
+    EXPECT_EQ(capturedSession(0).sessionId, capturedSession(1).sessionId);
+    EXPECT_TRUE(capturedSession(0).last().content.startsWith(notification));
+    EXPECT_TRUE(capturedSession(1).last().content.startsWith("<diary_page title=\"Workshop journal\">"));
+    EXPECT_TRUE(capturedSession(1).last().content.endsWith(capturedSession(0).last().content));
+    ASSERT_EQ(capturedSession(2).size(), 3u);
+    EXPECT_EQ(capturedSession(2).first().content, capturedSession(1).first().content);
+
+    processNotification(AString("Good night"));
+    ASSERT_EQ(mCaptured.size(), 4u);
+    EXPECT_TRUE(capturedSession(3).first().content.startsWith(notification));
+    EXPECT_FALSE(capturedSession(3).first().content.contains("<diary_page"));
+    EXPECT_EQ(verifierCalls, 3);
+}
+
 // ---------------------------------------------------------------------------
 // A dump never sees the cards: neither the diary-save request nor the working
 // memory request.

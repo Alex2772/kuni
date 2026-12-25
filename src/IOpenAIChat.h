@@ -30,6 +30,7 @@ struct IOpenAIChat {
         AOptional<AString> reasoningEffort = ::config().llmReasoningEffort;
         AOptional<float> temperature = ::config().llmTemperature;
         AJson tools = AJson::Array{};
+        AOptional<AJson> responseFormat;
     };
 
     static constexpr auto EMBEDDING_TAG = "kuni_embedding";
@@ -137,6 +138,7 @@ struct IOpenAIChat {
     AFuture<Response> chat(Params params, IOpenAIChat::Session messages);
     virtual _<StreamingResponse> chatStreaming(Params params, IOpenAIChat::Session messages) = 0;
     virtual AFuture<std::valarray<double>> embedding(Params params, AString input) = 0;
+    virtual AFuture<AVector<std::valarray<double>>> embeddings(Params params, AVector<AString> inputs);
 
     
     struct AudioTranscription {

@@ -29,6 +29,7 @@
   X(bool, diaryInjectionNames, true, "misc.diary_injection_names") \
   X(size_t, diaryInjectionNameChars, 300, "misc.diary_injection_name_chars") \
   X(bool, diaryInjectionReasoning, false, "misc.diary_injection_reasoning") \
+  X(bool, diaryInjectionStreamingReasoning, true, "misc.diary_injection_streaming_reasoning") \
   X(float, diaryInjectionReasoningMinRelatedness, 0.75f, "misc.diary_injection_reasoning_min_relatedness") \
   X(size_t, diaryInjectionMaxAgeDays, 0, "misc.diary_injection_max_age_days") \
   X(bool, diaryInjectionShortAliases, true, "misc.diary_injection_short_aliases") \
