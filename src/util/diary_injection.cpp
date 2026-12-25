@@ -271,6 +271,55 @@ bool sharesTopicWord(const Pages::Page& page, AStringView message) {
     return matches > 0 && matches * 5 >= topics;
 }
 
+ASet<AString> recallTopicWords(AStringView text) {
+    auto words = util::tokenize(util::foldCase(text));
+    std::erase_if(words, [](const AString& word) {
+        return entry_tools::codepointLength(word) < 4 || util::STOP_WORDS.contains(word);
+    });
+    return words;
+}
+
+struct AuthorTopic {
+    std::int64_t author;
+    AStringView text;
+    bool fromEarlierMessage = false;
+};
+
+AOptional<AuthorTopic> authorTopic(const AVector<page_injection::RecallMessage>& history) {
+    const auto latest = std::find_if(history.rbegin(), history.rend(), [](const auto& message) {
+        return message.unread && !message.fromCharacter;
+    });
+    if (latest == history.rend() || latest->senderId == 0 || latest->text.empty()) {
+        return {};
+    }
+    if (recallTopicWords(latest->text).size() >= 2) {
+        return AuthorTopic { .author = latest->senderId, .text = latest->text };
+    }
+
+    // A short answer addressed to the character can borrow the topic from her preceding question.
+    const auto question = std::next(latest);
+    const auto words = util::tokenize(util::foldCase(latest->text));
+    if (question == history.rend() || !question->fromCharacter || !question->text.contains('?') ||
+        !(words.contains("тебя") || words.contains("тебе") || words.contains("you"))) {
+        return {};
+    }
+    const auto questionWords = recallTopicWords(question->text);
+    if (questionWords.size() < 2) {
+        return {};
+    }
+    const auto earlier = std::find_if(std::next(question), history.rend(), [&](const auto& message) {
+        if (message.senderId != latest->senderId || message.fromCharacter) {
+            return false;
+        }
+        const auto candidateWords = recallTopicWords(message.text);
+        return ranges::count_if(questionWords, [&](const auto& word) { return candidateWords.contains(word); }) >= 2;
+    });
+    if (earlier == history.rend()) {
+        return {};
+    }
+    return AuthorTopic { .author = latest->senderId, .text = earlier->text, .fromEarlierMessage = true };
+}
+
 AStringView workingMemory(AStringView prompt) {
     constexpr std::string_view OPEN = "<things_to_remember>";
     constexpr std::string_view CLOSE = "</things_to_remember>";
@@ -963,6 +1012,69 @@ PageCards buildPageCards(
 using page_tools::RankedPage;
 using page_tools::rankAllPages;
 
+struct AuthorPageRecall {
+    RankedPage result;
+    std::valarray<double> query;
+};
+
+AFuture<AOptional<AuthorPageRecall>> authorPageRecall(
+    Diary& diary, IOpenAIChat& openAI, const AVector<Pages::Page>& pages,
+    const AVector<RankedPage>& ranking, AuthorTopic topic) {
+    constexpr double MIN_UNSCOPED_COSINE = 0.40;
+    constexpr double MIN_AUTHOR_COSINE = 0.55;
+    constexpr double MIN_LEAD = 0.015;
+    const auto sameId = [&](const Pages::Page& page) { return page.id() == topic.author; };
+    const auto author = ranges::find_if(pages, sameId);
+    if (author == pages.end() || std::find_if(std::next(author), pages.end(), sameId) != pages.end()) {
+        co_return std::nullopt;
+    }
+    // The numeric identity selects the author page. Only its explicit backlinks can supply a candidate.
+    const auto authorName = Diary::foldedNoteName(author->title);
+    const auto authorFile = Diary::foldedNoteName(author->fileName);
+    AVector<RankedPage> eligible;
+    for (const auto& ranked : ranking) {
+        if (!topic.fromEarlierMessage && ranked.cosine < MIN_UNSCOPED_COSINE) {
+            break;
+        }
+        if (ranked.page == &*author || !sharesTopicWord(*ranked.page, topic.text)) {
+            continue;
+        }
+        const auto links = Diary::foldedLinkTargets(ranked.page->note);
+        if (links.contains(authorName) || links.contains(authorFile)) {
+            eligible << ranked;
+        }
+    }
+    if (eligible.empty()) {
+        co_return std::nullopt;
+    }
+
+    auto query = co_await openAI.embedding({ .config = config().embedding },
+        "Instruct: Retrieve the existing diary page describing this work by the named author.\n"
+        "Query: {}: {}"_format(author->title, AString(topic.text)));
+    if (query.size() == 0) {
+        co_return std::nullopt;
+    }
+    AOptional<RankedPage> best;
+    double runnerUp = 0;
+    for (auto candidate : eligible) {
+        const auto vector = diary.pageVector(*candidate.page, query.size());
+        if (!vector) {
+            continue;
+        }
+        candidate.cosine = util::cosine_similarity(query, *vector);
+        if (!best || candidate.cosine > best->cosine) {
+            runnerUp = best ? std::max(runnerUp, best->cosine) : runnerUp;
+            best = candidate;
+        } else {
+            runnerUp = std::max(runnerUp, candidate.cosine);
+        }
+    }
+    if (!best || best->cosine < MIN_AUTHOR_COSINE || best->cosine - runnerUp < MIN_LEAD) {
+        co_return std::nullopt;
+    }
+    co_return AuthorPageRecall { .result = *best, .query = std::move(query) };
+}
+
 /** A topical page supported by multiple recent matching entries, for questions whose conversational wording
  * weakens the message-vs-page embedding. */
 AFuture<AOptional<RankedPage>> recentTopicPage(Diary& diary, const AVector<RankedPage>& rawRanking,
@@ -1165,7 +1277,8 @@ AFuture<bool> DiaryInjection::isCurrentLifeQuestion(const std::valarray<double>&
     co_return matched;
 }
 
-AFuture<AString> DiaryInjection::build(IOpenAIChat::Session recentMessages, AString systemPrompt) {
+AFuture<AString> DiaryInjection::build(IOpenAIChat::Session recentMessages, AString systemPrompt,
+                                      AVector<page_injection::RecallMessage> recallHistory) {
     if (!enabled()) {
         // every trigger is off (or the diary is empty): no embedding request, context untouched
         co_return "";
@@ -1403,6 +1516,18 @@ AFuture<AString> DiaryInjection::build(IOpenAIChat::Session recentMessages, AStr
             } else if (const auto topical = page_tools::freshestRelatedPage(mDiary, *allPageRanking)) {
                 if (co_await injectSemanticPage(*topical, raw)) {
                     ++globalPageRecallCount;
+                }
+            }
+
+            if (globalPageRecallCount == 0 && allPageRanking) {
+                if (const auto topic = authorTopic(recallHistory)) {
+                    if (const auto associated = co_await authorPageRecall(mDiary, mOpenAI, pages, *allPageRanking, *topic)) {
+                        if (co_await injectSemanticPage(*associated->result.page, associated->query)) {
+                            ++globalPageRecallCount;
+                            mLogger.info(LOG_TAG) << "Contextual page recall: " << associated->result.page->title
+                                                  << " cosine=" << associated->result.cosine;
+                        }
+                    }
                 }
             }
 

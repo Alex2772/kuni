@@ -60,6 +60,9 @@ public:
          * any), then \c message.
          */
         AOptional<AString> header;
+
+        /** Chronological text history supplied by the channel for contextual diary recall. */
+        AVector<page_injection::RecallMessage> recallHistory;
     };
 
     struct NotificationHandle {

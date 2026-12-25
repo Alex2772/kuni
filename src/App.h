@@ -655,6 +655,19 @@ public:
                       [&](td::td_api::messageSenderUser& user) { senderId = user.user_id_; },
                       [](auto&) {},
                     });
+                if (openChatInjection != nullptr) {
+                    AString text;
+                    if (msg->content_->get_id() == td::td_api::messageText::ID) {
+                        text = AString(static_cast<const td::td_api::messageText&>(*msg->content_).text_->text_);
+                    }
+                    const bool fromCharacter = senderId != 0 && senderId == mTelegram->myId();
+                    openChatInjection->recallHistory << page_injection::RecallMessage {
+                        .senderId = senderId,
+                        .text = std::move(text),
+                        .fromCharacter = fromCharacter,
+                        .unread = !fromCharacter && chat->last_read_inbox_message_id_ <= msg->id_,
+                    };
+                }
                 if (senderId == mTelegram->myId()) {
                     td::td_api::downcast_call(
                         *msg->content_,

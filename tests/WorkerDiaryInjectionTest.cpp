@@ -1568,6 +1568,55 @@ TEST_F(WorkerDiaryInjectionTest, CurrentPageInjectionUsesOnlyTheWorkingMemorySho
     EXPECT_FALSE(cards.contains("Old project"));
 }
 
+TEST_F(WorkerDiaryInjectionTest, ContextualRecallFindsTheAuthorsProjectBeforeItsNameIsMentioned) {
+    setKnobs(0, 0.7f, 0, 500);
+    setNameKnobs(true, 300);
+    setShortAliasKnobs(false, 10);
+    const_cast<Config&>(config()).diaryInjectionSemanticPages = true;
+    mApp->diary().pages().save(Pages::Page {
+      .title = "Morgan",
+      .properties = { { .key = "id", .value = "200" } },
+      .note = "A collaborator.",
+    });
+    savePage("Workshop journal", {}, "[[Morgan]] and I worked on a strategy game.");
+    savePage("Other workshop", {}, "[[Someone else]] worked on a strategy game.");
+    const auto now = std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    saveEntry(AString::number(now), "Released the test build for [[Workshop journal]].", { 0.0, 1.0, 0.0 });
+
+    const AString activity = "I was building a strategy game.";
+    const AString followUp = "About you.";
+    const AString query = "Instruct: Retrieve the existing diary page describing this work by the named author.\n"
+                          "Query: Morgan: " + activity;
+    embedByInput({
+      { activity, queryVector() }, { followUp, queryVector() }, { query, { 0.0, 1.0, 0.0 } },
+      { "Morgan\nA collaborator.", { -1.0, 0.0, 0.0 } },
+      { "Workshop journal\nMorgan and I worked on a strategy game.", { 0.45, 0.89, 0.0 } },
+      { "Other workshop\nSomeone else worked on a strategy game.", { 0.48, 0.88, 0.0 } },
+    });
+    ASSERT_EQ(util::await_synchronously(mApp->diary().warmPageVectors()).embedded, 3u);
+    DiaryInjection injection({ .diary = mApp->diary(), .openAI = *mOpenAI });
+    const auto first = util::await_synchronously(injection.build(sessionWith(activity), {}, {
+      { .senderId = 200, .text = activity, .unread = true },
+    }));
+    EXPECT_TRUE(first.contains("<diary_page title=\"Workshop journal\">")) << first;
+    EXPECT_TRUE(first.contains("Released the test build")) << first;
+    EXPECT_FALSE(first.contains("Other workshop")) << first;
+
+    AVector<page_injection::RecallMessage> history {
+      { .senderId = 200, .text = activity },
+      { .senderId = 100, .text = "What strategy game did you build?", .fromCharacter = true },
+      { .senderId = 200, .text = followUp, .unread = true },
+    };
+    const auto second = util::await_synchronously(injection.build(sessionWith(followUp), {}, history));
+    EXPECT_TRUE(second.contains("<diary_page title=\"Workshop journal\">")) << second;
+    EXPECT_EQ(embeddedCount(query), 2);
+
+    history.front().senderId = 300;
+    EXPECT_EQ(util::await_synchronously(injection.build(sessionWith(followUp), {}, history)), "");
+    EXPECT_EQ(embeddedCount(query), 2);
+}
+
 TEST_F(WorkerDiaryInjectionTest, CurrentPageInjectionAnswersBroadQueriesButSkipsWeakOnes) {
     setKnobs(0, 0.8f, 0, 500);
     setNameKnobs(false, 300);

@@ -6,6 +6,7 @@
 #include "AUI/Thread/AMutex.h"
 #include "Diary.h"
 #include "IOpenAIChat.h"
+#include "util/page_injection.h"
 
 /**
  * @brief Mandatory compact diary injection ("what she suddenly remembers").
@@ -127,9 +128,11 @@ public:
      *        messages, and every conversation message is checked for verbatim duplicates.
      * @param systemPrompt cached character system prompt in Worker mode, containing the working memory.
      *        When omitted the current-page trigger reads the system message of a proxy session.
+     * @param recallHistory chronological messages and author identities supplied by the conversation adapter.
      * @return the cards text, empty when the feature is off or nothing qualifies.
      */
-    AFuture<AString> build(IOpenAIChat::Session recentMessages, AString systemPrompt = {});
+    AFuture<AString> build(IOpenAIChat::Session recentMessages, AString systemPrompt = {},
+                          AVector<page_injection::RecallMessage> recallHistory = {});
 
 private:
     /**

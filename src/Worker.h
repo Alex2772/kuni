@@ -64,7 +64,7 @@ private:
      * (injection disabled, no related entries above the minimum relatedness, etc). The caller
      * prepends the result to the content of the last message.
      */
-    AFuture<AString> buildDiaryInjection();
+    AFuture<AString> buildDiaryInjection(AVector<page_injection::RecallMessage> recallHistory);
 
     /**
      * @brief Removes the injected cards (mInjectedCards) from the context.

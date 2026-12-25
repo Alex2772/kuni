@@ -90,6 +90,7 @@ static AFuture<> processShortcutOpen(NotificationManager::Notification& notifica
             // line and the page references); the user message is composed from it in handleNotification.
             notification.header = std::move(openChat.header);
             notification.pageReferences = std::move(openChat.pageReferences);
+            notification.recallHistory = std::move(openChat.recallHistory);
         }
     }
 }
@@ -202,7 +203,7 @@ AFuture<> Worker::handleNotification(std::shared_ptr<bool> alive, NotificationMa
         // budgeted because injecting whole entries bloated the context, and it fires exactly once per
         // incoming notification - never between the tool calls of one turn, for the reasons described
         // above.
-        if (AString diaryCards = co_await buildDiaryInjection(); !diaryCards.empty()) {
+        if (AString diaryCards = co_await buildDiaryInjection(std::move(notification.recallHistory)); !diaryCards.empty()) {
             // into the content of the last message, never into the system prompt or earlier messages:
             // the start of the context is never changed mid-session. The exact text is kept in
             // mInjectedCards to be stripped back out when the turn is over.
@@ -390,7 +391,7 @@ Worker::Worker(size_t name, AppBase& app):
 
 Worker::~Worker() { *mAliveToken = false; }
 
-AFuture<AString> Worker::buildDiaryInjection() {
+AFuture<AString> Worker::buildDiaryInjection(AVector<page_injection::RecallMessage> recallHistory) {
     // the enabled() guard keeps the diary_lookup phase unreported when the injection is off or the
     // diary is empty (build() re-checks it on its own).
     if (!mDiaryInjection.enabled()) {
@@ -398,7 +399,8 @@ AFuture<AString> Worker::buildDiaryInjection() {
     }
     ScopedPhaseTimer phaseTimer(mApp, "diary_lookup");
     co_return co_await mDiaryInjection.build(
-        mTemporaryContext, config().diaryInjectionSemanticPages ? mApp.getSystemPrompt() : AString {});
+        mTemporaryContext, config().diaryInjectionSemanticPages ? mApp.getSystemPrompt() : AString {},
+        std::move(recallHistory));
 }
 
 void Worker::stripDiaryCards() {

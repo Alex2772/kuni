@@ -47,12 +47,21 @@ struct PageByName {
 
 using PageReference = std::variant<PageById, PageByName>;
 
+/** A text message in the current channel's conversation, with its source identity. */
+struct RecallMessage {
+    std::int64_t senderId;
+    AString text;
+    bool fromCharacter = false;
+    bool unread = false;
+};
+
 /**
  * @brief What the channel reports about the conversation it opens: the header line and the page references.
  */
 struct OpenChatInjection {
     AOptional<AString> header;
     AVector<PageReference> pageReferences;
+    AVector<RecallMessage> recallHistory;
 };
 
 /**
