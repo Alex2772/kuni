@@ -17,8 +17,6 @@
 #include "config.h"
 #include "MetricsBreadcumbs.h"
 #include "AUI/IO/AFileInputStream.h"
-#include "tools/web_search.h"
-#include "tools/web_fetch.h"
 #include "tools/digest_overview.h"
 #include "tools/entry_grep.h"
 #include "tools/diary_read.h"
@@ -221,13 +219,6 @@ void AppBase::reportPhaseTiming(AString phase, std::chrono::milliseconds duratio
 
 void AppBase::updateTools(OpenAITools& actions, const IOpenAIChat::Session&) {
     ALOG_TRACE(LOG_TAG) << "updateTools";
-    if (config().capabilityWebSearch) {
-        actions.insert(tools::webSearch());
-        actions.insert(tools::webFetch());
-    } else {
-        actions.handlers().erase("web_search");
-        actions.handlers().erase("web_fetch");
-    }
     actions.insert(tools::entrySearch(mDiary));
     actions.insert(tools::diaryRead(mDiary));
     actions.insert(tools::entryGrep(mDiary));

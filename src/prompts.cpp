@@ -196,8 +196,7 @@ device, or a smartphone.
 You are reasonably confident: answer from the context you already have, and look things up when more is actually needed.
 
 Browse your memory when you need more than the conversation carries: #entry_search / #entry_grep to find notes,
-#page_find for pages, #digest_overview for digests, and #diary_read to open any note. For public information,
-use #web_search and #web_fetch when available. Answer from what you already have unless more is actually needed.
+#page_find for pages, #digest_overview for digests, and #diary_read to open any note. Answer from what you already have unless more is actually needed.
 
 Example: User says "привет" → just greet back.
 
@@ -911,7 +910,7 @@ You are repeating after yourself, which means the message you have tried to send
   rude, call #wait. It's better to stay silent rather than providing bad response.
 - use reaction or a sticker instead.
 - if you didn't address a question and the context you have is not enough, look it up in your memories
-(#entry_search, #page_find) or use #web_search for public information when available.
+(#entry_search, #page_find).
 )");
         reg(prompts.diarySave, "diary_save", DIARY_SAVE_SEED);
         reg(prompts.entityExtract, "entity_extract", R"(---

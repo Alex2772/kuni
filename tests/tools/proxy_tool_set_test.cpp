@@ -7,8 +7,6 @@
 #include "tools/proxy_tool_set.h"
 
 #include "tools/sleep.h"
-#include "config.h"
-#include "AUI/Util/kAUI.h"
 
 #include "../OpenAIMock.h"
 #include "../common.h"
@@ -64,19 +62,4 @@ TEST(ProxyToolSetTest, StandaloneSetContainsSleep) {
 
     EXPECT_TRUE(tools.handlers().contains("sleep"));
     expectReadersPresent(tools);
-}
-
-TEST(ProxyToolSetTest, WebToolsFollowCapability) {
-    auto openAI = _new<OpenAIMock>();
-    Diary diary({ .diaryDir = makeToolSetDiaryDir("proxy_tool_set_diary"), .openAI = openAI });
-    auto& enabled = const_cast<Config&>(config()).capabilityWebSearch;
-    const auto previous = enabled;
-    AUI_DEFER { enabled = previous; };
-    for (bool value : { false, true }) {
-        enabled = value;
-        auto tools = tools::proxyToolSet(diary, std::nullopt);
-        EXPECT_EQ(tools.handlers().contains("web_search"), value);
-        EXPECT_EQ(tools.handlers().contains("web_fetch"), value);
-        EXPECT_FALSE(tools.handlers().contains("ask"));
-    }
 }

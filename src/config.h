@@ -72,8 +72,6 @@
   X(size_t, pyramidBuildStreams, 1, "misc.pyramid_build_streams") \
   X(float, priorityAgingPerSecond, 0.001f, "misc.priority_aging_per_second") \
   X(int, notificationHotPinBoost, 50, "misc.notification_hot_pin_boost") \
-  X(bool, capabilityWebSearch, false, "capabilities.web_search.enabled") \
-  X(AString, webSearchOllamaKey, "", "capabilities.web_search.ollama_bearer_key") \
   X(bool, capabilityVision, false, "capabilities.vision.enabled") \
   X(EndpointAndModel, llmImageToText, (EndpointAndModel{.endpoint={"http://localhost:11434/v1/"},.model="qwen3.5:9b"}), "capabilities.vision.llm_image_to_text") \
   X(EndpointAndModel, llmImageToTextCheap, (EndpointAndModel{.endpoint={"http://localhost:11434/v1/"},.model="ministral-3:8b"}), "capabilities.vision.llm_image_to_text_cheap") \

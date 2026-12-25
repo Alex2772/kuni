@@ -408,7 +408,6 @@ Your diary tools:
 - #entry_grep finds any of your notes (entries, digests, pages) by an exact word, name or phrase;
 - #diary_read opens any diary note in full;
 - #page_find finds pages about named subjects; #digest_overview finds summaries of related diary notes.
-- #web_search finds public information and #web_fetch opens a public web page, when available.
 
 Look into the diary when:
 - someone asks you a question (especially about themselves, events, or shared history);

@@ -189,10 +189,6 @@ static const std::unordered_map<AStringView, AStringView> CONFIG_COMMENTS = {
       "Stable diffusion checkpoint. https://civitai.com/models/376130/nova-anime-xl",
     },
     {
-      "capabilities.web_search.enabled",
-      "Whether Kuni can use web search.",
-    },
-    {
       "capabilities.vision.enabled",
       "Whether Kuni can see images/stickers. You should use a vision-capable LLM here.\n"
       "Images/stickers are transcribed to text via LLM and passed to main LLM. Transcriptions are cached.",
@@ -491,11 +487,6 @@ static const std::unordered_map<AStringView, AStringView> CONFIG_COMMENTS = {
       "Minimum interval (in milliseconds) between two sampled video frames.\n"
       "Prevents oversampling short videos - effectively caps frame count so consecutive frames are\n"
       "never closer together than this value, regardless of video_max_frames.",
-    },
-    {
-      "capabilities.web_search.ollama_bearer_key",
-      "Bearer key for the Ollama web search integration.\n"
-      "Ollama provides a free web search API key. Leave empty to disable web search via Ollama.",
     },
     {
       "capabilities.vision.llm_image_to_text",

@@ -222,7 +222,6 @@ loaded and composed into the message by the notification cycle itself (`page_inj
 the channel is. Kuni herself is the application's part that knows both.
 
 The model reaches all of it through tools that hand over the raw notes — `entry_search`, `entry_grep`, `page_find`, `digest_overview`, and `diary_read`.
-When enabled in `capabilities.web_search`, `web_search` searches public information and `web_fetch` opens a public web page.
 `diary_read` takes one `note` (an ID, name, alias or `[[wikilink]]`), and resolves the note among entries, pages and
 digests. If names collide, it lists the matching relative paths. `entry_grep` is the one
 exact-text search over every kind of note — entries, digests and pages alike: a single `pattern`, a list of `any_of`
@@ -642,15 +641,12 @@ Kuni includes a transparent proxy server that sits between an AI client (e.g. a 
 upstream OpenAI-compatible LLM endpoint. It intercepts `/v1/chat/completions` requests, enriches them with Kuni's
 context, and handles tool calls invisibly — the client sees a clean, uninterrupted stream.
 
-If `web_search` is enabled, the proxied session benefits from Kuni's web search capabilities as well.
-
 ### What it does
 
 - **Injects system prompt & hidden context** — prepends the system prompt, hidden tool call history, and Kuni-specific
   tool definitions before forwarding the request to the upstream LLM.
-- **Handles tool calls transparently** — when the LLM returns tool calls (e.g. `#entry_search`, `#diary_read`,
-  `#web_search`), the proxy executes them locally and feeds the results back in follow-up requests. The client never
-  sees the raw tool call round-trips — it just receives the final response.
+- **Handles tool calls transparently** — when the LLM returns tool calls (e.g. `#entry_search`, `#diary_read`),
+  the proxy executes them locally and feeds the results back in follow-up requests. The client never sees the raw tool call round-trips — it just receives the final response.
 - **Streams via SSE** — responses are streamed back to the client using Server-Sent Events. The `StreamingFilter`
   strips out tool-call artefacts and synthesises a clean `data: [DONE]` terminator.
 - **Passes through other API routes** — `/v1/embeddings`, `/v1/images/generations`, `/v1/audio/*`, `/v1/models`, etc.
@@ -856,7 +852,7 @@ A: Set `character_name = "CuteAnimeGirlName"` in `config.toml` (hot-reloaded, no
 
 A: Set `papik_name = "YourNerdyNickname"` and `papik_chat_id = <your Telegram user ID>` in `config.toml`. Also update `character_base.md` and `character_appearance.md` to mention your nickname.
 
-## Q: Can I disable some of her functionality, i.e. stable diffusion and web search?
+## Q: Can I disable some of her functionality, i.e. stable diffusion?
 
 A: Yes, just don't launch stable diffusion (remove it from docker compose).
 
