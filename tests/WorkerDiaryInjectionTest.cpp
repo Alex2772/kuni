@@ -1707,6 +1707,33 @@ TEST_F(WorkerDiaryInjectionTest, FactualQuestionDoesNotRecallAnEntryForACommonWo
     EXPECT_EQ(buildInjection(sessionWith("What happened?")), "");
 }
 
+TEST_F(WorkerDiaryInjectionTest, NamedQuestionRequiresTheNameAndTopicInOnePassage) {
+    setKnobs(0, 0.7f, 20, 500);
+    setNameKnobs(true, 300);
+    setShortAliasKnobs(true, 1);
+    const_cast<Config&>(config()).diaryInjectionSemanticPages = true;
+    savePage("Максим Орбитов", { "Макс" }, "Собирает модели поездов.");
+    savePage("Парковые фонари", {}, "После дождя горят ярче.");
+    const AString question = "А если не секрет, твой муж Макс?";
+    const AString nameOnly = "Кто такой Макс?";
+    embedByInput({ { question, queryVector() }, { nameOnly, queryVector() },
+                  { "Максим Орбитов\nСобирает модели поездов.", { -1.0, 0.0, 0.0 } } });
+    ASSERT_EQ(util::await_synchronously(mApp->diary().warmPageVectors()).embedded, 2u);
+
+    saveEntry(ID_A, "Макс попросил контакт знакомого, а я ответила, что я не секретарша.", queryVector());
+    saveEntry(ID_B, "Макс принёс чай. Я рассказала, что Игорь мой муж.", queryVector());
+    EXPECT_EQ(buildInjection(sessionWith(question)), "");
+    EXPECT_TRUE(buildInjection(sessionWith(nameOnly)).contains("<diary_entry "));
+
+    saveEntry(ID_C, "Вернулись домой. Макс — мой муж. Он принёс чай.", queryVector());
+    mApp->diary().reload();
+    const auto cards = buildInjection(sessionWith(question));
+    EXPECT_TRUE(cards.contains("<diary_entry id=1700000003")) << cards;
+    EXPECT_TRUE(cards.contains("**Макс** — мой **муж**")) << cards;
+    EXPECT_FALSE(cards.contains("Игорь")) << cards;
+    EXPECT_FALSE(cards.contains("секретарша")) << cards;
+}
+
 TEST_F(WorkerDiaryInjectionTest, FactualQuestionRecallsAnEntryWhenThePageOmitsTheSubject) {
     setKnobs(0, 0.7f, 20, 500);
     setNameKnobs(false, 300);

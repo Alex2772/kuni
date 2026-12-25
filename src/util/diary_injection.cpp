@@ -16,6 +16,7 @@
 #include "tools/search_passage.h"
 #include "util/context_dedup.h"
 #include "util/cosine_similarity.h"
+#include "util/frontmatter.h"
 #include "util/stop_words.h"
 #include "util/tokenize.h"
 
@@ -325,6 +326,8 @@ struct NamedPage {
  * @brief The pages of the listing the message names, split by the length window of the matching name.
  */
 struct NamedPages {
+    ASet<AString> mentions;
+
     /**
      * @brief Pages named by a title or alias of at least {@link MIN_TRIGGER_NAME_CODEPOINTS} codepoints: the
      *       names trigger fires for these outright.
@@ -437,6 +440,7 @@ NamedPages namedPages(Diary& diary, const AVector<Pages::Page>& pages, AStringVi
     NamedPages result;
     ASet<const Pages::Page*> taken;
     for (const auto& occurrence : occurrences) {
+        result.mentions << occurrence.foldedName;
         if (occurrence.shortAlias) {
             continue;   // the long names go first: a page named by both never short-fires
         }
@@ -621,14 +625,80 @@ bool matchesQuestionTerm(const ASet<AString>& words, const search_passage::TermV
     return false;
 }
 
-/** A factual question can name a subject that is documented only in raw entries, without a corresponding
- * page. Require a rare, literal subject word as well as a semantic match, then show the matching passage.
- * This search is global: a legacy note's title or wikilink cannot establish a numeric page identity. */
+AStringView questionCore(AStringView foldedQuestion) {
+    constexpr AStringView PREFACES[] = {
+        "а если не секрет", "если не секрет", "можно спросить", "if you don't mind me asking",
+    };
+    for (const auto prefix : PREFACES) {
+        if (foldedQuestion.starts_with(prefix)) {
+            const auto tail = foldedQuestion.substr(prefix.size()).trim();
+            if (tail.starts_with(',') || tail.starts_with(':')) {
+                return tail.substr(1).trim();
+            }
+        }
+    }
+    return foldedQuestion;
+}
+
+bool matchesQuestionSubject(AStringView folded, const search_passage::TermVariants& subject) {
+    return ranges::any_of(subject.spellings, [&](const AString& spelling) {
+        return !spelling.empty() && findWholeWord(folded.bytes(), spelling.bytes()) != std::string_view::npos;
+    });
+}
+
+struct NamedQuestionPassage {
+    AStringView text;
+    std::size_t subject;
+    AVector<AString> topics;
+};
+
+/** A name and a topic must occur in the same sentence or line of the entry. */
+AOptional<NamedQuestionPassage> namedQuestionPassage(
+    AStringView body, const AVector<search_passage::TermVariants>& subjects,
+    const AVector<search_passage::TermVariants>& topics) {
+    const auto folded = util::foldCase(body);
+    const auto findSubject = [&](AStringView text) {
+        return ranges::find_if(subjects, [&](const auto& subject) { return matchesQuestionSubject(text, subject); });
+    };
+    if (findSubject(folded) == subjects.end()) {
+        return {};
+    }
+    const auto bytes = AStringView(folded).bytes();
+    for (std::size_t start = 0; start < bytes.size();) {
+        auto end = bytes.find_first_of("\n.!?", start);
+        while (end != std::string_view::npos && bytes[end] != '\n' && end + 1 < bytes.size() &&
+               !util::isSpaceAscii(bytes[end + 1])) {
+            end = bytes.find_first_of("\n.!?", end + 1);
+        }
+        const auto next = end == std::string_view::npos ? bytes.size() : end + 1;
+        const auto fragment = AStringView(bytes.substr(start, next - start));
+        if (const auto subject = findSubject(fragment); subject != subjects.end()) {
+            const auto words = util::tokenize(fragment);
+            AVector<AString> matches;
+            for (const auto& topic : topics) {
+                if (matchesQuestionTerm(words, topic)) {
+                    matches << topic.term;
+                }
+            }
+            if (!matches.empty()) {
+                return NamedQuestionPassage { .text = body.substr(start, next - start).trim(),
+                                              .subject = static_cast<std::size_t>(subject - subjects.begin()),
+                                              .topics = std::move(matches) };
+            }
+        }
+        start = next;
+    }
+    return {};
+}
+
+/** Raw evidence for a factual question. Named questions require evidence that links the mention and the topic.
+ * Unnamed questions use a rare literal term as an anchor. Neither route establishes numeric page identity. */
 AFuture<AOptional<RecentEvidence>> questionEvidence(
     Diary& diary,
     IOpenAIChat& openAI,
     AOptional<std::valarray<double>> query,
     AStringView message,
+    const ASet<AString>& mentionedNames,
     AStringView cards,
     const IOpenAIChat::Session& context,
     const ADeque<AString>& onCooldown) {
@@ -636,13 +706,33 @@ AFuture<AOptional<RecentEvidence>> questionEvidence(
     if (questionEnd == std::string_view::npos || config().diaryInjectionMaxChars == 0) {
         co_return std::nullopt;
     }
-    auto terms = search_passage::queryTerms(message.substr(0, questionEnd), config().searchInflection);
-    const auto cardWords = util::tokenize(stripTags(cards));
+    const auto foldedQuestion = util::foldCase(message.substr(0, questionEnd).trim());
+    const auto core = questionCore(foldedQuestion);
+    AVector<search_passage::TermVariants> subjects;
+    ASet<AString> subjectWords;
+    for (const auto& name : mentionedNames) {
+        if (findWholeWord(core.bytes(), name.bytes()) != std::string_view::npos) {
+            subjects << search_passage::makeTermVariants(name);
+            const auto words = util::tokenize(name);
+            subjectWords.insert(words.begin(), words.end());
+        }
+    }
+    auto terms = search_passage::queryTerms(core, config().searchInflection);
+    const auto usableTerm = [&](const search_passage::TermVariants& term) {
+        const auto minLength = subjects.empty() ? 4u : 3u;
+        return entry_tools::codepointLength(term.term) >= minLength && !util::STOP_WORDS.contains(term.term) &&
+               !subjectWords.contains(term.term);
+    };
+    if (!subjects.empty() && ranges::none_of(terms, usableTerm)) {
+        subjects.clear();
+        subjectWords.clear();
+    }
+    const auto cardText = stripTags(cards);
+    const auto cardWords = subjects.empty() ? util::tokenize(cardText) : ASet<AString>();
     std::erase_if(terms, [&](const search_passage::TermVariants& term) {
-        return entry_tools::codepointLength(term.term) < 4 || util::STOP_WORDS.contains(term.term) ||
-               matchesQuestionTerm(cardWords, term);
+        return !usableTerm(term) || matchesQuestionTerm(cardWords, term);
     });
-    if (terms.empty()) {
+    if (terms.empty() || (!subjects.empty() && namedQuestionPassage(cardText, subjects, terms))) {
         co_return std::nullopt;
     }
 
@@ -651,6 +741,15 @@ AFuture<AOptional<RecentEvidence>> questionEvidence(
     AMap<AString, int> termDf;
     AMap<AString, AVector<AString>> matches;
     for (const auto& entry : diary.list()) {
+        if (!subjects.empty()) {
+            if (auto passage = namedQuestionPassage(entry.freeformBody, subjects, terms)) {
+                for (const auto& topic : passage->topics) {
+                    ++termDf[topic];
+                }
+                matches[entry.id] = std::move(passage->topics);
+            }
+            continue;
+        }
         const auto words = util::tokenize(entry.freeformBody);
         for (const auto& term : terms) {
             if (matchesQuestionTerm(words, term)) {
@@ -660,7 +759,8 @@ AFuture<AOptional<RecentEvidence>> questionEvidence(
         }
     }
     const auto maxFrequency = std::max<std::size_t>(3, diary.list().size() / 20);
-    if (ranges::none_of(termDf, [&](const auto& pair) { return std::size_t(pair.second) <= maxFrequency; })) {
+    const auto rareEnough = [&](const auto& pair) { return std::size_t(pair.second) <= maxFrequency; };
+    if (matches.empty() || (subjects.empty() && ranges::none_of(termDf, rareEnough))) {
         co_return std::nullopt;
     }
     if (!query) {
@@ -680,9 +780,10 @@ AFuture<AOptional<RecentEvidence>> questionEvidence(
               [&](const Diary::EntryEx& entry) {
                   const auto it = matches.find(entry.id);
                   return it != matches.end() && !entryTooOld(entry, now, maxAgeDays) &&
-                         !entry.freeformBody.contains("｜") && ranges::any_of(it->second, [&](const AString& term) {
-                             return std::size_t(termDf.at(term)) <= maxFrequency;
-                         });
+                         !entry.freeformBody.contains("｜") &&
+                         (!subjects.empty() || ranges::any_of(it->second, [&](const AString& term) {
+                              return std::size_t(termDf.at(term)) <= maxFrequency;
+                          }));
               },
         });
     if (related.empty() || related.front().relatedness < config().diaryInjectionMinRelatedness) {
@@ -699,15 +800,37 @@ AFuture<AOptional<RecentEvidence>> questionEvidence(
     if (onCooldown.indexOf(entry.id).hasValue() || entryEvidenceShown(diary, entry, context)) {
         co_return std::nullopt;
     }
-    const auto& matchedTerms = matches.at(entry.id);
+    const auto projected = diary.entryTextForModel(entry);
+    AStringView source = projected;
+    auto matchedTerms = matches.at(entry.id);
     AVector<search_passage::TermVariants> matchedVariants;
+    AOptional<NamedQuestionPassage> namedPassage;
+    if (!subjects.empty()) {
+        namedPassage = namedQuestionPassage(projected, subjects, terms);
+        if (!namedPassage) {
+            co_return std::nullopt;
+        }
+        source = namedPassage->text;
+        matchedTerms = std::move(namedPassage->topics);
+        for (const auto& topic : matchedTerms) {
+            termDf.try_emplace(topic, 1);
+        }
+    }
     for (const auto& term : terms) {
         if (matchedTerms.contains(term.term)) {
             matchedVariants << term;
         }
     }
-    const auto projected = diary.entryTextForModel(entry);
-    auto lines = search_passage::termLines(projected, matchedVariants);
+    if (namedPassage) {
+        const auto& subject = subjects[namedPassage->subject];
+        matchedTerms << subject.term;
+        matchedVariants << subject;
+        termDf.try_emplace(subject.term, 1);
+    }
+    auto lines = search_passage::termLines(source, matchedVariants);
+    if (lines.empty()) {
+        co_return std::nullopt;
+    }
     if (!entry_tools::titlePartOfName(entry.fileStemOrId()).empty()) {
         for (auto& line : lines) {
             line.titleLine = line.start == 0;
@@ -715,6 +838,9 @@ AFuture<AOptional<RecentEvidence>> questionEvidence(
     }
     const auto passage = search_passage::hitPassage(lines, matchedTerms, matchedVariants, termDf, 3, config().diaryInjectionMaxChars);
     if (passage.empty()) {
+        co_return std::nullopt;
+    }
+    if (namedPassage && !namedQuestionPassage(passage.replacedAll("**", ""), subjects, terms)) {
         co_return std::nullopt;
     }
     co_return RecentEvidence {
@@ -1351,7 +1477,7 @@ AFuture<AString> DiaryInjection::build(IOpenAIChat::Session recentMessages, AStr
     if (config().diaryInjectionSemanticPages && maxEntries == 0 && messageText.contains("?")) {
         try {
             if (auto evidence = co_await questionEvidence(
-                    mDiary, mOpenAI, rawPageQuery, messageText, cards, recentMessages, onCooldown)) {
+                    mDiary, mOpenAI, rawPageQuery, messageText, named.mentions, cards, recentMessages, onCooldown)) {
                 cards += evidence->card;
                 // A page preview of this entry may have missed the question's subject. The focused
                 // passage supplies the missing text, while the cooldown still tracks the entry once.
