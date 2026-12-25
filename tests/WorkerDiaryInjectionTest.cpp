@@ -533,7 +533,8 @@ TEST_F(WorkerDiaryInjectionTest, StreamingReasoningReplaysBeforeDispatchingActio
     ASSERT_EQ(capturedSession(0).size(), capturedSession(1).size());
     EXPECT_EQ(capturedSession(0).sessionId, capturedSession(1).sessionId);
     EXPECT_TRUE(capturedSession(0).last().content.startsWith(notification));
-    EXPECT_TRUE(capturedSession(1).last().content.startsWith("<diary_page title=\"Workshop journal\">"));
+    EXPECT_TRUE(capturedSession(1).last().content.startsWith("<system_reminder>\nA memory from your own diary"));
+    EXPECT_TRUE(capturedSession(1).last().content.contains("<diary_page title=\"Workshop journal\">"));
     EXPECT_TRUE(capturedSession(1).last().content.endsWith(capturedSession(0).last().content));
     ASSERT_EQ(capturedSession(2).size(), 3u);
     EXPECT_EQ(capturedSession(2).first().content, capturedSession(1).first().content);
@@ -633,8 +634,10 @@ TEST_F(WorkerDiaryInjectionTest, StreamingReasoningContinuesThroughDistinctPages
         EXPECT_EQ(wire[i]["reasoning_content"].asString(), i == 1 ? journalThought : albumThought);
         EXPECT_TRUE(wire[i]["content"].asString().empty());
         EXPECT_FALSE(wire[i].contains("tool_calls"));
-        EXPECT_TRUE(capturedSession(2)[i + 1].content.startsWith("You recalled the following memory:\n<diary_page"));
-        EXPECT_TRUE(capturedSession(2)[i + 1].content.contains(i == 1 ? journalFact : albumFact));
+        const auto& recollection = capturedSession(2)[i + 1].content;
+        EXPECT_TRUE(recollection.startsWith("<system_reminder>\nA memory from your own diary"));
+        EXPECT_TRUE(recollection.contains(i == 1 ? journalFact : albumFact));
+        EXPECT_TRUE(recollection.endsWith("</diary_page>\n</system_reminder>\n"));
     }
     ASSERT_EQ(capturedSession(3).size(), 7u);
     EXPECT_EQ(capturedSession(3)[4].content, capturedSession(2)[4].content);
@@ -642,7 +645,7 @@ TEST_F(WorkerDiaryInjectionTest, StreamingReasoningContinuesThroughDistinctPages
 
     processNotification(AString("Good night"));
     ASSERT_EQ(mCaptured.size(), 5u);
-    EXPECT_FALSE(AJson::toString(aui::to_json(capturedSession(4))).contains("You recalled the following memory:"));
+    EXPECT_FALSE(AJson::toString(aui::to_json(capturedSession(4))).contains("A memory from your own diary"));
 }
 
 TEST_F(WorkerDiaryInjectionTest, StreamingReasoningKeepsTheDraftWhenContinuationIsTruncated) {
@@ -696,7 +699,7 @@ TEST_F(WorkerDiaryInjectionTest, StreamingReasoningKeepsTheDraftWhenContinuation
     processNotification("Good night");
     ASSERT_EQ(mCaptured.size(), 3u);
     ASSERT_EQ(capturedSession(2).size(), 4u);
-    EXPECT_FALSE(AJson::toString(aui::to_json(capturedSession(2))).contains("You recalled the following memory:"));
+    EXPECT_FALSE(AJson::toString(aui::to_json(capturedSession(2))).contains("A memory from your own diary"));
     EXPECT_EQ(capturedSession(2)[1].reasoning, thought);
 }
 

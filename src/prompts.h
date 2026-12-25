@@ -20,6 +20,7 @@ struct Prompts {
     AString entityExtract;
     AString reasoningRecallPage;
     AString reasoningRecallCheck;
+    AString reasoningRecallReminder;
     AString pageLists;
 
 #ifdef AUI_TESTS_MODULE

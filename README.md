@@ -92,7 +92,9 @@ the message probe's, the reasoning probe's and the explicit-question evidence; t
 `misc.diary_injection_streaming_reasoning` searches over the current response as the model reasons. A verified page
 can trigger a replay before the worker runs any tools. To continue from the draft instead, set
 `misc.diary_injection_reasoning_continuation_rounds` to the maximum number of extra requests per notification. Each
-round puts the draft's `reasoning_content` and a user message with a new card at the end of the request. The worker
+round puts the draft's `reasoning_content` and a technical user message carrying a `<system_reminder>` with a new
+card at the end of the request. The reminder describes a spontaneous, private recollection from the character's
+own diary. The worker
 stops on the configured limit, no verified page, or a failed replay. It retains the last valid answer. The added
 messages live in the model's requests for the current notification. The worker log records the card after
 `Reasoning recall injected page=` and the number of completed rounds after `Reasoning recall continuation rounds=`.

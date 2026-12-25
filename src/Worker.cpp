@@ -10,6 +10,7 @@
 #include "NotificationManager.h"
 #include "AppBase.h"
 #include "IOpenAIChat.h"
+#include "prompts.h"
 #include "util/page_injection.h"
 
 #include <algorithm>
@@ -332,6 +333,8 @@ AFuture<> Worker::handleNotification(std::shared_ptr<bool> alive, NotificationMa
                     stopReason = "card_unavailable";
                     break;
                 }
+                const auto recollection = "<system_reminder>\n{}\n{}</system_reminder>\n"_format(
+                    AStringView(prompts().reasoningRecallReminder).trim(), cards);
                 auto session = contextWithContinuation();
                 if (continuationRounds) {
                     session << IOpenAIChat::Message {
@@ -339,10 +342,10 @@ AFuture<> Worker::handleNotification(std::shared_ptr<bool> alive, NotificationMa
                       .reasoning_content = reasoning,
                     } << IOpenAIChat::Message {
                       .role = IOpenAIChat::Message::Role::USER,
-                      .content = "You recalled the following memory:\n" + cards,
+                      .content = recollection,
                     };
                 } else {
-                    session.last().content = DiaryInjection::prependCards(cards, session.last().content);
+                    session.last().content = DiaryInjection::prependCards(recollection, session.last().content);
                 }
                 if (session.isTooLarge()) {
                     stopReason = "context_limit";
@@ -350,7 +353,7 @@ AFuture<> Worker::handleNotification(std::shared_ptr<bool> alive, NotificationMa
                 }
                 mLogger.info(LOG_TAG)
                     << "Reasoning recall injected page=" << result.match->fileName << " round=" << (replays + 1) << '\n'
-                    << cards;
+                    << recollection;
                 recalledPages.insert(result.match->fileName);
                 stopReason = "replay_error";
                 auto replay = co_await generate(session, continuationRounds && replays + 1 < replayLimit);
@@ -370,7 +373,7 @@ AFuture<> Worker::handleNotification(std::shared_ptr<bool> alive, NotificationMa
                     reasoningContinuation << std::move(session[session.size() - 2]) << std::move(session.last());
                 } else {
                     mTemporaryContext.last().content = std::move(session.last().content);
-                    mInjectedCards = DiaryInjection::prependCards(cards, mInjectedCards);
+                    mInjectedCards = DiaryInjection::prependCards(recollection, mInjectedCards);
                 }
                 mDiaryInjection.rememberReasoningPage(result.match->fileName);
                 draft = std::move(replay);

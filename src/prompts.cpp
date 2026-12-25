@@ -1023,6 +1023,10 @@ activity. A candidate about someone else's similar work does not qualify. A know
 help identify unnamed work without proving it is the very same project. A greeting, farewell, compliment, internal
 instruction or casual acknowledgment alone marks lookup false, even if a known person or topic appears in context.
 Return JSON with boolean lookup, string quote and integer reason_span. If lookup is true, copy a short contiguous quote verbatim from source_excerpt to show the useful fact. Give the 1-based index into reason_spans of the excerpt that demonstrates the substantive conversational move. Return an empty quote and 0 if lookup is false.)");
+        reg(prompts.reasoningRecallReminder, "reasoning_recall_reminder", R"(---
+Introduces a private diary recollection in a system reminder before the selected page.
+---
+A memory from your own diary just came to mind. This is your private recollection. The people in the chat cannot see it. Use it as background for the conversation.)");
         reg(prompts.pageLists, "page_lists_append", R"(---
 The tail of the diary-save prompt when the nightly page pass left a list for the character: pages that have grown
 and names that may deserve a page. She decides in this very dump response, by writing Page: pieces. The ${GROWN}
