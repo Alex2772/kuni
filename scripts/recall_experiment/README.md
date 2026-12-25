@@ -1,6 +1,8 @@
 # Recall experiment
 
-Use a full copy of the diary vault with `pages`, `digests`, and `.kuni/embeddings`. The experiment loads the whole copy and never edits its notes. The Python runner requires NumPy and uses the `general.llm_diary` and `general.embedding` models from a TOML file. Both endpoints must be local or on a private IP address. The runner uses synthetic conversation inputs with the copied diary as the source of evidence.
+Use a full copy of the diary vault with `pages`, `digests`, and `.kuni/embeddings`. The experiment loads the whole copy and never edits its notes. The Python runner requires NumPy and uses the `general.llm_diary` and `general.embedding` models from a TOML file. Both endpoints must be local or on a private IP address. The runner uses synthetic conversations and experiment-specific prompts to probe recall behavior against the copied diary.
+
+For a comparison with production, replay the full logged API request as the control. Preserve the system prompt, the complete message history and roles, tool calls and results, tool definitions, model and generation settings. In the treatment, change only the part under test, such as inserting one memory fragment into the original user message. Capture requested actions without executing them. Keep the replay inputs and responses outside Git. Interpret this runner's results within its synthetic setup.
 
 ```sh
 python3 scripts/recall_experiment/run.py \
@@ -10,7 +12,7 @@ python3 scripts/recall_experiment/run.py \
 
 `prompt` encourages the model to form one query about its own experience. `loop` lets it formulate an initial query, see the retrieved passages, and ask one follow-up question using a name from a result. The follow-up can check a project's latest status with dated sources. The model can also reply directly. Results record search queries, source IDs, visible replies and model-call durations. Those durations exclude search time. Keep results and the copied diary outside Git.
 
-For a comparison with the C++ injection path, first export the utterances:
+To include the selections made by the C++ injection path on these synthetic utterances, export the inputs:
 
 ```sh
 python3 scripts/recall_experiment/run.py --print-cases > /path/to/lab/messages.json
