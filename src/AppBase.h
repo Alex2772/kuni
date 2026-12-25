@@ -94,12 +94,12 @@ public:
      * @details
      * Can be used to send typing action as soon as send_telegram_message tool call appears in tools.
      */
-    virtual void onResponseAssembling(IOpenAIChat::Response response) {}
+    virtual void onResponseAssembling(IOpenAIChat::Response response, AStringView sessionId) {}
 
     /**
-     * @brief Adds always available actions
+     * @brief Registers the worker's tools once before its notification loop.
      */
-    virtual void updateTools(OpenAITools& actions, const IOpenAIChat::Session& temporaryContext);
+    virtual void registerTools(OpenAITools& actions, AStringView sessionId);
 
 
     void wakeUpIfSleeping();
@@ -109,7 +109,7 @@ protected:
 
     AAsyncHolder mAsync;
 
-    // Set by llmuiOpenTelegramChat; read by updateTools to populate ToolCallEvent.
+    // Set by llmuiOpenTelegramChat; read by registerTools to populate ToolCallEvent.
     AOptional<std::chrono::system_clock::time_point> mLastOpenedChatLastMessageTime;
 
 

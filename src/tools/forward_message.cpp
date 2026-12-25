@@ -8,18 +8,18 @@
 
 static constexpr auto LOG_TAG = "tools::forwardMessage";
 
-OpenAITools::Tool tools::forwardMessage(_<ITelegramClient> telegram, _<td::td_api::chat> fromChat) {
+OpenAITools::Tool tools::forwardMessage(_<ITelegramClient> telegram, ChatTarget target) {
     return {
         .name = "forward_message",
-        .description = "Forwards one or more messages from \"{}\" to another chat (e.g., to a friend, "
-                       "a group, or to Saved Messages). Use this when you find a post in a channel/a message in PM "
-                       "interesting enough to share. You can optionally add a comment that will be sent as a separate "
-                       "interesting after the forward."_format(fromChat->title_),
+        .description = "Forwards one or more messages from the current or specified chat to another chat. "
+                       "Use this when you find a post or message worth sharing. An optional comment is sent "
+                       "as a separate message after the forward.",
         .parameters = {
             .properties = {
                 {"from_chat_id", {
                     .type = "integer",
-                    .description = "ID of the source chat. Use #get_telegram_chats to find chat IDs.",
+                    .description = "ID of the source chat. Pass null to use the current chat.",
+                    .nullable = true,
                 }},
                 {"message_ids", {
                     .type = "array",
@@ -40,13 +40,13 @@ OpenAITools::Tool tools::forwardMessage(_<ITelegramClient> telegram, _<td::td_ap
                     .nullable = true,
                 }},
             },
-            .required = {"message_ids", "to_chat_id", "comment"},
+            .required = {"from_chat_id", "message_ids", "to_chat_id", "comment"},
         },
-        .handler = [telegram, fromChatDefault = fromChat](OpenAITools::Ctx ctx) -> AFuture<AString> {
+        .handler = [telegram = std::move(telegram), target = std::move(target)](OpenAITools::Ctx ctx) -> AFuture<AString> {
             auto fromChat = co_await [&]() -> AFuture<_<td::td_api::chat>> {
                 auto fromChatId = util::jsonAsLongInt(ctx.args["from_chat_id"]);
                 if (!fromChatId) {
-                    co_return fromChatDefault;
+                    co_return target();
                 }
                 co_return co_await telegram->getChat(*fromChatId);
             }();

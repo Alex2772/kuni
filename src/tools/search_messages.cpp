@@ -44,7 +44,7 @@ AFuture<int64_t> resolveChatOrUserId(ITelegramClient& telegram, AString query) {
 }
 }   // namespace
 
-OpenAITools::Tool tools::searchMessages(_<ITelegramClient> telegram, _<IOpenAIChat> openAI, const IOpenAIChat::Session& temporaryContext) {
+OpenAITools::Tool tools::searchMessages(_<ITelegramClient> telegram, _<IOpenAIChat> openAI) {
     return {
         .name = "search_messages",
         .description =
@@ -71,7 +71,7 @@ OpenAITools::Tool tools::searchMessages(_<ITelegramClient> telegram, _<IOpenAICh
                     },
                 .required = {"query"},
             },
-        .handler = [telegram = std::move(telegram), openAI = std::move(openAI), &temporaryContext](OpenAITools::Ctx ctx) -> AFuture<AString> {
+        .handler = [telegram = std::move(telegram), openAI = std::move(openAI)](OpenAITools::Ctx ctx) -> AFuture<AString> {
             auto query = ctx.args["query"].asStringOpt().valueOrException("query string is required");
 
             AOptional<int64_t> chatId;
@@ -165,7 +165,7 @@ OpenAITools::Tool tools::searchMessages(_<ITelegramClient> telegram, _<IOpenAICh
             for (auto& msg : foundMessages) {
                 auto chat = co_await telegram->getChat(msg->chat_id_);
                 // chat_id is already emitted by formatChatHistoryMessage itself.
-                result += co_await llmui::formatChatHistoryMessage(*telegram, *msg, *chat, *openAI, temporaryContext);
+                result += co_await llmui::formatChatHistoryMessage(*telegram, *msg, *chat, *openAI, ctx.temporaryContext);
             }
             result += "</search_results>\n";
 

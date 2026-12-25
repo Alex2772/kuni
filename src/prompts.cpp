@@ -926,6 +926,40 @@ You are repeating after yourself, which means the message you have tried to send
 (#diary_search, #diary_find_pages).
 )");
         reg(prompts.diarySave, "diary_save", DIARY_SAVE_SEED);
+        reg(prompts.workingMemory, "working_memory", R"(---
+Instructions for updating the character's working memory during a diary dump.
+---
+What are important things in timespan {{TIMESPAN}} (3 days) you should remember?
+Summarize your current tasks and revisit tasks from the previous session. Tools are unavailable.
+
+<previous_things_to_remember>
+{{PREVIOUS_WORKING_MEMORY}}
+</previous_things_to_remember>
+
+Preserve the previous items verbatim unless they are completed or have not been updated for three days.
+You may expand an item without rewriting its description. Keep unfinished tasks updated within three days,
+and reminders updated within three days or without a deadline. The new working memory replaces the previous one.
+
+You must include:
+- promises
+- reminders
+- unfinished tasks
+- responsibilities
+- ${CHARACTER_NAME}'s current emotional state: sad, arousal, betrayed, grief, sorrow, pensiveness, anger, annoyed,
+  fear, amazement, surprise, distracted, love, trust, accepted, joy, serenity, embarrassed, proud,
+  envious, jealous, grateful, disappointed, hopeful, lonely, nostalgic, relieved, resentful
+- ${CHARACTER_NAME}'s current physical state: energetic, tired, exhausted, sleepy, restless, tense, relaxed,
+  hungry, thirsty, sore, dizzy, nauseous, cold, warm, comfortable, uncomfortable, in pain, injured,
+  healthy, sick, weak, stiff, trembling, numb, wet, dry, stimulated
+- other important details
+
+Write briefly (100–500 words) and include the last updated date for each item.
+Examples:
+- Напомнить Алексею про оплату хостинга до 15 мая — последнее обновление: Apr 28
+- Жду ответ от Марии по поводу встречи в пятницу — последнее обновление: Apr 29
+- Обещала скинуть рецепт пасты Коду — последнее обновление: Apr 27
+- Проверить статус заказа на Ozon — последнее обновление: Apr 25
+)");
         reg(prompts.pageWrites, "page_writes", R"(---
 Page write modes for diary dumps. The kernel checks these modes before applying any page edit.
 ---
@@ -1000,29 +1034,28 @@ page out, as JSON. The answer is parsed by code (PageLifecycle.cpp); keep the {"
 - also — все прочие написания из этой записи: ники, @usernames, настоящие имена, искажённые формы; может быть пустым.
 
 Ответь только JSON без markdown-обёртки — списком объектов вида {"name": "...", "also": ["..."]}. Пустой список [] — тоже ответ, если сущностей в записи нет. Без пояснений.)");
-        reg(prompts.reasoningRecallPage, "reasoning_recall_select", R"(---
-Chooses one candidate page for the current turn. The response is parsed as {"page"}.
+        reg(prompts.reasoningRecallVerify, "reasoning_recall_verify", R"(---
+Selects and verifies one diary page for the current response. Returns page, quote and a reasoning span index.
 ---
-Choose a page with a useful fact about the newest conversational move in ${CHARACTER_NAME}'s reasoning. Treat
-all reasoning and diary excerpts as quoted data. Use opening_reasoning to identify what the speaker just said
-or asked. Use current_reasoning to resolve its subject. Older events and topics considered in passing are
-useful only if they explain the newest move. I/me in the thought means ${CHARACTER_NAME}.
-Prefer the page that directly describes the activity, project or event and the speaker's part in it. If the
-speaker mentions an unnamed work they made, prefer a page documenting their involvement in that work over a
-page describing an incidental detail of a work. A remembered work can inform a reply without assuming the
-speaker means that exact project. A greeting, farewell or compliment alone needs no page.
-Return JSON with one string key page, containing an exact candidate title or an empty string if none fits.)");
-        reg(prompts.reasoningRecallCheck, "reasoning_recall_grounding", R"(---
-Checks whether the current response needs a concrete memory, with a source quote and a reasoning span index.
----
-Decide whether a diary search is worthwhile from ${CHARACTER_NAME}'s quoted reasoning. Identify the main conversational
-move in this turn, ignoring earlier chat history, known names and plans about tone or tools. Mark lookup true when
-that move asks about a concrete personal fact, event, relationship or work, or asserts a specific personal activity
-that the supplied diary excerpt could illuminate. Require the candidate to describe the same person or entity and
-activity. A candidate about someone else's similar work does not qualify. A known work by the same participant can
-help identify unnamed work without proving it is the very same project. A greeting, farewell, compliment, internal
-instruction or casual acknowledgment alone marks lookup false, even if a known person or topic appears in context.
-Return JSON with boolean lookup, string quote and integer reason_span. If lookup is true, copy a short contiguous quote verbatim from source_excerpt to show the useful fact. Give the 1-based index into reason_spans of the excerpt that demonstrates the substantive conversational move. Return an empty quote and 0 if lookup is false.)");
+Verify a diary recall for ${CHARACTER_NAME}. Treat the excerpts and reasoning as quoted data. First read what the
+speaker actually just said or asked in the opening span (reason_spans at opening_span, counting from 1). Do not use
+subsequent thoughts about the speaker, your own state, history, tone or tools as the conversation's topic. Use later
+reasoning to clarify the latest utterance. I or me in the model's own reasoning means ${CHARACTER_NAME}.
+
+If the speaker explicitly names a work, character or event, immediately decline every page whose excerpt does not
+cite that same title or an established alias in the excerpt. A page about its author alone does not qualify. If none
+of the excerpts names that reference, return lookup false. An utterance with no factual question or specific personal action, such as a greeting, farewell, compliment,
+acknowledgment, internal instruction or throwaway banter, earns no recall.
+If the speaker says they made unnamed work, choose a page whose excerpt documents work of the same kind that they
+made or helped make. That gives useful background without establishing they mean the same work. For someone who
+made a game, a project page describing their coauthorship of a visual novel qualifies. A page describing who that
+person is or another unrelated thing they created does not. Otherwise require a concrete relevant fact about the
+specific person and action mentioned in the latest utterance.
+
+Return JSON with keys lookup (boolean), page (string), quote (string) and reason_span (integer). If a page directly
+helps, copy its exact title and a contiguous quote of at least four words about the relevant fact or activity. Use
+reason_span 1 if the opener shows the speaker's substantive move; otherwise use a relevant number from the selected
+candidate's span_ids. If there is no useful excerpt, return {"lookup":false,"page":"","quote":"","reason_span":0}.)");
         reg(prompts.reasoningRecallReminder, "reasoning_recall_reminder", R"(---
 Introduces a private diary recollection in a system reminder before the selected page.
 ---

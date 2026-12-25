@@ -54,8 +54,7 @@ TEST(ViewMessagesAroundTest, LockdownBlocksInaccessibleChat) {
 
     EXPECT_CALL(*telegram, sendQuery(testing::_)).Times(0);
 
-    IOpenAIChat::Session temporaryContext;
-    auto tool = tools::viewMessagesAround(telegram, openAI, temporaryContext);
+    auto tool = tools::viewMessagesAround(telegram, openAI);
 
     OpenAITools tools{};
     auto result = util::await_synchronously(tool.handler({
@@ -83,8 +82,7 @@ TEST(ViewMessagesAroundTest, MessageNotFound) {
             throw AException("Message not found");
         });
 
-    IOpenAIChat::Session temporaryContext;
-    auto tool = tools::viewMessagesAround(telegram, openAI, temporaryContext);
+    auto tool = tools::viewMessagesAround(telegram, openAI);
 
     OpenAITools tools{};
     auto result = util::await_synchronously(tool.handler({
@@ -135,8 +133,7 @@ TEST(ViewMessagesAroundTest, ReturnsSurroundingMessages) {
             co_return chat;
         });
 
-    IOpenAIChat::Session temporaryContext;
-    auto tool = tools::viewMessagesAround(telegram, openAI, temporaryContext);
+    auto tool = tools::viewMessagesAround(telegram, openAI);
 
     OpenAITools tools{};
     auto result = util::await_synchronously(tool.handler({

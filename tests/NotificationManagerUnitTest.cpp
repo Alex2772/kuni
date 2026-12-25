@@ -31,13 +31,6 @@ protected:
 };
 
 // ============================================================================
-// Helper: construct an empty OpenAITools value.
-// ============================================================================
-static OpenAITools emptyActions() {
-    return OpenAITools({});
-}
-
-// ============================================================================
 // 1. Priority ordering
 //
 //   Three notifications with priorities 1, 5, 10 are inserted in reverse
@@ -59,17 +52,14 @@ TEST_F(NotificationManagerUnitTest, PriorityOrdering) {
     // Insert in reverse priority order.
     manager.passNotificationToAI({
         .message = "low",
-        .actions = emptyActions(),
         .priority = 1,
     });
     manager.passNotificationToAI({
         .message = "high",
-        .actions = emptyActions(),
         .priority = 10,
     });
     manager.passNotificationToAI({
         .message = "medium",
-        .actions = emptyActions(),
         .priority = 5,
     });
 
@@ -95,15 +85,12 @@ TEST_F(NotificationManagerUnitTest, RemoveNotifications) {
 
     manager.passNotificationToAI({
         .message = "hello world",
-        .actions = emptyActions(),
     });
     manager.passNotificationToAI({
         .message = "goodbye world",
-        .actions = emptyActions(),
     });
     manager.passNotificationToAI({
         .message = "hello everyone",
-        .actions = emptyActions(),
     });
 
     // Remove all that contain "goodbye"
@@ -121,7 +108,6 @@ TEST_F(NotificationManagerUnitTest, RemoveNotifications) {
     // Wake up the worker with an unpinned notification
     manager.passNotificationToAI({
         .message = "wakeup",
-        .actions = emptyActions(),
     });
 
     while (!mAsync.empty()) {
@@ -154,27 +140,22 @@ TEST_F(NotificationManagerUnitTest, QueueOrder) {
     // Insert in arbitrary order.
     manager.passNotificationToAI({
         .message = "a",
-        .actions = emptyActions(),
         .priority = 3,
     });
     manager.passNotificationToAI({
         .message = "b",
-        .actions = emptyActions(),
         .priority = 7,
     });
     manager.passNotificationToAI({
         .message = "c",
-        .actions = emptyActions(),
         .priority = 1,
     });
     manager.passNotificationToAI({
         .message = "d",
-        .actions = emptyActions(),
         .priority = 9,
     });
     manager.passNotificationToAI({
         .message = "e",
-        .actions = emptyActions(),
         .priority = 5,
     });
 
@@ -209,17 +190,14 @@ TEST_F(NotificationManagerUnitTest, EqualPriorityFifo) {
     // All same priority — should be FIFO.
     manager.passNotificationToAI({
         .message = "first",
-        .actions = emptyActions(),
         .priority = 5,
     });
     manager.passNotificationToAI({
         .message = "second",
-        .actions = emptyActions(),
         .priority = 5,
     });
     manager.passNotificationToAI({
         .message = "third",
-        .actions = emptyActions(),
         .priority = 5,
     });
 
@@ -256,13 +234,11 @@ TEST_F(NotificationManagerUnitTest, PinAccumulation) {
     // unpinned one first to wake the worker.
     manager.passNotificationToAI({
         .message = "pinned msg",
-        .actions = emptyActions(),
         .priority = 0,
         .pin = "test-chat",
     });
     manager.passNotificationToAI({
         .message = "wakeup",
-        .actions = emptyActions(),
         .priority = 0,
     });
 
@@ -299,8 +275,7 @@ TEST_F(NotificationManagerUnitTest, EmptyQueue) {
 
         manager.passNotificationToAI({
             .message = "stop",
-            .actions = emptyActions(),
-        });
+            });
 
         while (!mAsync.empty()) {
             mLoop.iteration();
@@ -310,7 +285,6 @@ TEST_F(NotificationManagerUnitTest, EmptyQueue) {
     // Second passNotificationToAI after worker stopped.
     manager.passNotificationToAI({
         .message = "after",
-        .actions = emptyActions(),
     });
     // Ensure no crash when removing notifications that do/don't exist.
     manager.removeNotifications("after");
@@ -350,7 +324,6 @@ TEST_F(NotificationManagerUnitTest, PinStaysWithWorkerThatFirstProcessedIt) {
     // 1. A pinned notification with no current owner is queued...
     manager.passNotificationToAI({
         .message = "first",
-        .actions = emptyActions(),
         .pin = "chat1",
     });
     // 2. ...and an unpinned "kick" wakes the first idle worker (A), which
@@ -358,7 +331,6 @@ TEST_F(NotificationManagerUnitTest, PinStaysWithWorkerThatFirstProcessedIt) {
     //    "kick".
     manager.passNotificationToAI({
         .message = "kick",
-        .actions = emptyActions(),
     });
 
     for (int i = 0; i < 1000 && receivedByA.size() < 2; ++i) {
@@ -371,7 +343,6 @@ TEST_F(NotificationManagerUnitTest, PinStaysWithWorkerThatFirstProcessedIt) {
     //    A, even though worker B has been idle this whole time.
     manager.passNotificationToAI({
         .message = "second",
-        .actions = emptyActions(),
         .pin = "chat1",
     });
 
@@ -389,12 +360,10 @@ TEST_F(NotificationManagerUnitTest, PinStaysWithWorkerThatFirstProcessedIt) {
     // Cleanup: stop both workers deterministically via their owned pins.
     manager.passNotificationToAI({
         .message = "stopA",
-        .actions = emptyActions(),
         .pin = "chat1",
     });
     manager.passNotificationToAI({
         .message = "stopB",
-        .actions = emptyActions(),
         .pin = "control-b",
     });
 
@@ -430,10 +399,10 @@ TEST_F(NotificationManagerUnitTest, TwoWorkersEachKeepOwnPinnedChat) {
     });
 
     // Interleave notifications for both pinned chats.
-    manager.passNotificationToAI({ .message = "a1", .actions = emptyActions(), .pin = "chatA" });
-    manager.passNotificationToAI({ .message = "b1", .actions = emptyActions(), .pin = "chatB" });
-    manager.passNotificationToAI({ .message = "a2", .actions = emptyActions(), .pin = "chatA" });
-    manager.passNotificationToAI({ .message = "b2", .actions = emptyActions(), .pin = "chatB" });
+    manager.passNotificationToAI({ .message = "a1", .pin = "chatA" });
+    manager.passNotificationToAI({ .message = "b1", .pin = "chatB" });
+    manager.passNotificationToAI({ .message = "a2", .pin = "chatA" });
+    manager.passNotificationToAI({ .message = "b2", .pin = "chatB" });
 
     for (int i = 0; i < 1000 && (receivedByA.size() < 2 || receivedByB.size() < 2); ++i) {
         mLoop.iteration();
@@ -447,8 +416,8 @@ TEST_F(NotificationManagerUnitTest, TwoWorkersEachKeepOwnPinnedChat) {
     EXPECT_THAT(receivedByB[1], ::testing::StartsWith("b2"));
 
     // Cleanup.
-    manager.passNotificationToAI({ .message = "stopA", .actions = emptyActions(), .pin = "chatA" });
-    manager.passNotificationToAI({ .message = "stopB", .actions = emptyActions(), .pin = "chatB" });
+    manager.passNotificationToAI({ .message = "stopA", .pin = "chatA" });
+    manager.passNotificationToAI({ .message = "stopB", .pin = "chatB" });
 
     while (!mAsync.empty()) {
         mLoop.iteration();

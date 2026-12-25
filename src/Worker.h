@@ -9,6 +9,7 @@
 #include <memory>
 
 class AppBase;
+struct OpenAITools;
 
 class Worker: public AObject {
 public:
@@ -31,6 +32,7 @@ private:
     ASet<AString> mWorkerPins;
     std::shared_ptr<bool> mAliveToken = std::make_shared<bool>(true);
     bool mWakeUp = false;
+    bool mPauseRequested = false;
 
     /**
      * @brief The cooldown ring of the mandatory diary injection lives here: one per conversation.
@@ -55,7 +57,10 @@ private:
     // the worker's coroutine. Declared last: AAsyncHolder cancels and waits for it before the members above die.
     AAsyncHolder mAsync;
 
-    AFuture<> handleNotification(std::shared_ptr<bool> alive, NotificationManager::Notification notification);
+    AFuture<> handleNotification(std::shared_ptr<bool> alive,
+                                 NotificationManager::Notification notification,
+                                 const OpenAITools& tools,
+                                 const AJson& toolSchema);
 
     /**
      * @brief Mandatory compact diary injection ("what she suddenly remembers").
@@ -74,5 +79,6 @@ private:
      */
     void stripDiaryCards();
 
-    void updateTools(OpenAITools& tools);
+    OpenAITools makeTools();
+    AFuture<AString> pause();
 };

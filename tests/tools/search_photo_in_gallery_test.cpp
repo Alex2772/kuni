@@ -15,7 +15,7 @@ TEST(SearchPhotoInGalleryIntegrationTest, BasicTest) {
     util::await_synchronously([]() -> AFuture<> {
         auto openAI = _new<OpenAIChatImpl>();
         OpenAITools tools {};
-        auto response = co_await tools::searchPhotoInGallery(openAI, {}).handler(OpenAITools::Ctx {
+        auto response = co_await tools::searchPhotoInGallery(openAI).handler(OpenAITools::Ctx {
           .tools = tools,
           .args = AJson::Object { { "photo_desc", "Close-up portrait of anime girl with cat ears against starry background." } },
           .temporaryContext = emptySession(),

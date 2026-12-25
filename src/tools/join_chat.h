@@ -1,5 +1,6 @@
 #pragma once
 #include "OpenAITools.h"
+#include "chat_target.h"
 #include "telegram/ITelegramClient.h"
 
 namespace tools {
@@ -13,5 +14,5 @@ namespace tools {
  * @param telegram  The Telegram client.
  * @param chat      The chat currently opened.
  */
-OpenAITools::Tool joinChat(_<ITelegramClient> telegram, _<td::td_api::chat> chat);
+OpenAITools::Tool joinChat(_<ITelegramClient> telegram, ChatTarget target);
 }

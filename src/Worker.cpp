@@ -74,34 +74,6 @@ static AFuture<> processRandomlyGoSleep(ALogger& logger, bool& wakeUp) {
 }
 
 [[nodiscard]]
-static AFuture<> processShortcutOpen(NotificationManager::Notification& notification, const IOpenAIChat::Session& temporaryContext) {
-    if (notification.actions.handlers().size() == 1) {
-        const auto& action = notification.actions.handlers().begin()->second;
-        if (action.name == "open" && action.parameters.properties.size() == 0) {
-            // shortcut/optimization: if the notification gives the only option to open it, there's no
-            // need to ask LLM whether it wants to open the notification because it does it
-            // in 100% cases.
-            // Also, this greatly fits in the current architecture, because we can't change notification
-            // text at runtime, BUT we can provide more recent data by giving the notification code
-            // control by calling "open()".
-            page_injection::OpenChatInjection openChat;
-            notification.message = co_await action.handler({
-              .tools = notification.actions,
-              .args = AJson {},
-              .temporaryContext = temporaryContext,
-              .allToolCalls = {},
-              .openChatInjection = &openChat,
-            });
-            // Alex2772 (20 Dec 2026): the chat-open handler reports what the conversation is about (the header
-            // line and the page references); the user message is composed from it in handleNotification.
-            notification.header = std::move(openChat.header);
-            notification.pageReferences = std::move(openChat.pageReferences);
-            notification.recallHistory = std::move(openChat.recallHistory);
-        }
-    }
-}
-
-[[nodiscard]]
 static bool
 processIgnoreChance(ALogger& logger, IOpenAIChat::Session& temporaryContext, bool& canIgnore, const IOpenAIChat::Message& lastLLMResponse) {
 #ifndef AUI_TESTS_MODULE
@@ -130,7 +102,8 @@ processIgnoreChance(ALogger& logger, IOpenAIChat::Session& temporaryContext, boo
     return false;
 }
 
-AFuture<> Worker::handleNotification(std::shared_ptr<bool> alive, NotificationManager::Notification notification) {
+AFuture<> Worker::handleNotification(
+    std::shared_ptr<bool> alive, NotificationManager::Notification notification, const OpenAITools& tools, const AJson& toolSchema) {
 #ifndef AUI_TESTS_MODULE
     co_await processRandomlyGoSleep(mLogger, mWakeUp);
 #endif
@@ -139,6 +112,7 @@ AFuture<> Worker::handleNotification(std::shared_ptr<bool> alive, NotificationMa
     AUI_ASSERT(*alive);
     try {
         bool canIgnore = true;
+        mPauseRequested = false;
 
         // Alex2772 (10 Dec 2026): a diary card lives exactly one turn. The previous turn's cards are
         // removed here, as the exact inverse of what was prepended, so the injection query and every
@@ -146,7 +120,13 @@ AFuture<> Worker::handleNotification(std::shared_ptr<bool> alive, NotificationMa
         // rounds of the same turn do not strip: this is the top of a turn.
         stripDiaryCards();
 
-        co_await processShortcutOpen(notification, mTemporaryContext);
+        if (notification.openConversation) {
+            page_injection::OpenChatInjection opened;
+            notification.message = co_await notification.openConversation(mLogger, mTemporaryContext, opened);
+            notification.header = std::move(opened.header);
+            notification.pageReferences = std::move(opened.pageReferences);
+            notification.recallHistory = std::move(opened.recallHistory);
+        }
 
         // Alex2772 (20 Dec 2026): the chat-open page injection lives in the notification cycle: the channel
         // supplies the header line and the page references in the notification; the pages are loaded here by
@@ -202,8 +182,6 @@ AFuture<> Worker::handleNotification(std::shared_ptr<bool> alive, NotificationMa
         //    they remember random fact from their sick brain and start yelling "DID YOU KNOW U SHOULD
         //    SHIT STANDING UPRIGHT" while didn't finish their explanation on why c++ is better than
         //    rust.
-        bool pauseFlag = false;
-
         // Alex2772 (10 Dec 2026): the mandatory diary injection ("what she suddenly remembers") lives
         // in code, not in a prompt: Kuni recalls without deciding to call a tool. It is compact and
         // budgeted because injecting whole entries bloated the context, and it fires exactly once per
@@ -216,6 +194,10 @@ AFuture<> Worker::handleNotification(std::shared_ptr<bool> alive, NotificationMa
             mTemporaryContext.last().content =
                 DiaryInjection::prependCards(diaryCards, mTemporaryContext.last().content);
             mInjectedCards = std::move(diaryCards);
+        }
+        auto unavailable = tools.unavailableNames();
+        if (!unavailable.empty()) {
+            mTemporaryContext.last().content += "\nUnavailable tools in the current state: " + unavailable.join(", ") + ".";
         }
         bool inspectReasoning = true;
         const auto continuationRounds = config().diaryInjectionReasoningContinuationRounds;
@@ -232,35 +214,9 @@ AFuture<> Worker::handleNotification(std::shared_ptr<bool> alive, NotificationMa
         if (mTemporaryContext.size() < continuationPosition) {
             co_return;
         }
-        updateTools(notification.actions);
-        auto escape = [&](OpenAITools::Ctx ctx) -> AFuture<AString> {
-            pauseFlag = true;
-            if (mApp.isActingProactively()) {
-                // at the end of "actProactively", let's try to encourage LLM to write someone, still.
-                // if LLM's haven't written to anyone at this point, this notification will guide the
-                // LLM that dismissive action is not acceptable and LLM will try to revisit some older
-                // dialog despite no cue. if LLM actually have written to someone at this point, LLM
-                // will initiate a dialog with one more person.
-                mApp.notificationManager().passNotificationToAI({
-                    .message = "You should write someone else and be more proactive.",
-                    .pin = "<act_proactively />",
-                });
-            }
-            co_return "Success";
-        };
-        notification.actions.insert({
-          .name = "pause",
-          .description = "Pauses the conversation",
-          .handler = escape,
-        });
-        notification.actions.insert({
-          .name = "wait",
-          .description = "Wait until further notifications",
-          .handler = escape,
-        });
         const IOpenAIChat::Params chatParams {
             .systemPrompt = mApp.getSystemPrompt(),
-            .tools = notification.actions.asJson(),
+            .tools = toolSchema,
         };
         const auto generate = [&](const IOpenAIChat::Session& session, bool inspect) -> AFuture<ReasoningDraft> {
             _<ReasoningRecall> recall;
@@ -286,7 +242,7 @@ AFuture<> Worker::handleNotification(std::shared_ptr<bool> alive, NotificationMa
             auto response = mApp.openAI()->chatStreaming(chatParams, session);
             auto connection = connect(response->response.changed, mApp, [&](IOpenAIChat::Response response) {
                 observeReasoning(response);
-                mApp.onResponseAssembling(std::move(response));
+                mApp.onResponseAssembling(std::move(response), mTemporaryContext.sessionId);
             });
             AUI_DEFER { connection->disconnect(); };
             co_await response->completed;
@@ -452,7 +408,7 @@ AFuture<> Worker::handleNotification(std::shared_ptr<bool> alive, NotificationMa
         }
 
         {
-            auto toolCalls = co_await notification.actions.handleToolCalls(
+            auto toolCalls = co_await tools.handleToolCalls(
                 botAnswer.choices.at(0).message.tool_calls, mApp.metricBreadcumbs(), mTemporaryContext, mLogger);
             if (ranges::any_of(toolCalls, [](const IOpenAIChat::Message& msg) {
                     return msg.content.contains(IOpenAIChat::EMBEDDING_TAG);
@@ -485,17 +441,19 @@ AFuture<> Worker::handleNotification(std::shared_ptr<bool> alive, NotificationMa
             AUI_ASSERT(AThread::current() == getThread());
         }
 
-        if (pauseFlag) {
-        finish:
+        if (mPauseRequested) {
             if (botAnswer.usage.total_tokens >= config().diaryTokenCountTrigger) {
                 co_await diaryDumpMessages();
             }
             co_return;
         }
-        if (!notification.actions.handlers().empty()) {
+        mTemporaryContext.last().content += "\nWhat's your next action? Use a tool to act.";
+        if (auto nowUnavailable = tools.unavailableNames(); nowUnavailable != unavailable) {
+            unavailable = std::move(nowUnavailable);
             mTemporaryContext.last().content +=
-                "\nWhat's your next action? Use a `tool` to act. The following tools available: " +
-                AStringVector(notification.actions.handlers().keyVector()).join(", ");
+                unavailable.empty()
+                    ? "\nAll tools are now available."
+                    : "\nUnavailable tools in the current state: " + unavailable.join(", ") + ".";
         }
         // the diary injection above is deliberately skipped here: it must not run between the tool
         // calls of one turn.
@@ -525,10 +483,15 @@ Worker::Worker(size_t name, AppBase& app):
     getThread()->enqueue([=, this, alive = mAliveToken] {
         if (!*alive)
             return;
-        mAsync << mApp.notificationManager().run(mWorkerPins, [=, this](NotificationManager::Notification notification) -> AFuture<bool> {
-            co_await handleNotification(alive, std::move(notification));
-            co_return *alive;
-        });
+        auto tools = makeTools();
+        auto schema = tools.asJson();
+        mAsync << mApp.notificationManager().run(
+            mWorkerPins,
+            [this, alive, tools = std::move(tools), schema = std::move(schema)](
+                NotificationManager::Notification notification) -> AFuture<bool> {
+                co_await handleNotification(alive, std::move(notification), tools, schema);
+                co_return *alive;
+            });
     });
 }
 
@@ -559,8 +522,24 @@ void Worker::stripDiaryCards() {
     mInjectedCards.clear();
 }
 
-void Worker::updateTools(OpenAITools& tools) {
-    mApp.updateTools(tools, mTemporaryContext);
+OpenAITools Worker::makeTools() {
+    OpenAITools tools {};
+    mApp.registerTools(tools, mTemporaryContext.sessionId);
+    const auto handler = [this](OpenAITools::Ctx) { return pause(); };
+    tools.insert({ .name = "pause", .description = "Pauses the conversation", .handler = handler });
+    tools.insert({ .name = "wait", .description = "Wait until further notifications", .handler = handler });
+    return tools;
+}
+
+AFuture<AString> Worker::pause() {
+    mPauseRequested = true;
+    if (mApp.isActingProactively()) {
+        mApp.notificationManager().passNotificationToAI({
+            .message = "You should write someone else and be more proactive.",
+            .pin = "<act_proactively />",
+        });
+    }
+    co_return "Success";
 }
 
 AFuture<> Worker::diaryDumpMessages() {

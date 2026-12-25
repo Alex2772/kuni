@@ -13,13 +13,13 @@ struct Prompts {
     AString stickerToText;
     AString antiRepeatPrompt;
     AString diarySave;
+    AString workingMemory;
     AString pageWrites;
     AString pageFeedback;
     AString memoryUpdates;
     AString telegramUpdateSource;
     AString entityExtract;
-    AString reasoningRecallPage;
-    AString reasoningRecallCheck;
+    AString reasoningRecallVerify;
     AString reasoningRecallReminder;
     AString pageLists;
 

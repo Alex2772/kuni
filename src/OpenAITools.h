@@ -1,14 +1,12 @@
 #pragma once
 #include <chrono>
+#include <functional>
 #include "AUI/Common/AString.h"
+#include "AUI/Common/AStringVector.h"
 #include "AUI/Common/AVector.h"
 #include "AUI/Json/AJson.h"
 #include "IOpenAIChat.h"
 #include "MetricsBreadcumbs.h"
-
-namespace page_injection {
-struct OpenChatInjection;
-}
 
 /**
  * @brief The default tool-call context: an empty conversation.
@@ -21,20 +19,10 @@ inline const IOpenAIChat::Session kEmptyTemporaryContext {};
 struct OpenAITools {
     struct Ctx {
         ALogger& logger = ALogger::global();
-        OpenAITools& tools;
+        const OpenAITools& tools;
         AJson args;
         const IOpenAIChat::Session& temporaryContext;
         const AVector<IOpenAIChat::Message::ToolCall>& allToolCalls;
-
-        /**
-         * @brief Where the chat-open handler reports what the conversation is about: the header line and the
-         *       page references it resolved.
-         * @details
-         * Set only when the handler runs as a notification's shortcut open (see processShortcutOpen): the
-         * handler fills it and the notification cycle composes the message around the returned body. A plain
-         * tool call passes null and composes its own result text.
-         */
-        page_injection::OpenChatInjection* openChatInjection = nullptr;
     };
     using Handler = std::function<AFuture<AString>(Ctx ctx)>;
 
@@ -85,13 +73,16 @@ struct OpenAITools {
         bool dedupWhenRepeated = false;
 
         Handler handler;
+
+        /** Checked at dispatch time. The tool schema is independent of its current availability. */
+        std::function<bool()> available;
     };
 
     OpenAITools(std::initializer_list<Tool> tools);
 
     /**
      * @brief Optional hook fired after each tool call handler completes successfully.
-     * Not called if the handler throws. Set by AppBase::updateTools to emit AppBase::toolCallFired.
+     * Not called if the handler throws. Set by AppBase::registerTools to emit AppBase::toolCallFired.
      * @param toolName name of the tool that was just executed.
      * @param duration wall-clock time spent inside the tool's handler (from dispatch to completion).
      */
@@ -101,14 +92,18 @@ struct OpenAITools {
         const AVector<IOpenAIChat::Message::ToolCall>& toolCalls,
         const _<MetricsBreadcumbs>& metricsBreadCumbs = nullptr,
         const IOpenAIChat::Session& temporaryContext = kEmptyTemporaryContext,
-        ALogger& logger = ALogger::global());
+        ALogger& logger = ALogger::global()) const;
 
     AJson asJson() const;
 
-    [[nodiscard]] AMap<AString, Tool> handlers() const { return mHandlers; }
-    [[nodiscard]] AMap<AString, Tool>& handlers() { return mHandlers; }
+    [[nodiscard]] const AMap<AString, Tool>& handlers() const { return mHandlers; }
+    [[nodiscard]] AStringVector unavailableNames() const;
 
     void insert(Tool tool) { mHandlers[tool.name] = std::move(tool); }
+    void insert(Tool tool, std::function<bool()> available) {
+        tool.available = std::move(available);
+        insert(std::move(tool));
+    }
     void insertIfNotContains(Tool tool) {
         if (mHandlers.contains(tool.name)) {
             return;

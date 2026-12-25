@@ -9,6 +9,7 @@
 #include <prompts.h>
 #include "tools/page_common.h"
 #include "util/diary_piece.h"
+#include "util/format_past_hours.h"
 #include "util/page_drafts.h"
 #include "util/visible_text.h"
 
@@ -145,7 +146,9 @@ saveDiaryDump(Diary& diary, AString llmSummartization, ASet<std::int64_t> contex
         }
         line = end == AStringView::NPOS ? dump.size() : end + 1;
     }
-    split << dump.substr(begin);
+    if (begin < dump.size()) {
+        split << dump.substr(begin);
+    }
     AVector<Diary::EntryEx> result;
     AVector<page_drafts::Draft> rejectedPages;
     AVector<memory_update::Update> savedCorrections;
@@ -354,64 +357,171 @@ diarySaveEntries(Diary& diary, AString summary, ASet<std::int64_t> contextIds,
     co_return std::move(dump.entries);
 }
 
+namespace diary_dump_detail {
+
+struct Section {
+    AStringView open;
+    AStringView close;
+};
+
+inline constexpr Section DIARY { .open = "<diary_dump>", .close = "</diary_dump>" };
+inline constexpr Section WORKING_MEMORY { .open = "<working_memory>", .close = "</working_memory>" };
+
+inline bool hasSectionMarker(AStringView response) {
+    return response.contains(DIARY.open) || response.contains(DIARY.close) ||
+           response.contains(WORKING_MEMORY.open) || response.contains(WORKING_MEMORY.close);
+}
+
+inline AOptional<AStringView> readSection(AStringView response, Section section, Section other) {
+    const auto start = response.find(section.open);
+    const auto end = response.find(section.close);
+    if (start == AStringView::NPOS || end == AStringView::NPOS || end < start + section.open.size() ||
+        response.find(section.open, start + section.open.size()) != AStringView::NPOS ||
+        response.find(section.close, end + section.close.size()) != AStringView::NPOS) {
+        return std::nullopt;
+    }
+    const auto begin = start + section.open.size();
+    const auto body = response.substr(begin, end - begin).trim();
+    if (hasSectionMarker(body)) {
+        return std::nullopt;
+    }
+    if (response.find(other.open) < start && response.find(other.close) > start) {
+        return std::nullopt;
+    }
+    return body;
+}
+
+inline AString workingMemoryPrompt(AStringView previousWorkingMemory) {
+    using namespace std::chrono_literals;
+    auto prompt = prompts().workingMemory;
+    prompt.replaceAll("{{TIMESPAN}}", formatPastHours(24h * 3));
+    prompt.replaceAll("{{PREVIOUS_WORKING_MEMORY}}", previousWorkingMemory);
+    return prompt;
+}
+
+inline AOptional<AString> workingMemoryFromReply(AStringView reply) {
+    if (reply.contains("tool_calls") || reply.contains("#diary_search") || reply.contains("#diary_read") ||
+        hasSectionMarker(reply)) {
+        return std::nullopt;
+    }
+    auto memory = AString(reply);
+    memory.removeAll("<things_to_remember>");
+    memory.removeAll("</things_to_remember>");
+    if (memory.trim().empty()) {
+        return std::nullopt;
+    }
+    return AString(memory.trim());
+}
+
+inline AFuture<IOpenAIChat::Message> requestDiarySection(
+    IOpenAIChat& openAI, const IOpenAIChat::Params& params, IOpenAIChat::Session& context) {
+    for (auto attempt = 0; attempt < 2; ++attempt) {
+        auto reply = co_await openAI.chat(params, context);
+        if (!reply.choices.empty()) {
+            auto& choice = reply.choices.front();
+            if (!choice.message.content.trim().empty() && !hasSectionMarker(choice.message.content) &&
+                choice.message.tool_calls.empty() && choice.finish_reason != "length") {
+                co_return std::move(choice.message);
+            }
+        }
+        context.last().content += "\nTools are unavailable. Return only the diary pieces.";
+    }
+    throw AException("The diary dump did not contain usable diary pieces");
+}
+
+inline AFuture<AOptional<AString>> recoverWorkingMemory(
+    IOpenAIChat& openAI, const IOpenAIChat::Params& params, IOpenAIChat::Session context, AString prompt) {
+    context.last().content = std::move(prompt);
+    try {
+        const auto reply = co_await openAI.chat(params, std::move(context));
+        if (!reply.choices.empty()) {
+            const auto& choice = reply.choices.front();
+            if (choice.message.tool_calls.empty() && choice.finish_reason != "length") {
+                if (auto memory = workingMemoryFromReply(choice.message.content)) {
+                    co_return memory;
+                }
+            }
+        }
+        ALogger::warn("diarySaveEntries") << "Working memory recovery returned no usable text";
+    } catch (const AException& e) {
+        ALogger::warn("diarySaveEntries") << "Working memory recovery failed: " << e.getMessage();
+    }
+    co_return std::nullopt;
+}
+
+}   // namespace diary_dump_detail
+
+struct DiaryDumpResult {
+    AVector<Diary::EntryEx> entries;
+    AOptional<AString> workingMemory;
+};
+
 /**
- * @brief Asks the LLM to write diary entries from the given context, then persists them to the diary.
- *
- * Sends `config::DIARY_PROMPT` to the LLM, splits the response by `---`, runs a plagiarism
- * check against the existing diary, and saves non-duplicate entries. `Page:` pieces are stored
- * as pages, `Users:` lines are validated against the ids of the dumped context.
- *
- * @param openAI      The OpenAI chat instance to use for inference.
- * @param diary       The diary to save entries to.
- * @param context     The conversation context. The DIARY_PROMPT USER message is appended to it in-place.
- * @param chatParams  Chat parameters (system prompt, etc.). Tools should NOT be included.
- * @param contextIds  The numeric ids that occur in the dumped context, collected by the application
- *                    (`llmui::collectContextIds`). The save path validates the `Users:` line against them
- *                    and knows nothing about where the numbers come from.
- * @param tail        The page list the nightly pass left for her (`page_lifecycle::takeDumpTail`): rendered
- *                    through `prompts/page_lists.md` and appended to the tail of the dump prompt — the only
- *                    place new information may go mid-session. Empty when there is no list, and the prompt is
- *                    then exactly what it is without the lifecycle. After the dump is saved,
- *                    `pages.list_acted` is journaled with the listed pages she wrote and those she did not.
- *
- * @return Saved diary entries.
+ * @brief Writes the diary and optionally refreshes working memory using the same snapshot of the conversation.
+ * @details A missing or malformed response section is requested by itself before it can affect stored memory.
+ *          Page edits, updates and diary entries all go through the ordinary dump validation.
  */
-// the tail is owned by the frame as well: this overload forwards it to the coroutine above, which reads it after
-// a suspension — see the comment there (Alex2772, 14 Dec 2026)
-inline AFuture<AVector<Diary::EntryEx>> diarySaveEntries(
+inline AFuture<DiaryDumpResult> diaryDump(
     Diary& diary,
     IOpenAIChat::Session context,
     IOpenAIChat::Params chatParams,
     ASet<std::int64_t> contextIds,
-    page_lifecycle::DumpTail tail = {},
-    memory_update::SourceChannel updateSource = {}) {
+    page_lifecycle::DumpTail tail,
+    memory_update::SourceChannel updateSource,
+    AOptional<AString> previousWorkingMemory) {
+    using namespace diary_dump_detail;
     page_drafts::retryWrites(diary);
-    AString prompt = prompts().diarySave;
+    AString diaryPrompt = prompts().diarySave;
     if (!tail.prompt.empty()) {
-        prompt += "\n\n" + tail.prompt;
+        diaryPrompt += "\n\n" + tail.prompt;
     }
     if (updateSource.verify) {
-        prompt += "\n\n" + prompts().memoryUpdates + "\n\n" + updateSource.instructions;
+        diaryPrompt += "\n\n" + prompts().memoryUpdates + "\n\n" + updateSource.instructions;
     }
-    prompt += "\n\n" + prompts().pageWrites;
+    diaryPrompt += "\n\n" + prompts().pageWrites;
     auto pageRevisionsRead = page_edits::readRevisions(context);
     context << IOpenAIChat::Message {
         .role = IOpenAIChat::Message::Role::USER,
-        .content = std::move(prompt),
+        .content = diaryPrompt,
     };
 
-naxyi:
-    IOpenAIChat::Response botAnswer = co_await diary.openAI()->chat(chatParams, context);
-    if (botAnswer.choices.at(0).message.content.empty()) {
-        context << std::move(botAnswer.choices.at(0).message);
-        context << IOpenAIChat::Message {
-            .role = IOpenAIChat::Message::Role::USER,
-            .content = "Tools are not available; write the summary without tools.",
-        };
-        goto naxyi;
+    AString memoryPrompt;
+    IOpenAIChat::Message answer;
+    AOptional<AString> diaryPieces;
+    AOptional<AString> workingMemory;
+    if (previousWorkingMemory) {
+        memoryPrompt = workingMemoryPrompt(*previousWorkingMemory);
+        context.last().content += "\n\n" + memoryPrompt;
+        context.last().content +=
+            "\n\nReturn both sections, with nothing outside them. Put all diary pieces (including Page: and "
+            "Update: pieces) inside {} and {}, using the diary formatting rules within that section. Leave "
+            "it empty only if there are no diary pieces to write. Put only the working memory Markdown "
+            "inside {} and {}."_format(DIARY.open, DIARY.close, WORKING_MEMORY.open, WORKING_MEMORY.close);
+        auto reply = co_await diary.openAI()->chat(chatParams, context);
+        if (!reply.choices.empty() && reply.choices.front().message.tool_calls.empty()) {
+            answer = std::move(reply.choices.front().message);
+            if (const auto section = readSection(answer.content, DIARY, WORKING_MEMORY)) {
+                diaryPieces = AString(*section);
+            }
+            if (const auto section = readSection(answer.content, WORKING_MEMORY, DIARY)) {
+                workingMemory = workingMemoryFromReply(*section);
+            }
+        }
+        if (!diaryPieces || !workingMemory) {
+            ALogger::info("diarySaveEntries") << "Combined dump recovery diary=" << !diaryPieces
+                                              << " working_memory=" << !workingMemory;
+        }
     }
-    auto dump = co_await saveDiaryDump(diary, botAnswer.choices.at(0).message.content, std::move(contextIds),
-                                      std::move(tail), std::move(updateSource), pageRevisionsRead);
+    if (!diaryPieces) {
+        context.last().content = std::move(diaryPrompt);
+        answer = co_await requestDiarySection(*diary.openAI(), chatParams, context);
+        diaryPieces = answer.content;
+    }
+    auto dump = co_await saveDiaryDump(diary, std::move(*diaryPieces), std::move(contextIds), std::move(tail),
+                                      std::move(updateSource), pageRevisionsRead);
+    if (previousWorkingMemory && !workingMemory) {
+        workingMemory = co_await recoverWorkingMemory(*diary.openAI(), chatParams, context, std::move(memoryPrompt));
+    }
     auto repairs = page_drafts::repairs(diary, dump.rejectedPages, pageRevisionsRead);
     for (auto& repair : repairs) {
         if (repair.target && (dump.updatedPageIds.contains(*repair.target->id()) ||
@@ -420,7 +530,7 @@ naxyi:
         }
     }
     if (!repairs.empty()) {
-        context << botAnswer.choices.at(0).message;
+        context << std::move(answer);
         context << IOpenAIChat::Message { .role = IOpenAIChat::Message::Role::USER,
                                          .content = page_drafts::feedbackPrompt(repairs) };
         try {
@@ -432,6 +542,18 @@ naxyi:
             ALogger::warn("PageDrafts") << "Could not complete page feedback: " << e.getMessage();
         }
     }
+    co_return DiaryDumpResult { .entries = std::move(dump.entries), .workingMemory = std::move(workingMemory) };
+}
+
+inline AFuture<AVector<Diary::EntryEx>> diarySaveEntries(
+    Diary& diary,
+    IOpenAIChat::Session context,
+    IOpenAIChat::Params chatParams,
+    ASet<std::int64_t> contextIds,
+    page_lifecycle::DumpTail tail = {},
+    memory_update::SourceChannel updateSource = {}) {
+    auto dump = co_await diaryDump(diary, std::move(context), std::move(chatParams), std::move(contextIds),
+                                  std::move(tail), std::move(updateSource), std::nullopt);
     co_return std::move(dump.entries);
 }
 

@@ -3,7 +3,7 @@
 //
 // Strategy:
 //   - Use a minimal AppBase subclass (PrometheusTestHarness) that:
-//       * wires onAfterToolCall → emit toolCallFired   (mirrors what App::updateTools does in main.cpp)
+//       * wires onAfterToolCall → emit toolCallFired   (mirrors what App::registerTools does in main.cpp)
 //       * exposes a "my_tool" handler that completes successfully
 //       * provides the mandatory "wait" tool to let the main loop stop
 //   - Use a stub IExporter subclass (SpyExporter) that records every ToolCallEvent
@@ -94,8 +94,8 @@ public:
     }
 
 protected:
-    void updateTools(OpenAITools& actions, const IOpenAIChat::Session& temporaryContext) override {
-        AppBase::updateTools(actions, temporaryContext);
+    void registerTools(OpenAITools& actions, AStringView sessionId) override {
+        AppBase::registerTools(actions, sessionId);
 
         actions.insert({
             .name = "my_tool",
@@ -219,8 +219,8 @@ TEST_F(PrometheusUnitTest, ToolCallFiredNotEmittedOnToolException) {
     public:
         explicit ThrowingHarness(_<IOpenAIChat> ai) : PrometheusTestHarness(std::move(ai)) {}
     protected:
-        void updateTools(OpenAITools& actions, const IOpenAIChat::Session& temporaryContext) override {
-            PrometheusTestHarness::updateTools(actions, temporaryContext);
+        void registerTools(OpenAITools& actions, AStringView sessionId) override {
+            PrometheusTestHarness::registerTools(actions, sessionId);
             // Insert a tool that throws
             actions.insert({
                 .name = "throwing_tool",
@@ -299,13 +299,13 @@ TEST_F(PrometheusUnitTest, ToolCallFiredlastOpenedChatLastMessageTime) {
         .WillOnce(::testing::Return(makeMyToolResponse()))
         .WillOnce(::testing::Return(makeWaitResponse()));
 
-    // A harness that populates lastOpenedChatLastMessageTime (mirrors main.cpp's App::updateTools)
+    // A harness that populates lastOpenedChatLastMessageTime (mirrors main.cpp's App::registerTools)
     class TimedHarness : public PrometheusTestHarness {
     public:
         explicit TimedHarness(_<IOpenAIChat> ai) : PrometheusTestHarness(std::move(ai)) {}
     protected:
-        void updateTools(OpenAITools& actions, const IOpenAIChat::Session& temporaryContext) override {
-            PrometheusTestHarness::updateTools(actions, temporaryContext);
+        void registerTools(OpenAITools& actions, AStringView sessionId) override {
+            PrometheusTestHarness::registerTools(actions, sessionId);
             actions.insert({
                 .name = "my_tool",
                 .description = "Test tool",

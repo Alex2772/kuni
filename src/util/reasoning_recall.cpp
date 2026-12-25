@@ -361,72 +361,82 @@ ReasoningRecall::verifyCandidates(_<Work> work, AVector<std::size_t> shortlist) 
     if (shortlist.empty()) {
         co_return std::nullopt;
     }
+
+    AStringVector reasonSpans;
+    const auto spanId = [&](AStringView span) -> AOptional<std::int64_t> {
+        if (!hasQuote(work->reasoning, span)) {
+            return std::nullopt;
+        }
+        const auto found = std::ranges::find_if(reasonSpans, [&](AStringView existing) { return existing == span; });
+        if (found != reasonSpans.end()) {
+            return std::distance(reasonSpans.begin(), found) + 1;
+        }
+        reasonSpans << AString(span);
+        return std::ssize(reasonSpans);
+    };
+    const auto end = work->words[std::min(work->words.size(), OPENING_WORDS) - 1].end;
+    const auto openingSpan = spanId(AStringView(work->reasoning).substr(0, end));
+
     AJson::Array cards;
+    AVector<AVector<std::int64_t>> cardSpans;
     for (auto i : shortlist) {
         const auto& page = work->pages[i];
         const auto& rank = work->ranks[i];
+        AVector<std::int64_t> ids;
+        if (openingSpan) {
+            ids << *openingSpan;
+        }
+        for (auto witness : { AStringView(rank.openingWitness), AStringView(rank.witness) }) {
+            if (const auto id = spanId(witness); id && !ids.contains(*id)) {
+                ids << *id;
+            }
+        }
         cards << AJson(AJson::Object {
           { "title", page.title },
           { "aliases", aui::to_json(page.aliases) },
           { "excerpt", page.excerpt },
-          { "matched_window", rank.instructed > rank.semantic ? rank.openingWitness : rank.witness },
+          { "span_ids", aui::to_json(ids) },
         });
-    }
-    const auto end = work->words[std::min(work->words.size(), OPENING_WORDS) - 1].end;
-    const AString openingReasoning(work->reasoning.bytes().substr(0, end));
-    AJson::Object scoped {
-        { "opening_reasoning", openingReasoning },
-        { "current_reasoning", work->reasoning },
-        { "candidates", std::move(cards) },
-    };
-    const auto chosen = co_await verify(work->openAI, work->verifier, prompts().reasoningRecallPage, std::move(scoped));
-    if (!chosen.isObject() || !chosen.contains("page")) {
-        co_return std::nullopt;
-    }
-    const auto title = chosen["page"].asStringOpt().valueOr("");
-    if (title.empty()) {
-        co_return std::nullopt;
-    }
-    const auto page = std::ranges::find_if(shortlist, [&](auto index) { return work->pages[index].title == title; });
-    if (page == shortlist.end() ||
-        std::ranges::count_if(shortlist, [&](auto index) { return work->pages[index].title == title; }) != 1) {
-        co_return std::nullopt;
-    }
-
-    const auto& selected = work->pages[*page];
-    const auto& rank = work->ranks[*page];
-    AStringVector reasonSpans;
-    for (const auto& span : { openingReasoning, rank.openingWitness, rank.witness }) {
-        if (!reasonSpans.contains(span) && hasQuote(work->reasoning, span)) {
-            reasonSpans << span;
-        }
+        cardSpans << std::move(ids);
     }
     if (reasonSpans.empty()) {
         co_return std::nullopt;
     }
-    const auto check = co_await verify(
+
+    const auto chosen = co_await verify(
         work->openAI,
         work->verifier,
-        prompts().reasoningRecallCheck,
+        prompts().reasoningRecallVerify,
         AJson::Object {
-          { "opening_reasoning", openingReasoning },
           { "current_reasoning", work->reasoning },
+          { "opening_span", openingSpan.valueOr(0) },
           { "reason_spans", aui::to_json(reasonSpans) },
-          { "source_title", title },
-          { "source_excerpt", selected.excerpt },
+          { "candidates", std::move(cards) },
         });
-    if (!check.isObject() || !check.contains("lookup") || !check["lookup"].isBool() || !check["lookup"].asBool() ||
-        !check.contains("quote") || !check.contains("reason_span")) {
+    if (!chosen.isObject() || !chosen.contains("lookup") || !chosen["lookup"].isBool() || !chosen["lookup"].asBool() ||
+        !chosen.contains("page") || !chosen.contains("quote") || !chosen.contains("reason_span")) {
         co_return std::nullopt;
     }
-    const auto confirmedQuote = check["quote"].asStringOpt().valueOr("");
-    const auto reasonSpan = check["reason_span"].asLongIntOpt().valueOr(0);
-    if (reasonSpan <= 0 || std::size_t(reasonSpan) > reasonSpans.size() || !hasQuote(selected.excerpt, confirmedQuote)) {
+    const auto title = chosen["page"].asStringOpt().valueOr("");
+    const auto reasonSpan = chosen["reason_span"].asLongIntOpt().valueOr(0);
+    if (title.empty() || reasonSpan <= 0) {
+        co_return std::nullopt;
+    }
+
+    const auto hasTitle = [&](std::size_t index) { return work->pages[index].title == title; };
+    const auto page = std::ranges::find_if(shortlist, hasTitle);
+    if (page == shortlist.end() || std::ranges::count_if(shortlist, hasTitle) != 1) {
+        co_return std::nullopt;
+    }
+    const auto& selected = work->pages[*page];
+    const auto quote = chosen["quote"].asStringOpt().valueOr("");
+    const auto& spans = cardSpans[std::distance(shortlist.begin(), page)];
+    if (!spans.contains(reasonSpan) || !hasQuote(selected.excerpt, quote)) {
         co_return std::nullopt;
     }
     co_return Match {
         .fileName = selected.fileName,
         .excerpt = selected.excerpt,
-        .quote = confirmedQuote,
+        .quote = quote,
     };
 }

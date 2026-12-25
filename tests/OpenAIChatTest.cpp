@@ -7,6 +7,19 @@
 #include "AUI/Thread/AEventLoop.h"
 #include "config.h"
 #include "util/cosine_similarity.h"
+#include "util/openai_streaming.h"
+
+TEST(OpenAIChat, RepeatedStreamingFinishReasonStaysCanonical) {
+    using util::openai_streaming::StreamingChunk;
+    const StreamingChunk chunk { .choices = { { .finish_reason = "tool_calls" } } };
+    AVector<IOpenAIChat::Response::Choice> choices;
+
+    chunk.collectTo(choices);
+    chunk.collectTo(choices);
+
+    ASSERT_EQ(choices.size(), 1u);
+    EXPECT_EQ(choices.front().finish_reason, "tool_calls");
+}
 
 
 TEST(OpenAIChat, ParseResponseOpenRouter1) {

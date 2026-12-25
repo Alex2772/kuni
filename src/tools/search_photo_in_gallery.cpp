@@ -24,7 +24,7 @@ constexpr size_t MIN_DESC_LENGTH = 70;
 AMap<APath /* file */, GalleryEntry> gCachedDatabase;
 }
 
-OpenAITools::Tool tools::searchPhotoInGallery(_<IOpenAIChat> openAI, const IOpenAIChat::Session& session) {
+OpenAITools::Tool tools::searchPhotoInGallery(_<IOpenAIChat> openAI) {
     return {
         .name = "search_photo_in_gallery",
         .description = "Searches for previously taken photos by the given query. "
@@ -43,7 +43,7 @@ OpenAITools::Tool tools::searchPhotoInGallery(_<IOpenAIChat> openAI, const IOpen
                     },
                 .required = {"photo_desc"},
             },
-        .handler = [openAI = std::move(openAI), &session](OpenAITools::Ctx ctx) -> AFuture<AString> {
+        .handler = [openAI = std::move(openAI)](OpenAITools::Ctx ctx) -> AFuture<AString> {
             auto photoDesc = ctx.args["photo_desc"].asStringOpt().valueOrException("photo_desc is required");
             const auto queryEmbedding = co_await openAI->embedding({ .config = config().embedding }, photoDesc);
             const auto files = APath("data/gallery").listDir(AFileListFlags::REGULAR_FILES);
@@ -106,7 +106,7 @@ OpenAITools::Tool tools::searchPhotoInGallery(_<IOpenAIChat> openAI, const IOpen
                     continue;
                 }
                 AString tag = "<result filename=\"{}\">"_format(i.filename.filename());
-                if (ranges::any_of(session, [&](const IOpenAIChat::Message& msg) {
+                if (ranges::any_of(ctx.temporaryContext, [&](const IOpenAIChat::Message& msg) {
                     return msg.content.contains(tag);
                 })) {
                     continue;

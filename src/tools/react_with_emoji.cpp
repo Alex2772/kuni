@@ -6,7 +6,7 @@
 
 #include "util/json_utils.h"
 
-OpenAITools::Tool tools::reactWithEmoji(_<ITelegramClient> telegram, _<td::td_api::chat> chat) {
+OpenAITools::Tool tools::reactWithEmoji(_<ITelegramClient> telegram, ChatTarget target) {
     return {
         .name = "react_with_emoji",
         .description = "Add an emoji reaction to a message. You can use only one of these emojis only: "
@@ -18,7 +18,8 @@ OpenAITools::Tool tools::reactWithEmoji(_<ITelegramClient> telegram, _<td::td_ap
             },
             .required = {"message_id", "emoji"},
         },
-        .handler = [telegram = std::move(telegram), chat = std::move(chat)](OpenAITools::Ctx ctx) -> AFuture<AString> {
+        .handler = [telegram = std::move(telegram), target = std::move(target)](OpenAITools::Ctx ctx) -> AFuture<AString> {
+            const auto chat = target();
             if (ctx.args.contains("chat_id")) {
                 if (ctx.args["chat_id"].asLongInt() != chat->id_) {
                     co_return "Error: you can't send messages to other chats. Open them first. You are currently in chat \"{}\""_format(chat->title_);

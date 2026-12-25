@@ -73,7 +73,7 @@ static AString removeControlCharacters(AString input) {
 }
 
 AFuture<IOpenAIChat::Session> OpenAITools::handleToolCalls(const AVector<IOpenAIChat::Message::ToolCall>& toolCalls,
-    const _<MetricsBreadcumbs>& metricsBreadCumbs, const IOpenAIChat::Session& temporaryContext, ALogger& logger) {
+    const _<MetricsBreadcumbs>& metricsBreadCumbs, const IOpenAIChat::Session& temporaryContext, ALogger& logger) const {
     logger.trace("OpenAITools") << "handleToolCalls";
     IOpenAIChat::Session result;
     // misc.tools_dedup: canonical keys of the calls this batch has already answered - two identical calls in one
@@ -85,7 +85,8 @@ AFuture<IOpenAIChat::Session> OpenAITools::handleToolCalls(const AVector<IOpenAI
             .role = IOpenAIChat::Message::Role::TOOL,
             .content = removeControlCharacters(co_await [&]() -> AFuture<AString> {
                 try {
-                    if (auto c = mHandlers.contains(toolCall.function.name)) {
+                    if (auto c = mHandlers.contains(toolCall.function.name);
+                        c && (!c->second.available || c->second.available())) {
                         AOptional<AJson> parsedArgs;
                         if (dedupEnabled && c->second.dedupWhenRepeated) {
                             if (auto args = context_dedup::parseArguments(toolCall.function.arguments)) {
@@ -143,4 +144,14 @@ AJson OpenAITools::asJson() const {
             {"function", aui::to_json(tool.second) },
         };
     }) | ranges::to<AJson::Array>();
+}
+
+AStringVector OpenAITools::unavailableNames() const {
+    AStringVector result;
+    for (const auto& [name, tool] : mHandlers) {
+        if (tool.available && !tool.available()) {
+            result << name;
+        }
+    }
+    return result;
 }

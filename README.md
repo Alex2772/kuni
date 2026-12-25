@@ -26,6 +26,10 @@ Feel free to chat and ask questions:
 - C++20 CMake-based project with heavy usage of modern C++ features such as coroutines
 - Uses [tdlib](https://core.telegram.org/tdlib) for Telegram API access
 
+The worker publishes the same tool schema on every conversation request so the provider can reuse its prompt
+prefix. Opening a chat changes which operations are available. The tool dispatcher checks that state before it
+runs a handler.
+
 # Human behavior replication
 
 ## Emotions/fellings
@@ -89,8 +93,9 @@ message-probe cards; the reasoning never mixes into the message probe's query.
 `misc.diary_injection_max_age_days` (0, the default, meaning no limit) caps how old an injected entry card may be —
 the message probe's, the reasoning probe's and the explicit-question evidence; the page cards are unaffected.
 
-`misc.diary_injection_streaming_reasoning` searches over the current response as the model reasons. A verified page
-can trigger a replay before the worker runs any tools. To continue from the draft instead, set
+`misc.diary_injection_streaming_reasoning` searches over the current response as the model reasons. The diary model
+selects at most one page per call, citing an excerpt and a matching span of reasoning. The kernel checks both citations
+before the page can trigger a replay. To continue from the draft instead, set
 `misc.diary_injection_reasoning_continuation_rounds` to the maximum number of extra requests per notification. Each
 round puts the draft's `reasoning_content` and a technical user message carrying a `<system_reminder>` with a new
 card at the end of the request. The reminder describes a spontaneous, private recollection from the character's
@@ -390,8 +395,8 @@ conversation's context.
 memory — things that matter for 1–3 days but aren't important enough to be permanently stored in the diary.
 
 On each session start, the working memory file is loaded and injected into the AI's context as
-`<things_to_remember>`. When the context is dumped to the diary (`diaryDumpMessages`), the system asks the LLM
-to produce an updated working memory by:
+`<things_to_remember>`. A diary dump asks the LLM for both diary pieces and updated working memory in one request.
+`prompts/working_memory.md` guides the model to update working memory by:
 
 - Preserving all unfinished tasks, promises, and reminders from the previous working memory.
 - Encouraging to revisit chats in question.
@@ -401,8 +406,8 @@ to produce an updated working memory by:
 - Preserved between program launches.
 - Always included in the context, so Kuni always remember about them.
 
-The new working memory is then written back to `data/working_memory.md`, overwriting the old one. This allows Kuni
-to remember short-term obligations across restarts and preserving its state (including emotions).
+A missing response section gets its own request. If the working memory remains unusable, Kuni keeps the previous
+`data/working_memory.md`.
 
 ## Thoughts
 

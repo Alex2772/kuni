@@ -4,5 +4,5 @@
 #include "telegram/ITelegramClient.h"
 
 namespace tools {
-OpenAITools::Tool viewMessagesAround(_<ITelegramClient> telegram, _<IOpenAIChat> openAI, const IOpenAIChat::Session& temporaryContext);
+OpenAITools::Tool viewMessagesAround(_<ITelegramClient> telegram, _<IOpenAIChat> openAI);
 }

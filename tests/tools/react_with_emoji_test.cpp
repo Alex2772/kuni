@@ -104,6 +104,42 @@ TEST(ReactWithEmojiTest, WrongChatId) {
     EXPECT_TRUE(result.contains("Test Chat")) << "result = " << result;
 }
 
+TEST(ReactWithEmojiTest, RegisteredToolFollowsCurrentChat) {
+    auto telegram = _new<TelegramMock>();
+    auto chat = makeChat(12345, "First Chat");
+    const auto tool = tools::reactWithEmoji(telegram, tools::ChatTarget{ [&] { return chat; } });
+    OpenAITools actions{ tool };
+    const auto schema = AJson::toString(actions.asJson());
+
+    testing::InSequence order;
+    const auto expectReaction = [&](std::int64_t chatId) {
+        EXPECT_CALL(*telegram, sendQuery(testing::_))
+            .WillOnce([chatId](td::td_api::object_ptr<td::td_api::Function> query) -> AFuture<ITelegramClient::Object> {
+                EXPECT_EQ(query->get_id(), td::td_api::addMessageReaction::ID);
+                const auto& reaction = static_cast<const td::td_api::addMessageReaction&>(*query);
+                EXPECT_EQ(reaction.chat_id_, chatId);
+                co_return td::td_api::make_object<td::td_api::ok>();
+            });
+    };
+    expectReaction(12345);
+    expectReaction(67890);
+
+    const auto react = [&](int chatId) {
+        return util::await_synchronously(tool.handler({
+            .tools = actions,
+            .args = AJson::Object{{"chat_id", chatId}, {"message_id", 42}, {"emoji", "🔥"}},
+            .temporaryContext = emptySession(),
+            .allToolCalls = noToolCalls(),
+        }));
+    };
+
+    EXPECT_TRUE(react(12345).contains("added successfully"));
+    chat = makeChat(67890, "Second Chat");
+    EXPECT_TRUE(react(12345).contains("Second Chat"));
+    EXPECT_TRUE(react(67890).contains("added successfully"));
+    EXPECT_EQ(AJson::toString(actions.asJson()), schema);
+}
+
 // ===========================================================================
 // reactWithEmoji – Missing message_id throws
 // ===========================================================================

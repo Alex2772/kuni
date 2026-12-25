@@ -86,10 +86,10 @@ OpenAITools::Tool tools::stickers::save(_<ITelegramClient> telegram) {
     };
 }
 
-OpenAITools::Tool tools::stickers::send(_<ITelegramClient> telegram, _<td::td_api::chat> chat) {
+OpenAITools::Tool tools::stickers::send(_<ITelegramClient> telegram, ChatTarget target) {
     return {
         .name = "sticker_send",
-        .description = "Sends specified sticker to \"{}\" chat"_format(chat->title_),
+        .description = "Sends the specified sticker to the current chat.",
         .parameters = {
             .properties = {
                 {"sticker_id", {.type = "string", .description = "sticker_id of the sticker you would like to send"}},
@@ -103,7 +103,8 @@ OpenAITools::Tool tools::stickers::send(_<ITelegramClient> telegram, _<td::td_ap
             },
             .required = {"sticker_id", "reply_to_message_id"},
         },
-        .handler = [telegram = std::move(telegram), chat = std::move(chat)](OpenAITools::Ctx ctx) -> AFuture<AString> {
+        .handler = [telegram = std::move(telegram), target = std::move(target)](OpenAITools::Ctx ctx) -> AFuture<AString> {
+            const auto chat = target();
             const auto stickerId = util::jsonAsLongInt(ctx.args["sticker_id"]).valueOrException("sticker_id integer required");
             const auto replyTo = util::jsonAsLongInt(ctx.args["reply_to_message_id"]).valueOr(0);
             if (stickerId == 0) {

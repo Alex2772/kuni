@@ -23,23 +23,12 @@ static constexpr auto LOG_TAG = "tools::sendTelegramMessage";
 using namespace std::chrono_literals;
 extern std::default_random_engine gRandomEngine;
 
-OpenAITools::Tool tools::sendTelegramMessage(
-    _<ITelegramClient> telegram,
-    _<IOpenAIChat> openAI,
-    _<td::td_api::chat> chat,
-    _<td::td_api::array<td::td_api::object_ptr<td::td_api::message>>> messages,
-    SendTelegramMessageOpts opts) {
-
-    struct State {
-        int messagesInARow = 0;
-        int64_t lastReplyToMessageId = 0;
-    };
-
+OpenAITools::Tool tools::sendTelegramMessage(OpenAITools::Handler handler) {
     return {
         .name = "send_telegram_message",
-        .description = "Sends a message to the \"{}\" chat. Requirements:\n"
-           "- you should send multiple small short messgaes. "
-           "Example: (1) \"hi~\", (2) \"how are you?~\". 1-5 words."_format(chat->title_),
+        .description = "Sends a message to the current chat. Requirements:\n"
+           "- you should send multiple small short messages. "
+           "Example: (1) \"hi~\", (2) \"how are you?~\". 1-5 words.",
         .parameters =
             {
                 .properties =
@@ -53,8 +42,8 @@ OpenAITools::Tool tools::sendTelegramMessage(
                         {"photo_filename", {
                             .type = "string",
                             .description = "Attaches a photo with the given filename. Filename can be "
-                            "obtained by #take_photo or #search_photo_in_gallery tool; althrough you can attach any"
-                            "file as soon as their filename is correct. Pass null if not attaching a photo.",
+                            "obtained by #take_photo or #search_photo_in_gallery. You can attach any "
+                            "file as soon as the filename is correct. Pass null if not attaching a photo.",
                             .nullable = true},
                         },
                         {"audio_filename", {
@@ -71,15 +60,41 @@ OpenAITools::Tool tools::sendTelegramMessage(
                             .nullable = true},
                         },
                     },
-                .required = {},
+                .required = {"text", "photo_filename", "audio_filename", "reply_to_message_id"},
             },
-        .handler = [telegram = std::move(telegram),
-                    openAI = std::move(openAI),
-                    chat = std::move(chat),
-                    state = _new<State>(0),
-                    messages = std::move(messages),
-                    opts = std::move(opts)
-                    ](OpenAITools::Ctx ctx) -> AFuture<AString> {
+        .handler = std::move(handler),
+    };
+}
+
+OpenAITools::Tool tools::sendTelegramMessage(
+    _<ITelegramClient> telegram,
+    _<IOpenAIChat> openAI,
+    _<td::td_api::chat> chat,
+    _<td::td_api::array<td::td_api::object_ptr<td::td_api::message>>> messages,
+    SendTelegramMessageOpts opts) {
+    return sendTelegramMessage(sendTelegramMessageHandler(
+        std::move(telegram), std::move(openAI), std::move(chat), std::move(messages), std::move(opts)));
+}
+
+OpenAITools::Handler tools::sendTelegramMessageHandler(
+    _<ITelegramClient> telegram,
+    _<IOpenAIChat> openAI,
+    _<td::td_api::chat> chat,
+    _<td::td_api::array<td::td_api::object_ptr<td::td_api::message>>> messages,
+    SendTelegramMessageOpts opts) {
+
+    struct State {
+        int messagesInARow = 0;
+        int64_t lastReplyToMessageId = 0;
+    };
+
+    return OpenAITools::Handler {
+        [telegram = std::move(telegram),
+         openAI = std::move(openAI),
+         chat = std::move(chat),
+         state = _new<State>(0),
+         messages = std::move(messages),
+         opts = std::move(opts)](OpenAITools::Ctx ctx) -> AFuture<AString> {
             if (opts.maxPossibleMessagesInARow) {
                 if (state->messagesInARow >= *opts.maxPossibleMessagesInARow) {
                     // stupid AI can't recognize it spams messages despite the warning

@@ -7,5 +7,5 @@
 namespace tools {
 OpenAITools::Tool getTelegramChats(_<ITelegramClient> telegram,
                                    _<IOpenAIChat> openAI,
-                                   bool isActingProactively);
+                                   std::function<bool()> isActingProactively);
 }

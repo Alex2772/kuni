@@ -18,7 +18,7 @@ constexpr int32_t DEFAULT_AFTER = 10;
 constexpr int32_t MAX_TOTAL = 50;
 }   // namespace
 
-OpenAITools::Tool tools::viewMessagesAround(_<ITelegramClient> telegram, _<IOpenAIChat> openAI, const IOpenAIChat::Session& temporaryContext) {
+OpenAITools::Tool tools::viewMessagesAround(_<ITelegramClient> telegram, _<IOpenAIChat> openAI) {
     return {
         .name = "view_messages_around",
         .description =
@@ -38,7 +38,7 @@ OpenAITools::Tool tools::viewMessagesAround(_<ITelegramClient> telegram, _<IOpen
                     },
                 .required = {"chat_id", "message_id"},
             },
-        .handler = [telegram = std::move(telegram), openAI = std::move(openAI), &temporaryContext](OpenAITools::Ctx ctx) -> AFuture<AString> {
+        .handler = [telegram = std::move(telegram), openAI = std::move(openAI)](OpenAITools::Ctx ctx) -> AFuture<AString> {
             auto chatId = util::jsonAsLongInt(ctx.args["chat_id"]).valueOrException("chat_id integer is required");
             auto messageId = util::jsonAsLongInt(ctx.args["message_id"]).valueOrException("message_id integer is required");
 
@@ -93,7 +93,7 @@ OpenAITools::Tool tools::viewMessagesAround(_<ITelegramClient> telegram, _<IOpen
             // presentation conventions elsewhere in the codebase.
             for (auto& msg : response->messages_ | ranges::view::reverse) {
                 AStringView xmlTag = msg->id_ == serverMessageId ? "message target" : "message";
-                result += co_await llmui::formatChatHistoryMessage(*telegram, *msg, *chat, *openAI, temporaryContext, xmlTag);
+                result += co_await llmui::formatChatHistoryMessage(*telegram, *msg, *chat, *openAI, ctx.temporaryContext, xmlTag);
             }
             result += "</messages_around>\n";
 

@@ -83,8 +83,7 @@ TEST(GetChatPhotoTest, NoPhoto) {
     EXPECT_CALL(*telegram, sendQuery(testing::_)).Times(0);
     EXPECT_CALL(*openAI, chatStreaming(testing::_, testing::_)).Times(0);
 
-    IOpenAIChat::Session temporaryContext;
-    auto tool = tools::getChatPhoto(std::move(telegram), std::move(openAI), std::move(chat), temporaryContext);
+    auto tool = tools::getChatPhoto(std::move(telegram), std::move(openAI), std::move(chat));
 
     OpenAITools tools{};
     auto result = util::await_synchronously(tool.handler({
@@ -146,8 +145,7 @@ TEST(GetChatPhotoTest, HasPhotoSuccess) {
         .Times(1)
         .WillOnce(testing::Return(std::move(fakeStreaming)));
 
-    IOpenAIChat::Session temporaryContext;
-    auto tool = tools::getChatPhoto(std::move(telegram), std::move(openAI), std::move(chat), temporaryContext);
+    auto tool = tools::getChatPhoto(std::move(telegram), std::move(openAI), std::move(chat));
 
     OpenAITools tools{};
     auto result = util::await_synchronously(tool.handler({

@@ -24,7 +24,7 @@
 #include "tools/diary_search.h"
 #include "tools/diary_find_pages.h"
 #include "util/diary_save_entries.h"
-#include "util/important_things_to_remember.h"
+#include "util/publish_file.h"
 
 #include <range/v3/view/transform.hpp>
 
@@ -106,31 +106,29 @@ AFuture<> AppBase::diaryDumpMessages(IOpenAIChat::Session& temporaryContext) {
     if (temporaryContext.empty()) {
         co_return;
     }
+    const auto workingMemoryPath = mInit.workingDir / WORKING_MEMORY_PATH;
     AString previousWorkingMemory;
-    if ((mInit.workingDir / WORKING_MEMORY_PATH).isRegularFileExists()) {
+    if (workingMemoryPath.isRegularFileExists()) {
         AByteBuffer buf;
-        buf << AFileInputStream(mInit.workingDir / WORKING_MEMORY_PATH);
+        buf << AFileInputStream(workingMemoryPath);
         previousWorkingMemory = AStringView(buf.data(), buf.size());
     }
-    auto importantThingsToRemember = util::importantThingsToRemember(*this, *openAI(), temporaryContext, previousWorkingMemory);
 
     // Alex2772 (11 Dec 2026): the list the nightly page pass left is carried in the tail of the dump prompt —
     // the only place new information may go mid-session. Empty when nothing waits, and the prompt is then what
     // it always was; taking the tail journals pages.list_delivered and clears the pending list.
     // Alex2772 (12 Dec 2026): the ids of the dumped context are collected here, on the application side — the
     // only place that knows the message format. The diary's save path receives the plain set of numbers.
-    co_await util::diarySaveEntries(mDiary, temporaryContext,
-                                    {
-                                      .systemPrompt = getSystemPrompt(),
-                                      // no tools should be involved.
-                                    },
-                                    llmui::collectContextIds(temporaryContext),
-                                    page_lifecycle::takeDumpTail(mDiary),
-                                    memoryUpdateSource(temporaryContext));
-    {
-        // do it in separate lines: first, we wait for LLM response, second, we overwrite file (destructive operation).
-        auto workingMemoryMd = co_await importantThingsToRemember;
-        AFileOutputStream(mInit.workingDir / WORKING_MEMORY_PATH) << workingMemoryMd;
+    const auto dump = co_await util::diaryDump(
+        mDiary,
+        temporaryContext,
+        { .systemPrompt = getSystemPrompt() },
+        llmui::collectContextIds(temporaryContext),
+        page_lifecycle::takeDumpTail(mDiary),
+        memoryUpdateSource(temporaryContext),
+        std::move(previousWorkingMemory));
+    if (dump.workingMemory) {
+        util::publishFile(workingMemoryPath, *dump.workingMemory);
     }
     temporaryContext.clear();
     mSystemPromptSuffix.clear();
@@ -218,8 +216,8 @@ void AppBase::reportPhaseTiming(AString phase, std::chrono::milliseconds duratio
     });
 }
 
-void AppBase::updateTools(OpenAITools& actions, const IOpenAIChat::Session&) {
-    ALOG_TRACE(LOG_TAG) << "updateTools";
+void AppBase::registerTools(OpenAITools& actions, AStringView) {
+    ALOG_TRACE(LOG_TAG) << "registerTools";
     actions.insert(tools::diarySearch(mDiary));
     actions.insert(tools::diaryRead(mDiary));
     actions.insert(tools::diaryGrep(mDiary));

@@ -101,7 +101,7 @@ public:
       : AppBase({ .workingDir = "data", .openAI = std::move(openAI) })
       , mTelegram(std::move(telegram))
       , mOptions(options)
-      , mChatDatabase(mTelegram) {
+      , mChatDatabase(_new<ChatDatabase>(mTelegram)) {
         ALOG_TRACE(LOG_TAG) << "App::App";
         connect(mTelegram->onEvent, [this](AArc<const td::td_api::Object> event) {
             td::td_api::downcast_call(const_cast<td::td_api::Object&>(*event), [&](const auto& u) {
@@ -117,8 +117,9 @@ public:
         setOnline(false);
     }
 
-    void onResponseAssembling(IOpenAIChat::Response response) override {
-        if (!mCurrentlyOpenedChat) {
+    void onResponseAssembling(IOpenAIChat::Response response, AStringView sessionId) override {
+        if (!mCurrentlyOpenedChat || mCurrentlyOpenedChat->mode != ChatMode::CONVERSATION ||
+            mCurrentlyOpenedChat->sessionId != sessionId) {
             return;
         }
 
@@ -136,7 +137,7 @@ public:
             const auto& choice = response.choices.at(0);
             const auto& toolCalls = choice.message.tool_calls;
             for (const auto& tc : toolCalls) {
-                if (tc.function.name == "sticker_send") {
+                if (tc.function.name == "sticker_send" && config().capabilityUseStickers) {
                     mTelegram->sendQuery(ITelegramClient::toPtr(td::td_api::sendChatAction(
                         mCurrentlyOpenedChat->chat->id_,
                         {},
@@ -144,7 +145,7 @@ public:
                         ITelegramClient::toPtr(td::td_api::chatActionChoosingSticker()))));
                     break;
                 }
-                if (tc.function.name == "record_audio") {
+                if (tc.function.name == "record_audio" && config().capabilityRecordVoice) {
                     mTelegram->sendQuery(ITelegramClient::toPtr(td::td_api::sendChatAction(
                         mCurrentlyOpenedChat->chat->id_,
                         {},
@@ -152,7 +153,7 @@ public:
                         ITelegramClient::toPtr(td::td_api::chatActionRecordingVoiceNote()))));
                     break;
                 }
-                if (tc.function.name == "take_photo") {
+                if (tc.function.name == "take_photo" && config().capabilityTakePhoto) {
                     mTelegram->sendQuery(ITelegramClient::toPtr(td::td_api::sendChatAction(
                         mCurrentlyOpenedChat->chat->id_,
                         {},
@@ -166,87 +167,24 @@ public:
             mCurrentlyOpenedChat->chat->id_, {}, {}, ITelegramClient::toPtr(td::td_api::chatActionTyping()))));
     }
 
-    void updateTools(OpenAITools& actions, const IOpenAIChat::Session& temporaryContext) override {
-        AppBase::updateTools(actions, temporaryContext);
-        if (config().capabilityTakePhoto) {
-            actions.insert(tools::takePhoto(_new<StableDiffusionClientImpl>(), openAI()));
-        }
-        actions.insert(tools::searchPhotoInGallery(openAI(), temporaryContext));
-        if (config().capabilityRecordVoice) {
-            actions.insert(tools::recordAudio());
-        }
-        actions.insert(tools::getTelegramChats(telegram(), openAI(), isActingProactively()));
+    void registerTools(OpenAITools& actions, AStringView sessionId) override {
+        AppBase::registerTools(actions, sessionId);
+        actions.insert(tools::takePhoto(_new<StableDiffusionClientImpl>(), openAI()), [] {
+            return config().capabilityTakePhoto;
+        });
+        actions.insert(tools::searchPhotoInGallery(openAI()));
+        actions.insert(tools::recordAudio(), [] { return config().capabilityRecordVoice; });
+        actions.insert(tools::getTelegramChats(telegram(), openAI(), [this] { return isActingProactively(); }));
         actions.insert(tools::searchChats(telegram()));
-        actions.insert(tools::searchMessages(telegram(), openAI(), temporaryContext));
-        actions.insert(tools::viewMessagesAround(telegram(), openAI(), temporaryContext));
-        actions.insert(tools::removeAndBanChat(telegram(), aui::ptr::alias(_(shared_from_this()), mChatDatabase)));
+        actions.insert(tools::searchMessages(telegram(), openAI()));
+        actions.insert(tools::viewMessagesAround(telegram(), openAI()));
+        actions.insert(tools::removeAndBanChat(telegram(), mChatDatabase));
         actions.insert(tools::unbanChat(telegram()));
-        actions.insert({
-                .name = "open_chat_by_id",
-                .description = "Opens a chat by its id. Use this to start conversation. Use get_telegram_chats to "
-                               "retrieve `chat_id`s.",
-                .parameters =
-                    {
-                        .properties =
-                            {
-                                {"chat_id", {.type = "integer", .description = "The ID of the Telegram chat"}},
-                            },
-                        .required = {"chat_id"},
-                    },
-                .handler = [this](OpenAITools::Ctx ctx) -> AFuture<AString> {
-                    if (ranges::count_if(ctx.allToolCalls, [](const IOpenAIChat::Message::ToolCall& call) {
-                        return call.function.name == "open_chat_by_id";
-                    }) > 1) {
-                        co_return "You can only call this tool once per turn.";
-                    }
-
-                    auto chatId = util::jsonAsLongInt(ctx.args["chat_id"]).valueOrException("chat_id integer is required");
-
-                    // Check lockdown mode - only allow PAPIK_CHAT_ID if lockdown is enabled
-
-                    if (! co_await util::isAccessibleFromLockdown(*telegram(), chatId)) {
-                        ALogger::err(LOG_TAG) << "Error: Lockdown mode is enabled. You can only open chat with ID {} (PAPIK_CHAT_ID)."_format(config().papikChatId);
-                        co_return "No such chat";
-                    }
-
-                    co_return co_await llmuiOpenTelegramChat(ctx.logger, ctx.tools, chatId, ctx.temporaryContext);
-                },
-            });
-        if (config().canJoinChats) {
-            actions.insert({
-                    .name = "join_chat_by_link",
-                    .description = "Joins a chat/channel by its invite link (e.g. "
-                                   "https://t.me/joinchat/xxxx) and opens it immediately, just like tapping the "
-                                   "invite link in the official Telegram client.",
-                    .parameters =
-                        {
-                            .properties =
-                                {
-                                    {"invite_link", {.type = "string", .description = "The invite link, e.g. https://t.me/joinchat/xxxx"}},
-                                },
-                            .required = {"invite_link"},
-                        },
-                    .handler = [this](OpenAITools::Ctx ctx) -> AFuture<AString> {
-                        auto inviteLink = ctx.args["invite_link"].asStringOpt().valueOrException("invite_link string is required");
-
-                        int64_t chatId;
-                        try {
-                            auto joinedChat = co_await telegram()->sendQueryWithResult(
-                                ITelegramClient::toPtr(td::td_api::joinChatByInviteLink(inviteLink.toStdString())));
-                            chatId = joinedChat->id_;
-                        } catch (const AException& e) {
-                            ALogger::err(LOG_TAG) << "Failed to join chat by invite link \"" << inviteLink << "\": " << e;
-                            co_return "Error: failed to join chat by invite link: {}"_format(e.getMessage());
-                        }
-
-                        co_return co_await llmuiOpenTelegramChat(ctx.logger, ctx.tools, chatId, ctx.temporaryContext);
-                    },
-                });
-        }
-        if (config().capabilityUseStickers) {
-            actions.insert(tools::stickers::list(telegram(), openAI()));
-            actions.insert(tools::stickers::save(telegram()));
-        }
+        actions.insert(openChatTool());
+        actions.insert(joinChatTool(), [] { return config().canJoinChats; });
+        const auto stickersEnabled = [] { return config().capabilityUseStickers; };
+        actions.insert(tools::stickers::list(telegram(), openAI()), stickersEnabled);
+        actions.insert(tools::stickers::save(telegram()), stickersEnabled);
 
         actions.insertIfNotContains(tools::sleep(
             [this] { onOffline(); },
@@ -255,6 +193,8 @@ public:
             },
             &sleep_consolidation::asyncSleeper,
             { .skipSyntheticSleep = mOptions.skipSyntheticSleep }));
+
+        registerChatTools(actions, sessionId);
     }
 
     AFuture<> sendNotificationsOnInit() {
@@ -313,9 +253,21 @@ protected:
     }
 
 private:
+    enum class ChatMode { OPENING, NOT_MEMBER, CHANNEL, CONVERSATION };
+
     struct CurrentlyOpenedChat {
         App& app;
         _<td::td_api::chat> chat;
+        AString sessionId;
+        ChatMode mode = ChatMode::OPENING;
+        bool isAdmin = false;
+        bool hasComments = false;
+        OpenAITools::Handler sendMessage;
+
+        [[nodiscard]] bool isGroup() const {
+            return chat->type_->get_id() == td::td_api::chatTypeBasicGroup::ID ||
+                   chat->type_->get_id() == td::td_api::chatTypeSupergroup::ID;
+        }
 
         ~CurrentlyOpenedChat() {
             app.mTelegram->sendQuery(ITelegramClient::toPtr(td::td_api::sendChatAction(chat->id_, {}, {}, nullptr)));
@@ -327,7 +279,127 @@ private:
     Options mOptions;
     std::list<MetricsBreadcumbs::Point> mLastOpenedChatLastMetrics;
     AOptional<CurrentlyOpenedChat> mCurrentlyOpenedChat;
-    ChatDatabase mChatDatabase;
+    _<ChatDatabase> mChatDatabase;
+
+    OpenAITools::Tool openChatTool() {
+        return {
+            .name = "open_chat_by_id",
+            .description = "Opens a chat by its id. Use this to start a conversation. Use #get_telegram_chats to "
+                           "retrieve chat IDs.",
+            .parameters = {
+                .properties = { { "chat_id", { .type = "integer", .description = "The ID of the Telegram chat" } } },
+                .required = { "chat_id" },
+            },
+            .handler = [this](OpenAITools::Ctx ctx) -> AFuture<AString> {
+                if (ranges::count_if(ctx.allToolCalls, [](const auto& call) {
+                        return call.function.name == "open_chat_by_id";
+                    }) > 1) {
+                    co_return "You can only call this tool once per turn.";
+                }
+                const auto chatId = util::jsonAsLongInt(ctx.args["chat_id"]).valueOrException("chat_id integer is required");
+                co_return co_await llmuiOpenTelegramChat(ctx.logger, chatId, ctx.temporaryContext);
+            },
+        };
+    }
+
+    OpenAITools::Tool joinChatTool() {
+        return {
+            .name = "join_chat_by_link",
+            .description = "Joins a Telegram chat or channel by its invite link and opens it.",
+            .parameters = {
+                .properties = { { "invite_link", { .description = "The invite link, e.g. https://t.me/joinchat/xxxx" } } },
+                .required = { "invite_link" },
+            },
+            .handler = [this](OpenAITools::Ctx ctx) -> AFuture<AString> {
+                const auto link = ctx.args["invite_link"].asStringOpt().valueOrException("invite_link string is required");
+                int64_t chatId;
+                try {
+                    const auto joined = co_await telegram()->sendQueryWithResult(
+                        ITelegramClient::toPtr(td::td_api::joinChatByInviteLink(link.toStdString())));
+                    chatId = joined->id_;
+                } catch (const AException& e) {
+                    ctx.logger.err(LOG_TAG) << "Failed to join chat by invite link: " << e;
+                    co_return "Error: failed to join chat by invite link: {}"_format(e.getMessage());
+                }
+                co_return co_await llmuiOpenTelegramChat(ctx.logger, chatId, ctx.temporaryContext);
+            },
+        };
+    }
+
+    void registerChatTools(OpenAITools& actions, AStringView sessionId) {
+        const auto ownsChat = [this, owner = AString(sessionId)] {
+            return mCurrentlyOpenedChat && mCurrentlyOpenedChat->sessionId == owner;
+        };
+        const auto hasMode = [this, ownsChat](ChatMode mode) { return ownsChat() && mCurrentlyOpenedChat->mode == mode; };
+        const auto inConversation = [hasMode] { return hasMode(ChatMode::CONVERSATION); };
+        const auto inGroup = [this, inConversation] { return inConversation() && mCurrentlyOpenedChat->isGroup(); };
+        const auto canModerate = [this, inGroup] { return inGroup() && mCurrentlyOpenedChat->isAdmin; };
+        const tools::ChatTarget currentChat { [this, ownsChat]() -> _<td::td_api::chat> {
+            return ownsChat() ? mCurrentlyOpenedChat->chat : nullptr;
+        } };
+
+        actions.insert(
+            tools::sendTelegramMessage([this](OpenAITools::Ctx ctx) -> AFuture<AString> {
+                const auto handler = mCurrentlyOpenedChat->sendMessage;
+                co_return co_await handler(std::move(ctx));
+            }),
+            inConversation);
+        actions.insert(tools::getChatPhoto(telegram(), openAI(), currentChat), inConversation);
+        actions.insert(tools::removeMessage(telegram(), currentChat), inConversation);
+        actions.insert(tools::editMessageText(telegram(), currentChat), inConversation);
+        actions.insert(tools::reactWithEmoji(telegram(), currentChat), [this, ownsChat] {
+            return ownsChat() && mCurrentlyOpenedChat->mode != ChatMode::OPENING;
+        });
+        actions.insert(tools::forwardMessage(telegram(), currentChat), [hasMode] {
+            return hasMode(ChatMode::CONVERSATION) || hasMode(ChatMode::CHANNEL);
+        });
+        actions.insert(tools::stickers::send(telegram(), currentChat), [inConversation] {
+            return inConversation() && config().capabilityUseStickers;
+        });
+        actions.insert(tools::joinChat(telegram(), currentChat), [hasMode] {
+            return hasMode(ChatMode::NOT_MEMBER) && config().canJoinChats;
+        });
+        actions.insert(tools::leaveChat(telegram(), currentChat), [inGroup] {
+            return inGroup() && config().canLeaveChats;
+        });
+        actions.insert(tools::groupAdminRemoveMessage(telegram(), currentChat), canModerate);
+        actions.insert(tools::groupAdminBanUser(telegram(), currentChat), canModerate);
+        actions.insert(tools::groupAdminSetUserTag(telegram(), currentChat), canModerate);
+        actions.insert({
+            .name = "open_comments",
+            .description = "Opens the comments thread of a post in the current channel. This switches to the "
+                           "linked discussion chat, where you can read and reply with #send_telegram_message.",
+            .parameters = {
+                .properties = {
+                    { "message_id", {
+                        .type = "integer",
+                        .description = "The channel post's message_id, taken from its <message> tag."
+                    } },
+                },
+                .required = { "message_id" },
+            },
+            .handler = [this](OpenAITools::Ctx ctx) { return openComments(std::move(ctx)); },
+        }, [this, hasMode] { return hasMode(ChatMode::CHANNEL) && mCurrentlyOpenedChat->hasComments; });
+    }
+
+    AFuture<AString> openComments(OpenAITools::Ctx ctx) {
+        const auto chatId = mCurrentlyOpenedChat->chat->id_;
+        const auto messageId =
+            util::jsonAsLongInt(ctx.args["message_id"]).valueOrException("message_id integer is required");
+        td::td_api::object_ptr<td::td_api::messageThreadInfo> thread;
+        try {
+            thread = co_await telegram()->sendQueryWithResult(
+                ITelegramClient::toPtr(td::td_api::getMessageThread(chatId, messageId)));
+        } catch (const AException& e) {
+            ctx.logger.err(LOG_TAG) << "Failed to open comments for message " << messageId << " in chat " << chatId << ": " << e;
+            co_return "Error: this post has no comments (or comments are disabled): {}"_format(e.getMessage());
+        }
+        co_return co_await llmuiOpenTelegramChat(
+            ctx.logger,
+            thread->chat_id_,
+            ctx.temporaryContext,
+            /* isChannelComments= */ true);
+    }
 
     AMap<AString /* path */, AString /* description */> mImages = {};
 
@@ -371,7 +443,7 @@ private:
                 co_return true;
 #endif
             }
-            const auto priorityOverride = mChatDatabase.getPriorityOverrideFor(senderId).valueOr(0);
+            const auto priorityOverride = mChatDatabase->getPriorityOverrideFor(senderId).valueOr(0);
             if (priorityOverride < 1000) {
                 // the rest of the commands are admin-only.
                 co_return false;
@@ -452,12 +524,10 @@ private:
         } else {
             notification += "Channel \"{}\" (chat_id={}) created a new post\n"_format(chat->title_, chat->id_);
         }
-        notification +=
-            "\n</notification>\n"
-            "You don't have any chat open. Use #open tool to open the chat";
+        notification += "\n</notification>\n";
 
         int priority = [&] {
-            if (auto o = mChatDatabase.getPriorityOverrideFor(chat->id_)) {
+            if (auto o = mChatDatabase->getPriorityOverrideFor(chat->id_)) {
                 return *o;
             }
             if (userId == config().papikChatId) {
@@ -495,20 +565,14 @@ private:
             ALogger::err(LOG_TAG) << "kuni_private_plugin_update_priority failed: " << e;
         }
 
-        notificationManager().passNotificationToAI(NotificationManager::Notification{
-            .message = std::move(notification),
-            .actions = {
-              {
-                .name = "open",
-                .description = "Open \"{}\" chat. Use this if you'd like to reply or see messages."_format(chat->title_),
-                .handler = [this, chatId = chat->id_](OpenAITools::Ctx ctx) -> AFuture<AString> {
-                    return llmuiOpenTelegramChat(
-                        ctx.logger, ctx.tools, chatId, ctx.temporaryContext, false, ctx.openChatInjection);
-                },
+        notificationManager().passNotificationToAI(NotificationManager::Notification {
+          .message = std::move(notification),
+          .openConversation =
+              [this, chatId = chat->id_](ALogger& logger, const IOpenAIChat::Session& context, page_injection::OpenChatInjection& injection) {
+                  return llmuiOpenTelegramChat(logger, chatId, context, false, &injection);
               },
-            },
-            .priority = priority,
-            .pin = "<chat id=\"{}\" />"_format(chat->id_),
+          .priority = priority,
+          .pin = "<chat id=\"{}\" />"_format(chat->id_),
         });
 
         if (priority >= 100) {
@@ -527,7 +591,6 @@ private:
 public:
     AFuture<AString> llmuiOpenTelegramChat(
         ALogger& logger,
-        OpenAITools& tools,
         int64_t chatId,
         const IOpenAIChat::Session& temporaryContext,
         bool isChannelComments = false,
@@ -551,7 +614,11 @@ public:
         mTelegram->sendQuery(ITelegramClient::toPtr(td::td_api::openChat(chatId)));
         notificationManager().removeNotifications("<notification chat_id=\"{}\">\n"_format(chatId));
 
-        mCurrentlyOpenedChat.emplace(*this, chat);
+        mCurrentlyOpenedChat.emplace(*this, chat, temporaryContext.sessionId);
+        const auto stillOpening = [&] {
+            return mCurrentlyOpenedChat && mCurrentlyOpenedChat->chat == chat &&
+                   mCurrentlyOpenedChat->sessionId == temporaryContext.sessionId;
+        };
         mLastOpenedChatLastMetrics = std::list<MetricsBreadcumbs::Point> {};
         mLastOpenedChatLastMetrics.emplace_back(metricBreadcumbs(), "chat", chat->title_);
 
@@ -737,6 +804,10 @@ public:
                 result = prefix + " You see last messages:\n" + result;
             }
 
+            if (!stillOpening()) {
+                co_return "The open chat changed. Open this chat again to continue.";
+            }
+
             // Mirror the official Telegram client behavior: if you open a group chat/channel you haven't joined,
             // you only see a "Join" button (plus the ability to react to messages) instead of a text field.
             if (chat->type_->get_id() == td::td_api::chatTypeBasicGroup::ID ||
@@ -768,6 +839,9 @@ public:
                     }
                 }
 
+                if (!stillOpening()) {
+                    co_return "The open chat changed. Open this chat again to continue.";
+                }
                 if (!isMember) {
                     result += R"(
 <instructions>
@@ -775,12 +849,7 @@ You are NOT a member of "{}". You can't send messages here; you can only #react_
 #join_chat to become a member (after which you'll be able to fully participate the next time you open this chat).
 </instructions>
 )"_format(chat->title_);
-                    tools = OpenAITools {
-                        tools::reactWithEmoji(telegram(), chat),
-                    };
-                    if (config().canJoinChats) {
-                        tools.insert(tools::joinChat(telegram(), chat));
-                    }
+                    mCurrentlyOpenedChat->mode = ChatMode::NOT_MEMBER;
                     co_return result;
                 }
             }
@@ -841,101 +910,23 @@ expressing your reaction. Use #get_telegram_chats to find the destination chat_i
 Do NOT forward ads, sponsored posts, or low-value content.
 </instructions>
 )"_format(chat->title_);
-                    tools = OpenAITools {
-                        tools::reactWithEmoji(telegram(), chat),
-                        tools::forwardMessage(telegram(), chat),
-
-                    };
-                    if (ranges::any_of(messages, [](const td::td_api::object_ptr<td::td_api::message>& msg) {
-                        return msg->interaction_info_ != nullptr && msg->interaction_info_->reply_info_ != nullptr;
-                    })) {
-                        tools.insert({
-                            .name = "open_comments",
-                            .description = "Opens the comments thread of a post in \"{}\" (if comments are "
-                                           "enabled for that post). Comments live in a chat linked to the channel; "
-                                           "this switches you into that chat, showing you the comment messages, so "
-                                           "you can read and reply to them with #send_telegram_message."_format(chat->title_),
-                            .parameters =
-                                {
-                                    .properties =
-                                        {
-                                            {"message_id", {
-                                                .type = "integer",
-                                                .description = "The message_id of the channel post whose comments "
-                                                "you want to open. Taken from the message_id attribute in <message> tags."},
-                                            },
-                                        },
-                                    .required = {"message_id"},
-                                },
-                            .handler = [this, telegram = telegram(), chat](OpenAITools::Ctx ctx) -> AFuture<AString> {
-                                auto messageId = util::jsonAsLongInt(ctx.args["message_id"]).valueOrException("message_id integer is required");
-
-                                td::td_api::object_ptr<td::td_api::messageThreadInfo> thread;
-                                try {
-                                    thread = co_await telegram->sendQueryWithResult(
-                                        ITelegramClient::toPtr(td::td_api::getMessageThread(chat->id_, messageId)));
-                                } catch (const AException& e) {
-                                    ALogger::err(LOG_TAG) << "Failed to open comments for message " << messageId << " in chat " << chat->id_ << ": " << e;
-                                    co_return "Error: this post has no comments (or comments are disabled): {}"_format(e.getMessage());
-                                }
-
-                                // Alex2772 (25-08-2026):
-                                // Telegram channel posts comments are strange: given a telegram channel, the admin can
-                                // link a "discussion chat" to it. Posts from the channel are forwarded to the
-                                // discussion chat automatically. Comments appear as "replies" to the forwarded post.
-                                //
-                                // However, you can also click on "Comments >" button under the post, which throws you
-                                // into the special "chat" dedicated to this specific post only.
-                                //
-                                // The problem is: Kuni has joined to various channels, when attempted to join
-                                // "discussion" chat and received insta ban (likely from a stupid moderator bot).
-                                //
-                                // Solution: provide dedicated functionality for commenting posts.
-                                co_return co_await llmuiOpenTelegramChat(ctx.logger, ctx.tools, thread->chat_id_, ctx.temporaryContext, /* isChannelComments= */ true);
-                            },
-                        });
-                    }
+                    auto& opened = *mCurrentlyOpenedChat;
+                    opened.hasComments = ranges::any_of(messages, [](const auto& msg) {
+                        return msg->interaction_info_ && msg->interaction_info_->reply_info_;
+                    });
+                    opened.mode = ChatMode::CHANNEL;
                     co_return result;   // no send_telegram_message for channels
                 }
             }
         }
 
-    naxyi:
-        const auto priorityOverride = mChatDatabase.getPriorityOverrideFor(chatId).valueOr(0);
-
-        tools = OpenAITools {
-            tools::sendTelegramMessage(telegram(), openAI(), chat, _new<td::td_api::array<td::td_api::object_ptr<td::td_api::message>>>(std::move(messages)), {
-                .maxPossibleMessagesInARow = priorityOverride >= 500
-                    ? AOptional<size_t>(std::nullopt)
-                    : 10,
-            }),
-            tools::getChatPhoto(telegram(), openAI(), chat, temporaryContext),
-            tools::reactWithEmoji(telegram(), chat),
-            tools::removeMessage(telegram(), chat),
-            tools::editMessageText(telegram(), chat),
-            tools::forwardMessage(telegram(), chat),
-        };
-
-        if (config().capabilityUseStickers) {
-            tools.insert(tools::stickers::send(telegram(), chat));
-        }
-
-        switch (chat->type_->get_id()) {
-            case td::td_api::chatTypeBasicGroup::ID:
-            case td::td_api::chatTypeSupergroup::ID:
-
-                if (config().canLeaveChats) {
-                    tools.insert(tools::leaveChat(telegram(), chat));
-                }
-                if (isAdmin) {
-                    tools.insert(tools::groupAdminRemoveMessage(telegram(), chat));
-                    tools.insert(tools::groupAdminBanUser(telegram(), chat));
-                    tools.insert(tools::groupAdminSetUserTag(telegram(), chat));
-                }
-                break;
-            default:
-                break;
-        }
+        const auto priorityOverride = mChatDatabase->getPriorityOverrideFor(chatId).valueOr(0);
+        auto& opened = *mCurrentlyOpenedChat;
+        opened.sendMessage = tools::sendTelegramMessageHandler(
+            telegram(), openAI(), chat, _new<decltype(messages)>(std::move(messages)),
+            { .maxPossibleMessagesInARow = priorityOverride >= 500 ? AOptional<size_t>(std::nullopt) : 10 });
+        opened.isAdmin = isAdmin;
+        opened.mode = ChatMode::CONVERSATION;
 
         co_return result;
     }

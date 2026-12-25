@@ -1,5 +1,5 @@
 #pragma once
-#include "OpenAITools.h"
+#include "IOpenAIChat.h"
 #include "AUI/Util/kAUI.h"
 #include "AUI/Thread/AFuture.h"
 #include "util/Signal.h"
@@ -7,6 +7,7 @@
 
 #include <chrono>
 #include <deque>
+#include <functional>
 #include <list>
 
 class NotificationManager {
@@ -19,12 +20,9 @@ public:
          */
         AString message;
 
-        /**
-         * @brief Related tools available to the LLM when processing this notification.
-         * @details
-         * Example: "open" tool to open the chat the notification came from.
-         */
-        OpenAITools actions;
+        /** Opens the conversation that produced the notification before passing it to the model. */
+        std::function<AFuture<AString>(ALogger&, const IOpenAIChat::Session&, page_injection::OpenChatInjection&)>
+            openConversation;
 
         /**
          * @brief Priority of the notification. Higher priority notifications will be processed earlier.
