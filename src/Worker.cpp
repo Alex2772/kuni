@@ -42,6 +42,11 @@ private:
     AString mPhase;
     std::chrono::steady_clock::time_point mStartedAt;
 };
+
+struct ReasoningDraft {
+    IOpenAIChat::Response answer;
+    _<ReasoningRecall> recall;
+};
 }   // namespace
 
 
@@ -212,8 +217,20 @@ AFuture<> Worker::handleNotification(std::shared_ptr<bool> alive, NotificationMa
             mInjectedCards = std::move(diaryCards);
         }
         bool inspectReasoning = true;
+        const auto continuationRounds = config().diaryInjectionReasoningContinuationRounds;
+        const auto continuationPosition = mTemporaryContext.size();
+        AVector<IOpenAIChat::Message> reasoningContinuation;
+        ASet<AString> recalledPages;
+        const auto contextWithContinuation = [&] {
+            auto session = mTemporaryContext;
+            session.insert(session.begin() + continuationPosition, reasoningContinuation.begin(), reasoningContinuation.end());
+            return session;
+        };
 
     naxyi_preserve_ctx:
+        if (mTemporaryContext.size() < continuationPosition) {
+            co_return;
+        }
         updateTools(notification.actions);
         auto escape = [&](OpenAITools::Ctx ctx) -> AFuture<AString> {
             pauseFlag = true;
@@ -244,82 +261,135 @@ AFuture<> Worker::handleNotification(std::shared_ptr<bool> alive, NotificationMa
             .systemPrompt = mApp.getSystemPrompt(),
             .tools = notification.actions.asJson(),
         };
-        _<ReasoningRecall> recall;
-        bool recallStarted = !std::exchange(inspectReasoning, false);
-        const auto observeReasoning = [&](const IOpenAIChat::Response& response) {
-            if (response.choices.empty() || ReasoningRecall::textOf(response.choices.front().message).empty()) {
-                return;
-            }
-            try {
-                if (!std::exchange(recallStarted, true)) {
-                    recall = mDiaryInjection.startReasoningRecall(mApp.openAI(), mTemporaryContext);
+        const auto generate = [&](const IOpenAIChat::Session& session, bool inspect) -> AFuture<ReasoningDraft> {
+            _<ReasoningRecall> recall;
+            bool recallStarted = false;
+            const auto observeReasoning = [&](const IOpenAIChat::Response& response) {
+                if (!inspect || response.choices.empty() || ReasoningRecall::textOf(response.choices.front().message).empty()) {
+                    return;
                 }
-                if (recall) {
-                    recall->observe(ReasoningRecall::textOf(response.choices.front().message));
+                try {
+                    if (!std::exchange(recallStarted, true)) {
+                        recall = mDiaryInjection.startReasoningRecall(mApp.openAI(), mTemporaryContext, recalledPages);
+                    }
+                    if (recall) {
+                        recall->observe(ReasoningRecall::textOf(response.choices.front().message));
+                    }
+                } catch (const AException& e) {
+                    recall = nullptr;
+                    mLogger.warn(LOG_TAG) << "Reasoning recall skipped: " << e;
                 }
-            } catch (const AException& e) {
-                recall = nullptr;
-                mLogger.warn(LOG_TAG) << "Reasoning recall skipped: " << e;
-            }
-        };
-        auto generate = [&](bool observe) -> AFuture<IOpenAIChat::Response> {
+            };
             MetricsBreadcumbs::Point metric(mApp.metricBreadcumbs(), "function", "notification processing loop");
             ScopedPhaseTimer phaseTimer(mApp, "thinking");
-            auto response = mApp.openAI()->chatStreaming(chatParams, mTemporaryContext);
-            auto connection = connect(response->response.changed, mApp, [&, observe](IOpenAIChat::Response response) {
-                if (observe) {
-                    observeReasoning(response);
-                }
+            auto response = mApp.openAI()->chatStreaming(chatParams, session);
+            auto connection = connect(response->response.changed, mApp, [&](IOpenAIChat::Response response) {
+                observeReasoning(response);
                 mApp.onResponseAssembling(std::move(response));
             });
             AUI_DEFER { connection->disconnect(); };
             co_await response->completed;
-            co_return std::move(*response->response);
+            observeReasoning(*response->response);
+            co_return ReasoningDraft { .answer = std::move(*response->response), .recall = std::move(recall) };
         };
-        auto botAnswer = co_await generate(true);
-        observeReasoning(botAnswer);
-        if (recall && !botAnswer.choices.empty()) {
+        const auto firstRequest = std::exchange(inspectReasoning, false);
+        const auto generateForTurn = [&]() -> AFuture<ReasoningDraft> {
+            if (reasoningContinuation.empty()) {
+                co_return co_await generate(mTemporaryContext, firstRequest);
+            }
+            const auto session = contextWithContinuation();
+            if (session.isTooLarge()) {
+                reasoningContinuation.clear();
+                mLogger.info(LOG_TAG) << "Reasoning recall continuation dropped reason=context_limit";
+                co_return co_await generate(mTemporaryContext, firstRequest);
+            }
+            co_return co_await generate(session, firstRequest);
+        };
+        auto draft = co_await generateForTurn();
+        const auto replayLimit = std::max(std::size_t(1), continuationRounds);
+        std::size_t replays = 0;
+        AStringView stopReason = "no_reasoning_or_pages";
+        while (replays < replayLimit && draft.recall && !draft.answer.choices.empty()) {
+            auto reasoning = ReasoningRecall::textOf(draft.answer.choices.front().message);
             try {
-                const auto result = co_await recall->finish(ReasoningRecall::textOf(botAnswer.choices.front().message))
-                    .withTimeout(12s);
+                stopReason = "recall_error";
+                const auto result = co_await draft.recall->finish(reasoning).withTimeout(12s);
                 if (result.windows) {
-                    mLogger.info(LOG_TAG) << "Reasoning recall windows=" << result.windows
-                                          << " searched=" << result.searched << " candidates=" << result.candidates
-                                          << " embedding_failed=" << result.embeddingFailed
-                                          << " search_timed_out=" << result.searchTimedOut
-                                          << " selected=" << (result.match ? result.match->fileName : AString {});
+                    mLogger.info(LOG_TAG)
+                        << "Reasoning recall windows=" << result.windows << " searched=" << result.searched << " candidates="
+                        << result.candidates << " embedding_failed=" << result.embeddingFailed << " search_timed_out="
+                        << result.searchTimedOut << " selected=" << (result.match ? result.match->fileName : AString {});
                 }
-                if (result.match) {
-                    auto cards = mDiaryInjection.reasoningCard(*result.match, mTemporaryContext);
-                    if (!cards.empty()) {
-                        auto& content = mTemporaryContext.last().content;
-                        auto original = std::move(content);
-                        content = DiaryInjection::prependCards(cards, original);
-                        bool kept = false;
-                        AUI_DEFER { if (!kept) content = std::move(original); };
-                        if (!mTemporaryContext.isTooLarge()) {
-                            mLogger.info(LOG_TAG)
-                                << "Reasoning recall injected page=" << result.match->fileName << '\n'
-                                << cards;
-                            // Alex2772 (25 Dec 2026): replay before dispatching any proposed action. The first
-                            // answer is a draft and contributes neither messages nor tool calls to the session.
-                            auto replay = co_await generate(false);
-                            if (!replay.choices.empty()) {
-                                botAnswer = std::move(replay);
-                                mInjectedCards = DiaryInjection::prependCards(cards, mInjectedCards);
-                                mDiaryInjection.rememberReasoningPage(result.match->fileName);
-                                kept = true;
-                                mLogger.info(LOG_TAG) << "Reasoning recall replay page=" << result.match->fileName
-                                                      << " verified_by="
-                                                      << (result.match->matchedEvidence ? "evidence" : "cue");
-                            }
-                        }
-                    }
+                if (!result.match) {
+                    stopReason = result.embeddingFailed ? "embedding_failed" : "no_verified_page";
+                    break;
                 }
+                if (mTemporaryContext.size() < continuationPosition) {
+                    co_return;
+                }
+                auto cards = mDiaryInjection.reasoningCard(*result.match, mTemporaryContext);
+                if (cards.empty()) {
+                    stopReason = "card_unavailable";
+                    break;
+                }
+                auto session = contextWithContinuation();
+                if (continuationRounds) {
+                    session << IOpenAIChat::Message {
+                      .role = IOpenAIChat::Message::Role::ASSISTANT,
+                      .reasoning_content = reasoning,
+                    } << IOpenAIChat::Message {
+                      .role = IOpenAIChat::Message::Role::USER,
+                      .content = "You recalled the following memory:\n" + cards,
+                    };
+                } else {
+                    session.last().content = DiaryInjection::prependCards(cards, session.last().content);
+                }
+                if (session.isTooLarge()) {
+                    stopReason = "context_limit";
+                    break;
+                }
+                mLogger.info(LOG_TAG)
+                    << "Reasoning recall injected page=" << result.match->fileName << " round=" << (replays + 1) << '\n'
+                    << cards;
+                recalledPages.insert(result.match->fileName);
+                stopReason = "replay_error";
+                auto replay = co_await generate(session, continuationRounds && replays + 1 < replayLimit);
+                const AStringView finishReason =
+                    replay.answer.choices.empty() ? AStringView {} : AStringView(replay.answer.choices.front().finish_reason);
+                if (replay.answer.choices.empty() ||
+                    (continuationRounds && finishReason != "stop" && finishReason != "tool_calls")) {
+                    stopReason = "incomplete_replay";
+                    break;
+                }
+                if (mTemporaryContext.size() < continuationPosition) {
+                    co_return;
+                }
+                if (continuationRounds) {
+                    // Alex2772 (25 Dec 2026): the draft and the technical user message belong only to the
+                    // model's request. Tool handlers and dumps need the conversation as it actually happened.
+                    reasoningContinuation << std::move(session[session.size() - 2]) << std::move(session.last());
+                } else {
+                    mTemporaryContext.last().content = std::move(session.last().content);
+                    mInjectedCards = DiaryInjection::prependCards(cards, mInjectedCards);
+                }
+                mDiaryInjection.rememberReasoningPage(result.match->fileName);
+                draft = std::move(replay);
+                ++replays;
+                stopReason = "no_reasoning_or_pages";
+                mLogger.info(LOG_TAG)
+                    << "Reasoning recall replay page=" << result.match->fileName
+                    << " verified_by=" << (result.match->matchedEvidence ? "evidence" : "cue");
             } catch (const AException& e) {
                 mLogger.warn(LOG_TAG) << "Reasoning recall skipped: " << e;
+                break;
             }
         }
+        if (firstRequest && continuationRounds && config().diaryInjectionStreamingReasoning && config().diaryInjectionSemanticPages) {
+            mLogger.info(LOG_TAG)
+                << "Reasoning recall continuation rounds=" << replays << " limit=" << replayLimit
+                << " stop=" << (replays == replayLimit ? "round_limit" : stopReason);
+        }
+        auto& botAnswer = draft.answer;
         AUI_ASSERT(AThread::current() == getThread());
 
         if (botAnswer.choices.empty() || botAnswer.choices.at(0).message.tool_calls.empty()) {

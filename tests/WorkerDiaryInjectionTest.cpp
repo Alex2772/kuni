@@ -545,6 +545,159 @@ TEST_F(WorkerDiaryInjectionTest, StreamingReasoningReplaysBeforeDispatchingActio
     EXPECT_EQ(verifierCalls, 3);
 }
 
+TEST_F(WorkerDiaryInjectionTest, StreamingReasoningContinuesThroughDistinctPagesWithoutDispatchingDraftTools) {
+    setKnobs(0, 0.8f, 0, 500);
+    setNameKnobs(false, 300);
+    setShortAliasKnobs(false, 10);
+    auto& cfg = const_cast<Config&>(config());
+    const auto oldStreamingRecall = std::exchange(cfg.diaryInjectionStreamingReasoning, true);
+    const auto oldRounds = std::exchange(cfg.diaryInjectionReasoningContinuationRounds, 3);
+    AUI_DEFER {
+        cfg.diaryInjectionStreamingReasoning = oldStreamingRecall;
+        cfg.diaryInjectionReasoningContinuationRounds = oldRounds;
+    };
+    cfg.diaryInjectionSemanticPages = true;
+    const AString notification = "Guess what I made";
+    const AString journal = "Workshop journal";
+    const AString album = "Landscape album";
+    const AString journalFact = "Morgan and I released the puzzle game together.";
+    const AString albumFact = "Morgan painted a landscape yesterday.";
+    const AString journalThought = "Morgan designed the puzzle game.";
+    const AString albumThought = albumFact;
+    const std::valarray<double> albumVector { 0.0, 0.0, 1.0 };
+    savePage(journal, {}, journalFact);
+    savePage(album, {}, albumFact);
+    embedByInput(
+        { { journal + "\n" + journalFact, queryVector() },
+          { album + "\n" + albumFact, albumVector },
+          { "Morgan designed the puzzle", queryVector() },
+          { "Morgan painted a landscape", albumVector } });
+    ASSERT_EQ(util::await_synchronously(mApp->diary().warmPageVectors()).embedded, 2u);
+
+    int verifierCalls = 0;
+    ON_CALL(*mOpenAI, chatStreaming(testing::_, testing::_)).WillByDefault([&](IOpenAIChat::Params params, IOpenAIChat::Session session) {
+        if (params.responseFormat) {
+            const int call = verifierCalls++;
+            const bool firstPage = call < 2;
+            if (call % 2 == 0) {
+                EXPECT_TRUE(session.back().content.contains(firstPage ? journal : album));
+                return makeTextResponse(AJson::toString(AJson::Object {
+                  { "page", firstPage ? journal : album },
+                  { "quote", firstPage ? journalFact : albumFact },
+                }));
+            }
+            return makeTextResponse(AJson::toString(AJson::Object {
+              { "lookup", true },
+              { "cue", firstPage ? journalThought : albumThought },
+            }));
+        }
+        mCaptured << CapturedRequest { .session = std::move(session) };
+        if (mCaptured.size() == 1) {
+            auto draft = makeToolCallResponse("draft_action", "{}", journalThought);
+            draft->response.writeScope()->choices.front().message.content = "Draft answer";
+            return draft;
+        }
+        if (mCaptured.size() == 2) {
+            return makeToolCallResponse("draft_action", "{}", albumThought);
+        }
+        if (mCaptured.size() == 3) {
+            return makeToolCallResponse("final_action", "{}", journalThought);
+        }
+        return makeWaitToolCallResponse();
+    });
+
+    int finalActions = 0;
+    NotificationManager::Notification incoming { .message = notification };
+    incoming.actions.insert(
+        { .name = "draft_action", .description = "Draft", .handler = [](OpenAITools::Ctx) -> AFuture<AString> {
+             ADD_FAILURE() << "Draft action was dispatched";
+             co_return "draft";
+         } });
+    incoming.actions.insert(
+        { .name = "final_action", .description = "Final", .handler = [&](OpenAITools::Ctx ctx) -> AFuture<AString> {
+             ++finalActions;
+             EXPECT_EQ(ctx.temporaryContext.size(), 1u);
+             EXPECT_EQ(ctx.temporaryContext.last().content, capturedSession(0).last().content);
+             co_return "sent";
+         } });
+    processNotification(std::move(incoming));
+
+    ASSERT_EQ(mCaptured.size(), 4u);
+    EXPECT_EQ(verifierCalls, 4);
+    EXPECT_EQ(finalActions, 1);
+    ASSERT_EQ(capturedSession(1).size(), 3u);
+    ASSERT_EQ(capturedSession(2).size(), 5u);
+    EXPECT_EQ(capturedSession(2)[0].content, capturedSession(0).last().content);
+    EXPECT_EQ(capturedSession(2).sessionId, capturedSession(0).sessionId);
+    const auto wire = aui::to_json(capturedSession(2));
+    for (const auto i : { 1u, 3u }) {
+        EXPECT_EQ(wire[i]["role"].asString(), "assistant");
+        EXPECT_EQ(wire[i]["reasoning_content"].asString(), i == 1 ? journalThought : albumThought);
+        EXPECT_TRUE(wire[i]["content"].asString().empty());
+        EXPECT_FALSE(wire[i].contains("tool_calls"));
+        EXPECT_TRUE(capturedSession(2)[i + 1].content.startsWith("You recalled the following memory:\n<diary_page"));
+        EXPECT_TRUE(capturedSession(2)[i + 1].content.contains(i == 1 ? journalFact : albumFact));
+    }
+    ASSERT_EQ(capturedSession(3).size(), 7u);
+    EXPECT_EQ(capturedSession(3)[4].content, capturedSession(2)[4].content);
+    EXPECT_EQ(capturedSession(3)[5].tool_calls.front().function.name, "final_action");
+
+    processNotification(AString("Good night"));
+    ASSERT_EQ(mCaptured.size(), 5u);
+    EXPECT_FALSE(AJson::toString(aui::to_json(capturedSession(4))).contains("You recalled the following memory:"));
+}
+
+TEST_F(WorkerDiaryInjectionTest, StreamingReasoningKeepsTheDraftWhenContinuationIsTruncated) {
+    setKnobs(0, 0.8f, 20, 500);
+    setNameKnobs(false, 300);
+    setShortAliasKnobs(false, 10);
+    auto& cfg = const_cast<Config&>(config());
+    const auto oldStreamingRecall = std::exchange(cfg.diaryInjectionStreamingReasoning, true);
+    const auto oldRounds = std::exchange(cfg.diaryInjectionReasoningContinuationRounds, 1);
+    AUI_DEFER {
+        cfg.diaryInjectionStreamingReasoning = oldStreamingRecall;
+        cfg.diaryInjectionReasoningContinuationRounds = oldRounds;
+    };
+    cfg.diaryInjectionSemanticPages = true;
+    const AString title = "Workshop journal";
+    const AString fact = "Morgan and I released the puzzle game together.";
+    const AString thought = "Morgan designed the puzzle game.";
+    savePage(title, {}, fact);
+    embedByInput({ { title + "\n" + fact, queryVector() }, { "Morgan designed the puzzle", queryVector() } });
+    ASSERT_EQ(util::await_synchronously(mApp->diary().warmPageVectors()).embedded, 1u);
+
+    int verifierCalls = 0;
+    ON_CALL(*mOpenAI, chatStreaming(testing::_, testing::_)).WillByDefault([&](IOpenAIChat::Params params, IOpenAIChat::Session session) {
+        if (params.responseFormat) {
+            if (++verifierCalls == 1) {
+                return makeTextResponse(AJson::toString(AJson::Object { { "page", title }, { "quote", fact } }));
+            }
+            return makeTextResponse(AJson::toString(AJson::Object { { "lookup", true }, { "cue", thought } }));
+        }
+        mCaptured << CapturedRequest { .session = std::move(session) };
+        if (mCaptured.size() == 1) {
+            return makeToolCallResponse("wait", "{}", thought);
+        }
+        if (mCaptured.size() == 2) {
+            auto truncated = makeToolCallResponse("pause", "{}", "Truncated replay");
+            truncated->response.writeScope()->choices.front().finish_reason = "length";
+            return truncated;
+        }
+        return makeWaitToolCallResponse();
+    });
+
+    processNotification("Guess what I made");
+    ASSERT_EQ(mCaptured.size(), 2u);
+    EXPECT_EQ(verifierCalls, 2);
+    EXPECT_TRUE(capturedSession(1).last().content.contains(fact));
+
+    processNotification("Good night");
+    ASSERT_EQ(mCaptured.size(), 3u);
+    ASSERT_EQ(capturedSession(2).size(), 4u);
+    EXPECT_FALSE(AJson::toString(aui::to_json(capturedSession(2))).contains("You recalled the following memory:"));
+    EXPECT_EQ(capturedSession(2)[1].reasoning, thought);
+}
+
 TEST_F(WorkerDiaryInjectionTest, StreamingReasoningVerifiesRankedPageWhenSearchTimesOut) {
     const AString title = "Workshop journal";
     const AString fact = "Morgan and I released the puzzle game together.";

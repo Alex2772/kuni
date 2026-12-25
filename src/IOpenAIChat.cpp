@@ -59,7 +59,12 @@ AJson AJsonConv<IOpenAIChat::Session>::toJson(const IOpenAIChat::Session& v) {
             }
             continue;
         }
-        result << aui::to_json(message);
+        auto encoded = aui::to_json(message);
+        if (message.role == IOpenAIChat::Message::Role::ASSISTANT && message.content.empty() &&
+            message.tool_calls.empty() && !message.reasoning_content.empty()) {
+            encoded.asObject().removeIf([](const auto& field) { return field.first == "tool_calls"; });
+        }
+        result << std::move(encoded);
     }
     return result;
 }

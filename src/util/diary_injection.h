@@ -1,6 +1,7 @@
 #pragma once
 
 #include "AUI/Common/ADeque.h"
+#include "AUI/Common/ASet.h"
 #include "AUI/Logging/ALogger.h"
 #include "AUI/Thread/AAsyncHolder.h"
 #include "AUI/Thread/AMutex.h"
@@ -135,7 +136,8 @@ public:
     AFuture<AString> build(IOpenAIChat::Session recentMessages, AString systemPrompt = {},
                           AVector<page_injection::RecallMessage> recallHistory = {});
 
-    _<ReasoningRecall> startReasoningRecall(_<IOpenAIChat> openAI, const IOpenAIChat::Session& recentMessages);
+    _<ReasoningRecall> startReasoningRecall(_<IOpenAIChat> openAI, const IOpenAIChat::Session& recentMessages,
+                                           const ASet<AString>& recalledPages = {});
     AString reasoningCard(const ReasoningRecall::Match& match, const IOpenAIChat::Session& recentMessages);
     void rememberReasoningPage(AStringView fileName);
 

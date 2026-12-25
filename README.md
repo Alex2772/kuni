@@ -89,6 +89,15 @@ message-probe cards; the reasoning never mixes into the message probe's query.
 `misc.diary_injection_max_age_days` (0, the default, meaning no limit) caps how old an injected entry card may be —
 the message probe's, the reasoning probe's and the explicit-question evidence; the page cards are unaffected.
 
+`misc.diary_injection_streaming_reasoning` searches over the current response as the model reasons. A verified page
+can trigger a replay before the worker runs any tools. To continue from the draft instead, set
+`misc.diary_injection_reasoning_continuation_rounds` to the maximum number of extra requests per notification. Each
+round puts the draft's `reasoning_content` and a user message with a new card at the end of the request. The worker
+stops on the configured limit, no verified page, or a failed replay. It retains the last valid answer. The added
+messages live in the model's requests for the current notification. The worker log records the card after
+`Reasoning recall injected page=` and the number of completed rounds after `Reasoning recall continuation rounds=`.
+The default value of 0 uses one replay with the card prepended to the notification.
+
 Kuni requires some RLHF to adopt for its human collaborators. Just chat with it, and it will learn what is acceptable
 and what is not.
 

@@ -344,6 +344,13 @@ static const std::unordered_map<AStringView, AStringView> CONFIG_COMMENTS = {
       "the worker executes any tools. The search shares the semantic page switch and cooldown.",
     },
     {
+      "misc.diary_injection_reasoning_continuation_rounds",
+      "Maximum number of requests that continue a draft with its reasoning and a newly verified diary card. "
+      "0 uses the single replay with the card prepended to the notification. Set to 2 or 3 to try the "
+      "continuation. Each round requires a different verified page, and the worker only executes the final "
+      "response's tools.",
+    },
+    {
       "misc.page_injection_max_chars",
       "Budget (in characters) for the pages injected when a chat is opened: the page of the chat itself, the pages\n"
       "of up to 3 distinct senders (in groups), and pages matched by name. Each note is truncated to the remaining\n"

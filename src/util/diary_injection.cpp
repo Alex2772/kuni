@@ -1711,7 +1711,8 @@ AFuture<AString> DiaryInjection::build(IOpenAIChat::Session recentMessages, AStr
 }
 
 _<ReasoningRecall> DiaryInjection::startReasoningRecall(_<IOpenAIChat> openAI,
-                                                      const IOpenAIChat::Session& recentMessages) {
+                                                      const IOpenAIChat::Session& recentMessages,
+                                                      const ASet<AString>& recalledPages) {
     if (!config().diaryInjectionSemanticPages || !config().diaryInjectionStreamingReasoning ||
         config().diaryInjectionNameChars == 0 || recentMessages.empty()) {
         return {};
@@ -1726,7 +1727,8 @@ _<ReasoningRecall> DiaryInjection::startReasoningRecall(_<IOpenAIChat> openAI,
     AVector<ReasoningRecall::Page> pages;
     const auto& vault = mDiary.pages();
     for (const auto& page : vault.list()) {
-        if (!pageCardAllowed(page, recentMessages.last().content, opened, recentMessages, cooldown)) {
+        if (recalledPages.contains(page.fileName) ||
+            !pageCardAllowed(page, recentMessages.last().content, opened, recentMessages, cooldown)) {
             continue;
         }
         if (auto vector = mDiary.pageVector(page, 0)) {
