@@ -376,9 +376,7 @@ AFuture<> Worker::handleNotification(std::shared_ptr<bool> alive, NotificationMa
                 draft = std::move(replay);
                 ++replays;
                 stopReason = "no_reasoning_or_pages";
-                mLogger.info(LOG_TAG)
-                    << "Reasoning recall replay page=" << result.match->fileName
-                    << " verified_by=" << (result.match->matchedEvidence ? "evidence" : "cue");
+                mLogger.info(LOG_TAG) << "Reasoning recall replay page=" << result.match->fileName << " verified_by=source_and_reasoning";
             } catch (const AException& e) {
                 const auto message = e.getMessage();
                 const auto timeout = message.find("timed out after ");

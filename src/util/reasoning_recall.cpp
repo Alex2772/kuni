@@ -23,8 +23,8 @@ constexpr std::size_t TAIL_STRIDE = 4;
 constexpr std::size_t BATCH_SIZE = 32;
 constexpr std::size_t VECTOR_CANDIDATES = 50;
 constexpr std::size_t RANKED_CANDIDATES = 12;
-constexpr std::size_t OPENING_CANDIDATES = 8;
-constexpr std::size_t INSTRUCTED_CANDIDATES = 12;
+constexpr std::size_t OPENING_CANDIDATES = 2;
+constexpr std::size_t INSTRUCTED_CANDIDATES = 2;
 constexpr AStringView OPENING_QUERY =
     "Instruct: Retrieve the existing diary page about the concrete subject and activity described.\nQuery: ";
 constexpr double MIN_COSINE = 0.40;
@@ -72,10 +72,6 @@ AFuture<AJson> verify(_<IOpenAIChat> openAI, EndpointAndModel model, AString pro
     co_return AJson::fromString(answer.choices.front().message.content);
 }
 
-bool acceptedCue(const AJson& decision, AStringView verdict, AStringView cue, AStringView reasoning) {
-    return decision.isObject() && decision.contains(verdict) && decision[verdict].isBool() && decision[verdict].asBool() &&
-           decision.contains(cue) && hasQuote(reasoning, decision[cue].asStringOpt().valueOr(""));
-}
 }   // namespace
 
 struct ReasoningRecall::Work {
@@ -208,7 +204,7 @@ struct ReasoningRecall::Work {
         searched += !instructed;
     }
 
-    AVector<std::size_t> shortlist(bool opening) const {
+    AVector<std::size_t> shortlist() const {
         AVector<std::size_t> candidates;
         for (std::size_t i = 0; i < ranks.size(); ++i) {
             if (ranks[i].pooled >= 0 || ranks[i].instructed >= 0) {
@@ -226,16 +222,13 @@ struct ReasoningRecall::Work {
                 }
             }
         };
-        if (opening) {
-            appendBest([](const Rank& r) { return r.opening; }, OPENING_CANDIDATES);
-            appendBest([](const Rank& r) { return r.instructed; }, INSTRUCTED_CANDIDATES);
-        } else {
-            appendBest(
-                [&](const Rank& r) {
-                    return r.pooled >= 0 ? (r.pooled + 1.) / 2. + RARE_WORD_WEIGHT * r.rare / std::max(1., rareWeight) : -1.;
-                },
-                RANKED_CANDIDATES);
-        }
+        appendBest([](const Rank& r) { return r.opening; }, OPENING_CANDIDATES);
+        appendBest([](const Rank& r) { return r.instructed; }, INSTRUCTED_CANDIDATES);
+        appendBest(
+            [&](const Rank& r) {
+                return r.pooled >= 0 ? (r.pooled + 1.) / 2. + RARE_WORD_WEIGHT * r.rare / std::max(1., rareWeight) : -1.;
+            },
+            RANKED_CANDIDATES);
         return picked;
     }
 
@@ -357,75 +350,83 @@ AFuture<ReasoningRecall::Result> ReasoningRecall::choose(_<Work> work, AFuture<>
     if (work->invalidStream || result.embeddingFailed || result.searched == 0) {
         co_return result;
     }
-    auto opening = work->shortlist(true);
-    auto all = work->shortlist(false);
-    result.candidates = opening.size() + std::ranges::count_if(all, [&](auto page) { return !opening.contains(page); });
-    result.match = co_await verifyCandidates(work, opening, true);
-    if (!result.match && opening.size() > 1) {
-        // A comparative review can skip a useful page even when it led the opening search. Review its
-        // evidence independently before considering pages found in later, less focused reasoning.
-        result.match = co_await verifyCandidates(work, AVector<std::size_t> { opening.front() }, true);
-    }
-    if (!result.match) {
-        result.match = co_await verifyCandidates(std::move(work), std::move(all), false);
-    }
+    auto shortlist = work->shortlist();
+    result.candidates = shortlist.size();
+    result.match = co_await verifyCandidates(std::move(work), std::move(shortlist));
     co_return result;
 }
 
 AFuture<AOptional<ReasoningRecall::Match>>
-ReasoningRecall::verifyCandidates(_<Work> work, AVector<std::size_t> shortlist, bool opening) {
+ReasoningRecall::verifyCandidates(_<Work> work, AVector<std::size_t> shortlist) {
     if (shortlist.empty()) {
         co_return std::nullopt;
     }
     AJson::Array cards;
     for (auto i : shortlist) {
         const auto& page = work->pages[i];
+        const auto& rank = work->ranks[i];
         cards << AJson(AJson::Object {
           { "title", page.title },
           { "aliases", aui::to_json(page.aliases) },
           { "excerpt", page.excerpt },
-          { "matched_window", opening ? work->ranks[i].openingWitness : work->ranks[i].witness },
+          { "matched_window", rank.instructed > rank.semantic ? rank.openingWitness : rank.witness },
         });
     }
     const auto end = work->words[std::min(work->words.size(), OPENING_WORDS) - 1].end;
+    const AString openingReasoning(work->reasoning.bytes().substr(0, end));
     AJson::Object scoped {
-        { "opening_reasoning", AString(work->reasoning.bytes().substr(0, end)) },
+        { "opening_reasoning", openingReasoning },
+        { "current_reasoning", work->reasoning },
         { "candidates", std::move(cards) },
     };
-    if (!opening) {
-        scoped["current_reasoning"] = work->reasoning;
-    }
     const auto chosen = co_await verify(work->openAI, work->verifier, prompts().reasoningRecallPage, std::move(scoped));
-    if (!chosen.isObject() || !chosen.contains("page") || !chosen.contains("quote")) {
+    if (!chosen.isObject() || !chosen.contains("page")) {
         co_return std::nullopt;
     }
     const auto title = chosen["page"].asStringOpt().valueOr("");
-    const auto quote = chosen["quote"].asStringOpt().valueOr("");
+    if (title.empty()) {
+        co_return std::nullopt;
+    }
     const auto page = std::ranges::find_if(shortlist, [&](auto index) { return work->pages[index].title == title; });
-    if (page == shortlist.end() || !hasQuote(work->pages[*page].excerpt, quote) ||
+    if (page == shortlist.end() ||
         std::ranges::count_if(shortlist, [&](auto index) { return work->pages[index].title == title; }) != 1) {
         co_return std::nullopt;
     }
 
     const auto& selected = work->pages[*page];
-    const AJson::Object input {
-        { "current_reasoning", work->reasoning },
-        { "source_title", title },
-        { "source_excerpt", selected.excerpt },
-        { "memory_fact", quote },
-    };
-    const auto need = co_await verify(work->openAI, work->verifier, prompts().reasoningRecallNeed, input);
-    const bool matchedEvidence = !acceptedCue(need, "lookup", "cue", work->reasoning);
-    if (matchedEvidence) {
-        const auto evidence = co_await verify(work->openAI, work->verifier, prompts().reasoningRecallEvidence, input);
-        if (!acceptedCue(evidence, "match", "reason_span", work->reasoning)) {
-            co_return std::nullopt;
+    const auto& rank = work->ranks[*page];
+    AStringVector reasonSpans;
+    for (const auto& span : { openingReasoning, rank.openingWitness, rank.witness }) {
+        if (!reasonSpans.contains(span) && hasQuote(work->reasoning, span)) {
+            reasonSpans << span;
         }
+    }
+    if (reasonSpans.empty()) {
+        co_return std::nullopt;
+    }
+    const auto check = co_await verify(
+        work->openAI,
+        work->verifier,
+        prompts().reasoningRecallCheck,
+        AJson::Object {
+          { "opening_reasoning", openingReasoning },
+          { "current_reasoning", work->reasoning },
+          { "reason_spans", aui::to_json(reasonSpans) },
+          { "source_title", title },
+          { "source_excerpt", selected.excerpt },
+        });
+    if (!check.isObject() || !check.contains("lookup") || !check["lookup"].isBool() || !check["lookup"].asBool() ||
+        !check.contains("quote") || !check.contains("reason_span")) {
+        co_return std::nullopt;
+    }
+    const auto confirmedQuote = check["quote"].asStringOpt().valueOr("");
+    const auto reasonSpan = check["reason_span"].asLongIntOpt().valueOr(0);
+    if (reasonSpan <= 0 || std::size_t(reasonSpan) > reasonSpans.size() || !hasQuote(selected.excerpt, confirmedQuote)) {
+        co_return std::nullopt;
     }
     co_return Match {
         .fileName = selected.fileName,
         .excerpt = selected.excerpt,
-        .quote = quote,
-        .matchedEvidence = matchedEvidence,
+        .quote = confirmedQuote,
     };
 }

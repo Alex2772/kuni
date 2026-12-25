@@ -19,7 +19,6 @@ public:
         AString fileName;
         AString excerpt;
         AString quote;
-        bool matchedEvidence = false;
     };
 
     struct Result {
@@ -45,5 +44,5 @@ private:
 
     static AFuture<> search(_<Work> work);
     static AFuture<Result> choose(_<Work> work, AFuture<> search);
-    static AFuture<AOptional<Match>> verifyCandidates(_<Work> work, AVector<std::size_t> candidates, bool opening);
+    static AFuture<AOptional<Match>> verifyCandidates(_<Work> work, AVector<std::size_t> candidates);
 };

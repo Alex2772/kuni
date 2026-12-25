@@ -476,14 +476,14 @@ TEST_F(WorkerDiaryInjectionTest, StreamingReasoningReplaysBeforeDispatchingActio
             if (params.responseFormat) {
                 if (++verifierCalls == 1) {
                     EXPECT_TRUE(session.back().content.contains("Workshop journal"));
-                    return makeTextResponse(AJson::toString(AJson::Object {
-                        { "page", "Workshop journal" }, { "quote", fact },
-                    }));
+                    EXPECT_EQ(AJson::fromString(session.back().content)["current_reasoning"].asString(), thought);
+                    return makeTextResponse(R"({"page":"Workshop journal"})");
                 }
-                if (verifierCalls == 2) {
-                    return makeTextResponse(R"({"lookup":false,"cue":""})");
-                }
-                return makeTextResponse(R"({"match":true,"reason_span":"Morgan just said he made a game."})");
+                return makeTextResponse(AJson::toString(AJson::Object {
+                  { "lookup", true },
+                  { "quote", fact },
+                  { "reason_span", 1 },
+                }));
             }
             mCaptured << CapturedRequest { .session = std::move(session) };
             if (mCaptured.size() == 1) {
@@ -528,7 +528,7 @@ TEST_F(WorkerDiaryInjectionTest, StreamingReasoningReplaysBeforeDispatchingActio
 
     EXPECT_EQ(discardedActions, 0);
     EXPECT_EQ(sentActions, 1);
-    EXPECT_EQ(verifierCalls, 3);
+    EXPECT_EQ(verifierCalls, 2);
     ASSERT_EQ(mCaptured.size(), 3u);
     ASSERT_EQ(capturedSession(0).size(), capturedSession(1).size());
     EXPECT_EQ(capturedSession(0).sessionId, capturedSession(1).sessionId);
@@ -542,7 +542,7 @@ TEST_F(WorkerDiaryInjectionTest, StreamingReasoningReplaysBeforeDispatchingActio
     ASSERT_EQ(mCaptured.size(), 4u);
     EXPECT_TRUE(capturedSession(3).first().content.startsWith(notification));
     EXPECT_FALSE(capturedSession(3).first().content.contains("<diary_page"));
-    EXPECT_EQ(verifierCalls, 3);
+    EXPECT_EQ(verifierCalls, 2);
 }
 
 TEST_F(WorkerDiaryInjectionTest, StreamingReasoningContinuesThroughDistinctPagesWithoutDispatchingDraftTools) {
@@ -581,14 +581,12 @@ TEST_F(WorkerDiaryInjectionTest, StreamingReasoningContinuesThroughDistinctPages
             const bool firstPage = call < 2;
             if (call % 2 == 0) {
                 EXPECT_TRUE(session.back().content.contains(firstPage ? journal : album));
-                return makeTextResponse(AJson::toString(AJson::Object {
-                  { "page", firstPage ? journal : album },
-                  { "quote", firstPage ? journalFact : albumFact },
-                }));
+                return makeTextResponse(AJson::toString(AJson::Object { { "page", firstPage ? journal : album } }));
             }
             return makeTextResponse(AJson::toString(AJson::Object {
               { "lookup", true },
-              { "cue", firstPage ? journalThought : albumThought },
+              { "quote", firstPage ? journalFact : albumFact },
+              { "reason_span", 1 },
             }));
         }
         mCaptured << CapturedRequest { .session = std::move(session) };
@@ -670,9 +668,13 @@ TEST_F(WorkerDiaryInjectionTest, StreamingReasoningKeepsTheDraftWhenContinuation
     ON_CALL(*mOpenAI, chatStreaming(testing::_, testing::_)).WillByDefault([&](IOpenAIChat::Params params, IOpenAIChat::Session session) {
         if (params.responseFormat) {
             if (++verifierCalls == 1) {
-                return makeTextResponse(AJson::toString(AJson::Object { { "page", title }, { "quote", fact } }));
+                return makeTextResponse(AJson::toString(AJson::Object { { "page", title } }));
             }
-            return makeTextResponse(AJson::toString(AJson::Object { { "lookup", true }, { "cue", thought } }));
+            return makeTextResponse(AJson::toString(AJson::Object {
+              { "lookup", true },
+              { "quote", fact },
+              { "reason_span", 1 },
+            }));
         }
         mCaptured << CapturedRequest { .session = std::move(session) };
         if (mCaptured.size() == 1) {
@@ -717,9 +719,15 @@ TEST_F(WorkerDiaryInjectionTest, StreamingReasoningVerifiesRankedPageWhenSearchT
     EXPECT_CALL(*mOpenAI, chatStreaming(testing::_, testing::_))
         .WillOnce([&](IOpenAIChat::Params, IOpenAIChat::Session session) {
             EXPECT_TRUE(session.back().content.contains(title));
-            return makeTextResponse(AJson::toString(AJson::Object { { "page", title }, { "quote", fact } }));
+            return makeTextResponse(AJson::toString(AJson::Object { { "page", title } }));
         })
-        .WillOnce([] { return makeTextResponse(R"({"lookup":true,"cue":"Morgan just said he made a game"})"); });
+        .WillOnce([&] {
+            return makeTextResponse(AJson::toString(AJson::Object {
+              { "lookup", true },
+              { "quote", fact },
+              { "reason_span", 1 },
+            }));
+        });
 
     ReasoningRecall recall(
         mOpenAI,
@@ -766,6 +774,38 @@ TEST_F(WorkerDiaryInjectionTest, StreamingReasoningUsesWiderStrideAndIncludesFin
     EXPECT_EQ(embeddedCount("w24 w25 w26 w27 w28 w29 w30"), 1);
     EXPECT_FALSE(result.searchTimedOut);
     EXPECT_EQ(result.searched, result.windows);
+}
+
+TEST_F(WorkerDiaryInjectionTest, StreamingReasoningRequiresGroundedEvidenceWithoutRetrying) {
+    const AString title = "Workshop journal";
+    const AString fact = "Morgan and I released the puzzle game together.";
+    const AString thought = "Morgan designed the puzzle game.";
+    const AString unrelated = "Morgan painted a landscape yesterday.";
+    const AVector<AJson::Object> rejectedChecks {
+        { { "lookup", false }, { "quote", fact }, { "reason_span", 1 } },
+        { { "lookup", true }, { "quote", unrelated }, { "reason_span", 1 } },
+        { { "lookup", true }, { "quote", fact }, { "reason_span", 3 } },
+        { { "lookup", true }, { "quote", fact }, { "reason_span", unrelated } },
+    };
+    for (const auto& check : rejectedChecks) {
+        SCOPED_TRACE(AJson::toString(check));
+        EXPECT_CALL(*mOpenAI, chatStreaming(testing::_, testing::_))
+            .WillOnce([&] { return makeTextResponse(AJson::toString(AJson::Object { { "page", title } })); })
+            .WillOnce([&] { return makeTextResponse(AJson::toString(check)); });
+        ReasoningRecall recall(
+            mOpenAI,
+            { {
+              .fileName = title,
+              .title = title,
+              .text = fact,
+              .excerpt = fact,
+              .vector = queryVector(),
+            } });
+        const auto result = util::await_synchronously(recall.finish(thought));
+        EXPECT_EQ(result.candidates, 1u);
+        EXPECT_FALSE(result.match);
+        ASSERT_TRUE(testing::Mock::VerifyAndClearExpectations(mOpenAI.get()));
+    }
 }
 
 // ---------------------------------------------------------------------------
