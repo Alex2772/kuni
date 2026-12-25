@@ -306,6 +306,23 @@ TEST(OpenAIChat, StreamingToolCallMultipleIndices) {
     EXPECT_EQ(base.tool_calls[1].function.name, "fn2");
 }
 
+TEST(OpenAIChat, StreamingToolCallSparseIndices) {
+    IOpenAIChat::Message base {};
+    base += IOpenAIChat::Message {
+      .tool_calls = { { .id = "call_3", .index = 3, .function = { .name = "reply", .arguments = "{" } } },
+    };
+    base += IOpenAIChat::Message {
+      .tool_calls = { { .index = 3, .function = { .arguments = "}" } },
+                      { .id = "call_1", .index = 1, .function = { .name = "read", .arguments = "{}" } } },
+    };
+    ASSERT_EQ(base.tool_calls.size(), 2u);
+    EXPECT_EQ(base.tool_calls[0].index, 1);
+    EXPECT_EQ(base.tool_calls[0].function.name, "read");
+    EXPECT_EQ(base.tool_calls[1].index, 3);
+    EXPECT_EQ(base.tool_calls[1].function.name, "reply");
+    EXPECT_EQ(base.tool_calls[1].function.arguments, "{}");
+}
+
 TEST(OpenAIChat, StreamingMergePreservesRole) {
     IOpenAIChat::Message base{
         .role = IOpenAIChat::Message::Role::ASSISTANT,

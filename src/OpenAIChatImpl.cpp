@@ -129,6 +129,11 @@ _<IOpenAIChat::StreamingResponse> OpenAIChatImpl::chatStreaming(Params params, I
 
     ALOG_TRACE(LOG_TAG) << "QueryStreaming: " << query;
     auto result = _new<IOpenAIChat::StreamingResponse>();
+    {
+        auto out = result->response.writeScope();
+        out->prompt_tokens_details = nullptr;
+        out->cost_details = nullptr;
+    }
 
     // Subscribe to response changes and print incrementally to the TUI.
     auto printer = std::make_shared<TuiStreamingPrinter>();
@@ -151,7 +156,9 @@ _<IOpenAIChat::StreamingResponse> OpenAIChatImpl::chatStreaming(Params params, I
                 out->created = chunk.created;
                 out->model = chunk.model;
                 out->system_fingerprint = chunk.system_fingerprint;
-                out->usage = chunk.usage;
+                if (json.contains("usage") && json["usage"].isObject()) {
+                    out->usage = std::move(chunk.usage);
+                }
                 chunk.collectTo(out->choices);
             });
         };

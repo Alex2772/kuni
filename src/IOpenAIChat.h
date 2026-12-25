@@ -1,5 +1,6 @@
 #pragma once
 #include <valarray>
+#include <algorithm>
 
 #include "AUI/Image/AImage.h"
 #include "AUI/Json/AJson.h"
@@ -79,10 +80,14 @@ struct IOpenAIChat {
             reasoning_content += other.reasoning_content;
 
             for (const auto& toolCall : other.tool_calls) {
-                while (tool_calls.size() <= toolCall.index) {
-                    tool_calls.emplace_back();
+                // Streaming tool-call indices need not be contiguous.
+                const auto it = std::lower_bound(tool_calls.begin(), tool_calls.end(), toolCall.index,
+                    [](const ToolCall& call, int64_t index) { return call.index < index; });
+                if (it != tool_calls.end() && it->index == toolCall.index) {
+                    *it += toolCall;
+                } else {
+                    tool_calls.insert(it, toolCall);
                 }
-                tool_calls[toolCall.index] += toolCall;
             }
             return *this;
         }
