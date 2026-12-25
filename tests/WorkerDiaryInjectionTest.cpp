@@ -545,6 +545,76 @@ TEST_F(WorkerDiaryInjectionTest, StreamingReasoningReplaysBeforeDispatchingActio
     EXPECT_EQ(verifierCalls, 3);
 }
 
+TEST_F(WorkerDiaryInjectionTest, StreamingReasoningVerifiesRankedPageWhenSearchTimesOut) {
+    const AString title = "Workshop journal";
+    const AString fact = "Morgan and I released the puzzle game together.";
+    const AString opening = "Morgan just said he ";
+    auto blocked = ManualFuture<std::valarray<double>>::create();
+    AUI_DEFER {
+        blocked.future.cancel();
+        AThread::processMessages();
+    };
+    ON_CALL(*mOpenAI, embedding(testing::_, testing::_))
+        .WillByDefault([pending = blocked.future](const IOpenAIChat::Params&, AString input) {
+            if (input == "said he made a") {
+                return pending;
+            }
+            return AFuture<std::valarray<double>>::fromValue(queryVector());
+        });
+    EXPECT_CALL(*mOpenAI, chatStreaming(testing::_, testing::_))
+        .WillOnce([&](IOpenAIChat::Params, IOpenAIChat::Session session) {
+            EXPECT_TRUE(session.back().content.contains(title));
+            return makeTextResponse(AJson::toString(AJson::Object { { "page", title }, { "quote", fact } }));
+        })
+        .WillOnce([] { return makeTextResponse(R"({"lookup":true,"cue":"Morgan just said he made a game"})"); });
+
+    ReasoningRecall recall(
+        mOpenAI,
+        { {
+          .fileName = title,
+          .title = title,
+          .text = fact,
+          .excerpt = fact,
+          .vector = queryVector(),
+        } });
+    recall.observe(opening);
+    const auto result = util::await_synchronously(recall.finish(opening + "made a game"));
+
+    EXPECT_TRUE(result.searchTimedOut);
+    EXPECT_FALSE(result.embeddingFailed);
+    EXPECT_EQ(result.searched, 1u);
+    EXPECT_LT(result.searched, result.windows);
+    EXPECT_EQ(result.candidates, 1u);
+    ASSERT_TRUE(result.match);
+    EXPECT_EQ(result.match->fileName, title);
+    EXPECT_EQ(result.match->quote, fact);
+}
+
+TEST_F(WorkerDiaryInjectionTest, StreamingReasoningUsesWiderStrideAndIncludesFinalWindow) {
+    embedByInput({});
+    ReasoningRecall recall(
+        mOpenAI,
+        { {
+          .fileName = "Workshop journal",
+          .title = "Workshop journal",
+          .vector = queryVector(),
+        } });
+    const AString opening = "w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12 w13 w14 w15 w16 w17 w18 w19 w20 w21 w22 w23 w24 ";
+    recall.observe(opening);
+    EXPECT_EQ(embeddedCount("w15 w16 w17 w18 w19 w20 w21"), 1);
+    EXPECT_EQ(embeddedCount("w17 w18 w19 w20 w21 w22 w23"), 1);
+
+    recall.observe(opening + "w25 w26 w27 w28 w29 ");
+    EXPECT_EQ(embeddedCount("w19 w20 w21 w22 w23 w24 w25"), 0);
+    EXPECT_EQ(embeddedCount("w21 w22 w23 w24 w25 w26 w27"), 1);
+    EXPECT_EQ(embeddedCount("w23 w24 w25 w26 w27 w28 w29"), 0);
+
+    const auto result = util::await_synchronously(recall.finish(opening + "w25 w26 w27 w28 w29 w30"));
+    EXPECT_EQ(embeddedCount("w24 w25 w26 w27 w28 w29 w30"), 1);
+    EXPECT_FALSE(result.searchTimedOut);
+    EXPECT_EQ(result.searched, result.windows);
+}
+
 // ---------------------------------------------------------------------------
 // A dump never sees the cards: neither the diary-save request nor the working
 // memory request.

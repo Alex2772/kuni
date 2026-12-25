@@ -17,8 +17,9 @@ namespace {
 using namespace std::chrono_literals;
 
 constexpr std::array WINDOW_WORDS { 4u, 7u, 11u, 16u };
-constexpr std::size_t STRIDE = 2;
 constexpr std::size_t OPENING_WORDS = 24;
+constexpr std::size_t OPENING_STRIDE = 2;
+constexpr std::size_t TAIL_STRIDE = 4;
 constexpr std::size_t BATCH_SIZE = 32;
 constexpr std::size_t VECTOR_CANDIDATES = 50;
 constexpr std::size_t RANKED_CANDIDATES = 12;
@@ -125,8 +126,9 @@ struct ReasoningRecall::Work {
     void addWord(std::size_t end) {
         words << Word { .begin = *wordStart, .end = end };
         wordStart.reset();
+        const auto stride = words.size() <= OPENING_WORDS ? OPENING_STRIDE : TAIL_STRIDE;
         for (auto width : WINDOW_WORDS) {
-            if (words.size() >= width && (words.size() - width) % STRIDE == 0) {
+            if (words.size() >= width && (words.size() - width) % stride == 0) {
                 enqueue(width);
             }
         }
@@ -352,7 +354,7 @@ AFuture<ReasoningRecall::Result> ReasoningRecall::choose(_<Work> work, AFuture<>
     }
     result.searched = work->searched;
     result.embeddingFailed = work->embeddingFailed;
-    if (work->invalidStream || result.embeddingFailed || result.searchTimedOut) {
+    if (work->invalidStream || result.embeddingFailed || result.searched == 0) {
         co_return result;
     }
     auto opening = work->shortlist(true);

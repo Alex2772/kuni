@@ -298,6 +298,9 @@ AFuture<> Worker::handleNotification(std::shared_ptr<bool> alive, NotificationMa
                         bool kept = false;
                         AUI_DEFER { if (!kept) content = std::move(original); };
                         if (!mTemporaryContext.isTooLarge()) {
+                            mLogger.info(LOG_TAG)
+                                << "Reasoning recall injected page=" << result.match->fileName << '\n'
+                                << cards;
                             // Alex2772 (25 Dec 2026): replay before dispatching any proposed action. The first
                             // answer is a draft and contributes neither messages nor tool calls to the session.
                             auto replay = co_await generate(false);
