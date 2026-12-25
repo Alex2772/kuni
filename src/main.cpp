@@ -880,13 +880,14 @@ AUI_ENTRY {
 
     AAsyncHolder async;
     _<prometheus::IExporter> prometheus;
+    _<TelegramClientImpl> telegram;
     _<App> app;
     _<proxy_server::IProxyServer> proxyServer;
     _<proxy_server::ContextBridge> contextBridge;
     AAsyncHolder pageWarmup;
 
     if (config().telegramEnabled) {
-        auto telegram = _new<TelegramClientImpl>();
+        telegram = _new<TelegramClientImpl>();
         async << [](_<ITelegramClient> telegram) -> AFuture<> {
             ALogger::info(LOG_TAG) << "Waiting for Telegram network...";
             co_await telegram->waitForConnection();

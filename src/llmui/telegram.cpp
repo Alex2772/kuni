@@ -459,7 +459,15 @@ AFuture<AString> llmui::formatChatHistoryMessage(
         formattedXmlTag += " author_signature=\"{}\""_format(msg.author_signature_);
     }
 
-    if (senderId != telegram.myId() && chat.last_read_inbox_message_id_ <= msg.id_) {
+    if (msg.is_outgoing_) {
+        if (msg.sending_state_) {
+            if (msg.sending_state_->get_id() == td::td_api::messageSendingStatePending::ID) {
+                formattedXmlTag += " sending";
+            }
+        } else if (!msg.scheduling_state_) {
+            formattedXmlTag += msg.id_ <= chat.last_read_outbox_message_id_ ? " read_by_peer" : " unread_by_peer";
+        }
+    } else if (senderId != telegram.myId() && chat.last_read_inbox_message_id_ <= msg.id_) {
         formattedXmlTag += " unread";
     }
     if (msg.forward_info_) {

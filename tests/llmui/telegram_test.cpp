@@ -737,6 +737,9 @@ TEST(TelegramTest, FormatChatHistoryMessage_PrivateChatCarriesIds) {
     EXPECT_TRUE(result.contains(R"(chat_id="100")")) << result;
     EXPECT_TRUE(result.contains(R"(sender_id="200")")) << result;
     EXPECT_TRUE(result.contains(R"(sender="Jane Doe")")) << result;
+    EXPECT_TRUE(result.contains(" unread ")) << result;
+    EXPECT_FALSE(result.contains("_by_peer")) << result;
+    EXPECT_FALSE(result.contains(" sending ")) << result;
     EXPECT_TRUE(result.contains("</message message_id=")) << result;
 }
 
@@ -750,10 +753,77 @@ TEST(TelegramTest, FormatChatHistoryMessage_OwnPrivateMessageCarriesOwnId) {
     static_cast<td::td_api::chatTypePrivate&>(*chat.type_).user_id_ = 200;
 
     auto msg = makeIdsTextMessage(1, 100, KUNI_ID, "hi from kuni");
+    msg->is_outgoing_ = true;
 
     auto result = util::await_synchronously(llmui::formatChatHistoryMessage(*telegram, *msg, chat, *openAI, {}));
 
     EXPECT_TRUE(result.contains(R"(sender_id="111")")) << result;
+    EXPECT_TRUE(result.contains(" unread_by_peer ")) << result;
+    EXPECT_FALSE(result.contains(" unread ")) << result;
+}
+
+TEST(TelegramTest, FormatChatHistoryMessage_OutgoingStatus) {
+    auto telegram = _new<IdsTelegramMock>();
+    auto openAI = _new<OpenAIMock>();
+
+    td::td_api::chat chat;
+    chat.title_ = "Jane";
+    chat.type_ = td::td_api::make_object<td::td_api::chatTypePrivate>();
+    chat.last_read_outbox_message_id_ = 100;
+
+    auto msg = makeIdsTextMessage(100, 200, KUNI_ID, "hi from kuni");
+    msg->is_outgoing_ = true;
+    const auto format = [&] {
+        return util::await_synchronously(llmui::formatChatHistoryMessage(*telegram, *msg, chat, *openAI, {}));
+    };
+
+    // The boundary itself is the last message the peer has read.
+    const auto read = format();
+    EXPECT_TRUE(read.contains(" read_by_peer ")) << read;
+    EXPECT_FALSE(read.contains(" unread_by_peer ")) << read;
+    EXPECT_FALSE(read.contains(" sending ")) << read;
+
+    msg->id_ = 101;
+    const auto unread = format();
+    EXPECT_TRUE(unread.contains(" unread_by_peer ")) << unread;
+    EXPECT_FALSE(unread.contains(" read_by_peer ")) << unread;
+    EXPECT_FALSE(unread.contains(" unread ")) << unread;
+
+    // The sending state takes precedence over the chat's read boundary.
+    msg->id_ = 99;
+    msg->sending_state_ = td::td_api::make_object<td::td_api::messageSendingStatePending>();
+    const auto sending = format();
+    EXPECT_TRUE(sending.contains(" sending ")) << sending;
+    EXPECT_FALSE(sending.contains("_by_peer")) << sending;
+
+    msg->sending_state_ = td::td_api::make_object<td::td_api::messageSendingStateFailed>();
+    const auto failed = format();
+    EXPECT_FALSE(failed.contains(" sending ")) << failed;
+    EXPECT_FALSE(failed.contains("_by_peer")) << failed;
+
+    msg->sending_state_.reset();
+    msg->scheduling_state_ = td::td_api::make_object<td::td_api::messageSchedulingStateSendAtDate>();
+    const auto scheduled = format();
+    EXPECT_FALSE(scheduled.contains(" sending ")) << scheduled;
+    EXPECT_FALSE(scheduled.contains("_by_peer")) << scheduled;
+}
+
+TEST(TelegramTest, FormatChatHistoryMessage_OutgoingOnBehalfOfChat) {
+    auto telegram = _new<IdsTelegramMock>();
+    telegram->chatTitles[-300] = "Group";
+    auto openAI = _new<OpenAIMock>();
+
+    td::td_api::chat chat;
+    chat.title_ = "Group";
+    chat.type_ = td::td_api::make_object<td::td_api::chatTypeSupergroup>();
+    chat.last_read_outbox_message_id_ = 100;
+
+    auto msg = makeIdsTextMessage(101, -300, 0, "hello group");
+    msg->sender_id_ = td::td_api::make_object<td::td_api::messageSenderChat>(-300);
+    msg->is_outgoing_ = true;
+    const auto result = util::await_synchronously(llmui::formatChatHistoryMessage(*telegram, *msg, chat, *openAI, {}));
+    EXPECT_TRUE(result.contains(" unread_by_peer ")) << result;
+    EXPECT_FALSE(result.contains(" unread ")) << result;
 }
 
 TEST(TelegramTest, FormatChatHistoryMessage_GroupChatStillCarriesIds) {
