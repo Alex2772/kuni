@@ -10,10 +10,12 @@
 #include <algorithm>
 
 #include "tools/page_common.h"
+#include "util/context_dedup.h"
 
 namespace page_injection {
 
-AString injectPages(const Pages& pages, const AVector<PageReference>& pageReferences, std::size_t maxChars) {
+AString
+injectPages(const Pages& pages, const AVector<PageReference>& pageReferences, std::size_t maxChars, const IOpenAIChat::Session& context) {
     const auto all = pages.list();
     AString out;
     AString spoofWarnings;
@@ -30,16 +32,25 @@ AString injectPages(const Pages& pages, const AVector<PageReference>& pageRefere
             return;
         }
         injectedTitles << page.title;
-        const auto note = entry_tools::excerpt(page.note, remaining);
-        remaining -= entry_tools::codepointLength(note);
-        out += "<page title=\"{}\""_format(page.title);
+        const auto renderedNote = pages.noteForModel(page);
+        const auto note = entry_tools::excerpt(renderedNote, remaining);
+        AString block = "<page title=\"{}\""_format(page.title);
         if (page.id()) {
-            out += " id=\"{}\""_format(*page.id());
+            block += " id=\"{}\""_format(*page.id());
         }
         if (!page.aliases.empty()) {
-            out += " aliases=\"{}\""_format(page.aliases.join(", "));
+            block += " aliases=\"{}\""_format(page.aliases.join(", "));
         }
-        out += ">\n{}\nUse #diary_read to open this page in full.\n</page>\n"_format(note);
+        const auto full = block + ">\n{}\n</page>"_format(renderedNote);
+        block += ">\n{}\nUse #diary_read to open this page in full.\n</page>\n"_format(note);
+        if (std::any_of(context.begin(), context.end(), [&](const auto& message) {
+                return (message.role == IOpenAIChat::Message::Role::USER && message.content.contains(block)) ||
+                       (message.role == IOpenAIChat::Message::Role::TOOL && message.content.contains(full));
+            })) {
+            return;
+        }
+        remaining -= entry_tools::codepointLength(note);
+        out += block;
     };
 
     // the first page carrying the id; each page is injected once

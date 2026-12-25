@@ -13,6 +13,9 @@ struct Prompts {
     AString stickerToText;
     AString antiRepeatPrompt;
     AString diarySave;
+    AString pageWrites;
+    AString memoryUpdates;
+    AString telegramUpdateSource;
     AString entityExtract;
     AString pageLists;
 

@@ -1,11 +1,11 @@
 //
-// The real-run harness: the entry_grep and diary_read tool code paths over a generated scratch vault -
+// The real-run harness: the diary_grep and diary_read tool code paths over a generated scratch vault -
 // synthetic entries, hand-written digest notes with sources, two pages. There is no CLI path that invokes a
 // tool directly, so this test prints the tools' output verbatim (the report quotes it).
 //
 
 #include "tools/entry_common.h"
-#include "tools/entry_grep.h"
+#include "tools/diary_grep.h"
 #include "tools/diary_read.h"
 #include <Digests.h>
 
@@ -102,7 +102,7 @@ TEST(SearchAllRealRun, GrepWithAllOfAndEntryReadOnScratchVault) {
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
     OpenAITools tools {};
-    auto grepTool = tools::entryGrep(diary);
+    auto grepTool = tools::diaryGrep(diary);
     auto readTool = tools::diaryRead(diary);
 
     // a two-word all_of query over every note of the vault
@@ -112,7 +112,7 @@ TEST(SearchAllRealRun, GrepWithAllOfAndEntryReadOnScratchVault) {
       {"max_results", AJson()},
     };
     const auto grep = util::await_synchronously(grepTool.handler(ctxFor(tools, grepArgs)));
-    std::cout << "===== entry_grep all_of=\"Белка, хорёк\" =====\n" << grep.toStdString() << "\n" << std::endl;
+    std::cout << "===== diary_grep all_of=\"Белка, хорёк\" =====\n" << grep.toStdString() << "\n" << std::endl;
 
     // a cited entry: the output ends with the digest citing it
     const AJson readArgs = AJson::Object { { "note", "1700000001" } };
@@ -146,7 +146,7 @@ TEST(SearchAllRealRun, OnTheRuntimeVault) {
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
     OpenAITools tools {};
-    auto grepTool = tools::entryGrep(diary);
+    auto grepTool = tools::diaryGrep(diary);
     auto readTool = tools::diaryRead(diary);
 
     // the query's terms come from the vault itself: the fixture names of the scratch test occur in no real
@@ -193,7 +193,7 @@ TEST(SearchAllRealRun, OnTheRuntimeVault) {
     const auto grep = util::await_synchronously(grepTool.handler(ctxFor(tools, grepArgs)));
     const auto grepMs =
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - grepBegin).count();
-    std::cout << "===== entry_grep all_of=\"" << terms[0].toStdString() << ", " << terms[1].toStdString()
+    std::cout << "===== diary_grep all_of=\"" << terms[0].toStdString() << ", " << terms[1].toStdString()
               << "\" (" << grepMs << " ms whole tool call) =====\n"
               << grep.toStdString() << "\n"
               << std::endl;
@@ -234,7 +234,7 @@ TEST(SearchAllRealRun, OnTheRuntimeVault) {
     const auto grep2 = util::await_synchronously(grepTool.handler(ctxFor(tools, grepArgs)));
     const auto grep2Ms =
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - grepBegin2).count();
-    std::cout << "===== entry_grep all_of=\"" << terms[0].toStdString() << ", " << terms[1].toStdString()
+    std::cout << "===== diary_grep all_of=\"" << terms[0].toStdString() << ", " << terms[1].toStdString()
               << "\" (the terms in different lines of one entry; " << grep2Ms << " ms whole tool call) =====\n"
               << grep2.toStdString() << "\n"
               << std::endl;

@@ -11,6 +11,7 @@
 #include "tools/page_common.h"
 #include "util/await_synchronously.h"
 #include "util/diary_save_entries.h"
+#include "util/page_injection.h"
 
 #include "AUI/Common/AByteBuffer.h"
 #include "AUI/IO/AFileInputStream.h"
@@ -54,6 +55,76 @@ TEST(PagesUnit, PagePieceParsed) {
     EXPECT_EQ(page->aliases[0], "Пётр Смирнов");
     EXPECT_EQ(page->aliases[1], "FoxRunner");
     EXPECT_EQ(page->note, "Соседка сверху, любит кошек.\nВторой абзац.");
+}
+
+TEST(PagesUnit, BoldPageDraftStaysOutOfRawEntries) {
+    auto diaryDir = makePagesDiaryDir("bold_page_draft_diary");
+    auto openAI = _new<OpenAIMock>();
+    Diary diary({ .diaryDir = diaryDir, .openAI = openAI });
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+
+    auto entries = util::await_synchronously(util::diarySaveEntries(
+        diary, "**Page: Ira's workshop**\nA page draft with enough text to become an ordinary entry."));
+    EXPECT_TRUE(entries.empty());
+    ASSERT_EQ(diary.pages().list().size(), 1);
+    EXPECT_EQ(diary.pages().list().front().title, "Ira's workshop");
+}
+
+TEST(PagesUnit, VerifiedMailCorrectionSurvivesReopeningAndUsesSubjectId) {
+    auto diaryDir = makePagesDiaryDir("mail_correction_diary");
+    auto openAI = _new<OpenAIMock>();
+    Diary diary({ .diaryDir = diaryDir, .openAI = openAI });
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+    const AString note = "Ira plays the violin. Ira restores old clocks.";
+    diary.pages().save({ .title = "Ira", .properties = { { "id", "200" } }, .note = note });
+    diary.pages().save({ .title = "Ira from the chess club", .aliases = { "Ira" },
+                         .properties = { { "id", "201" } }, .note = note });
+    const auto originalPage = AByteBuffer::fromStream(AFileInputStream(diaryDir / "pages" / "Ira.md"));
+    const AString good =
+        R"(Correction: {"page_id":200,"source":"mail:letter-7","old":"Ira plays the violin.","quote":"I don't play the violin."})";
+    const AString wrongSubject =
+        R"(Correction: {"page_id":201,"source":"mail:letter-7","old":"Ira plays the violin.","quote":"I don't play the violin."})";
+    const AString inventedQuote =
+        R"(Correction: {"page_id":200,"source":"mail:letter-7","old":"Ira plays the violin.","quote":"I play the piano."})";
+    const AString missingSpan =
+        R"(Correction: {"page_id":200,"source":"mail:letter-7","old":"Ira plays the flute.","quote":"I don't play the violin."})";
+    int calls = 0;
+    const memory_update::SourceChannel mail {
+      .verify = [&](const memory_update::Update& correction) {
+          ++calls;
+          return AFuture<bool>::fromValue(correction.source == "mail:letter-7" && correction.pageId == 200 &&
+                                         correction.quote == "I don't play the violin.");
+      },
+    };
+    const AString attemptedRewrite = "Page: Ira\nID: 200\nIra plays the piano.";
+    auto entries = util::await_synchronously(util::diarySaveEntries(
+        diary, attemptedRewrite + "\n---\n" + wrongSubject + "\n---\n" + inventedQuote + "\n---\n" +
+                   missingSpan + "\n---\n" + good + "\n---\n" + good,
+        {}, {}, mail));
+    ASSERT_EQ(entries.size(), 1);
+    EXPECT_EQ(calls, 3);
+    EXPECT_EQ(AByteBuffer::fromStream(AFileInputStream(diaryDir / "pages" / "Ira.md")), originalPage);
+
+    Diary reopened({ .diaryDir = diaryDir, .openAI = openAI });
+    ASSERT_EQ(reopened.updatesForSubject(200).size(), 1);
+    EXPECT_TRUE(reopened.updatesForSubject(201).empty());
+    EXPECT_TRUE(util::await_synchronously(util::diarySaveEntries(reopened, good, {}, {}, mail)).empty());
+    EXPECT_EQ(calls, 3);
+
+    const auto originalSubject =
+        page_injection::injectPages(reopened.pages(), { page_injection::PageById { 200 } }, 1'000);
+    EXPECT_TRUE(originalSubject.contains("I don't play the violin."));
+    EXPECT_TRUE(originalSubject.contains("Ira restores old clocks."));
+    EXPECT_FALSE(originalSubject.contains("Ira plays the violin."));
+    const auto selectedPage = reopened.pages().byId(200);
+    ASSERT_TRUE(selectedPage);
+    const auto fullPage = page_tools::renderPageFull(reopened, *selectedPage);
+    EXPECT_TRUE(fullPage.contains("I don't play the violin."));
+    EXPECT_FALSE(fullPage.contains("Ira plays the violin."));
+    const auto namesake = page_injection::injectPages(
+        reopened.pages(), { page_injection::PageById { 201 }, page_injection::PageByName { "Ira" } }, 1'000);
+    EXPECT_TRUE(namesake.contains("Ira plays the violin."));
+    EXPECT_FALSE(namesake.contains("I don't play the violin."));
 }
 
 TEST(PagesUnit, PagePieceKeysAreCaseInsensitiveAndOptional) {
@@ -750,7 +821,7 @@ TEST(PagesUnit, PagePieceLosesAliasesClaimedByOtherPages) {
     EXPECT_EQ(dropped[1].asString(), "белочка");
 }
 
-TEST(PagesUnit, PageRewriteDoesNotCollideWithItself) {
+TEST(PagesUnit, ExistingPageDraftWithoutModeCannotEraseIDAndAliases) {
     MaintenanceJournalGuard guard("pages_alias_rewrite.jsonl");
     auto diaryDir = makePagesDiaryDir("pages_alias_rewrite_diary");
     auto openAI = _new<OpenAIMock>();
@@ -763,26 +834,101 @@ TEST(PagesUnit, PageRewriteDoesNotCollideWithItself) {
       .note = "соседка сверху",
     });
 
-    // she rewrites her own page (same title, same key) and keeps her own names
+    const auto path = diaryDir / "pages" / "Лиса.md";
+    const auto before = AByteBuffer::fromStream(AFileInputStream(path));
     auto entries = util::await_synchronously(util::diarySaveEntries(
         diary,
         "Page: Лиса\n"
-        "ID: 123456789\n"
-        "Aliases: Лисичка, FoxRunner\n"
-        "Соседка сверху, переписанная начисто и всё ещё про то же самое.",
+        "ID:\n"
+        "Aliases:\n"
+        "Недостаточно информации для полноценной страницы. Пропускаю.",
         {}));
 
     EXPECT_EQ(entries.size(), 0);
-    const auto all = diary.pages().list();
-    ASSERT_EQ(all.size(), 1);
-    ASSERT_EQ(all.first().aliases.size(), 2);
-    EXPECT_EQ(all.first().aliases[0], "Лисичка");
-    EXPECT_EQ(all.first().aliases[1], "FoxRunner");
-    bool anyDropped = false;
+    EXPECT_EQ(AByteBuffer::fromStream(AFileInputStream(path)), before);
+    bool rejected = false;
     for (const auto& line : readMaintenanceJournal(guard.file)) {
-        anyDropped |= line.contains("dropped_aliases");
+        rejected |= line["event"].asString() == "page.write_rejected" &&
+                    line["reason"].asString() == "existing-page-requires-append-or-full-overwrite";
     }
-    EXPECT_FALSE(anyDropped);
+    EXPECT_TRUE(rejected);
+}
+
+TEST(PagesUnit, AppendPreservesRawMarkdownAndIsIdempotent) {
+    auto dir = makePagesDiaryDir("pages_append_diary");
+    auto openAI = _new<OpenAIMock>();
+    Diary diary({ .diaryDir = dir, .openAI = openAI });
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+    diary.pages().directory().makeDirs();
+    const auto path = diary.pages().directory() / "Ira.md";
+    const AString before = "---\nid: 200\naliases: [Ira, Rina]\nextra:\n  - value\n---\n# Ira\nOld memory.\n";
+    AFileOutputStream(path) << before;
+    const AString append = "Page: Ira\nMode: append\nID: 200\n\n"
+                           "Ira restores clocks. [[Workshop log]]";
+    util::await_synchronously(util::diarySaveEntries(diary, append));
+    util::await_synchronously(util::diarySaveEntries(diary, append));
+    util::await_synchronously(util::diarySaveEntries(diary, "Page: Ira\nMode: append\nID: 201\n\nWrong person."));
+    util::await_synchronously(util::diarySaveEntries(diary,
+        "Page: Ira\nMode: append\nID: 200\nAliases: Someone else\n\nDraft with altered aliases."));
+    const auto after = AString::fromUtf8(AByteBuffer::fromStream(AFileInputStream(path)));
+    EXPECT_EQ(after, before + "\nIra restores clocks. [[Workshop log]]\n");
+}
+
+TEST(PagesUnit, FullOverwriteNeedsAGeneratedPageAndACompleteReadOfItsCurrentRevision) {
+    auto dir = makePagesDiaryDir("pages_full_overwrite_diary");
+    auto openAI = _new<OpenAIMock>();
+    Diary diary({ .diaryDir = dir, .openAI = openAI });
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+    diary.pages().directory().makeDirs();
+    const auto path = diary.pages().directory() / "Clockwork.md";
+    const AString header = "---\naliases: [Workshop]\nextra:\n  - value\n---\n# Clockwork\n";
+    AFileOutputStream(path) << header + "Old generated body.\n";
+    auto contents = [&] { return AString::fromUtf8(AByteBuffer::fromStream(AFileInputStream(path))); };
+    auto draft = [](const Pages::Page& page) {
+        return "Page: Clockwork\nMode: full-overwrite\nRevision: {}\n\nThe full revised body."_format(page.revision);
+    };
+    const auto read = [&](const Pages::Page& page) {
+        IOpenAIChat::Session session;
+        session << IOpenAIChat::Message {
+            .role = IOpenAIChat::Message::Role::ASSISTANT,
+            .tool_calls = { { .id = "read-page", .function = { .name = "diary_read" } } },
+        };
+        session << IOpenAIChat::Message {
+            .role = IOpenAIChat::Message::Role::TOOL,
+            .content = page_tools::renderPageFull(diary, page),
+            .tool_call_id = "read-page",
+        };
+        return page_edits::readRevisions(session);
+    };
+    const auto execute = [&](AString piece, ASet<AString> revisions = {}) {
+        util::await_synchronously(util::diarySaveEntries(diary, std::move(piece), {}, {}, {}, std::move(revisions)));
+    };
+
+    const auto original = diary.pages().list().first();
+    const auto readOriginal = read(original);
+    ASSERT_TRUE(readOriginal.contains(original.revision));
+    execute(draft(original), readOriginal);   // hand-made
+    EXPECT_EQ(contents(), header + "Old generated body.\n");
+
+    page_lifecycle::State state;
+    state.pages["clockwork"] = { .title = original.title,
+        .ownedBodyFp = page_lifecycle::bodyFingerprint(original.note) };
+    page_lifecycle::saveState(dir, state);
+    execute(draft(original));  // knows the token, but the page was not read
+    EXPECT_EQ(contents(), header + "Old generated body.\n");
+    execute(draft(original), readOriginal);
+    EXPECT_EQ(contents(), header + "The full revised body.\n");
+    EXPECT_EQ(page_lifecycle::readState(dir).pages.at("clockwork").ownedBodyFp,
+              page_lifecycle::bodyFingerprint("The full revised body."));
+
+    const auto replaced = diary.pages().list().first();
+    execute(draft(original).replacedAll("The full revised body.", "Stale edit."), readOriginal);
+    EXPECT_EQ(contents(), header + "The full revised body.\n");
+    AFileOutputStream(path) << header + "The owner changed the body.\n";
+    const auto edited = diary.pages().list().first();
+    ASSERT_NE(replaced.revision, edited.revision);
+    execute(draft(edited), read(edited));
+    EXPECT_EQ(contents(), header + "The owner changed the body.\n");
 }
 
 TEST(PagesUnit, OwnTitleAmongAliasesIsHarmless) {
@@ -872,8 +1018,13 @@ TEST(PagesUnit, SavePathJournalsPageWrittenAndDumpSaved) {
     auto first = util::await_synchronously(util::diarySaveEntries(diary, dump, ASet<std::int64_t> {}));
     ASSERT_EQ(first.size(), 1u);
 
-    // the same page again: an update, not a creation
-    auto second = util::await_synchronously(util::diarySaveEntries(diary, dump, ASet<std::int64_t> {}));
+    const AString secondDump =
+      "Page: Лиса\nMode: append\nID: 123456789\n\nЕщё она рисует акварелью.\n"
+      "---\n"
+      "Обычная запись про прогулку по вечернему парку и разговоры о будущем\n"
+      "---\n"
+      "коротко";
+    auto second = util::await_synchronously(util::diarySaveEntries(diary, secondDump, ASet<std::int64_t> {}));
     ASSERT_EQ(second.size(), 1u);
     maintenance_log::end(session, { .outcome = "done", .seconds = 1.0 });
 

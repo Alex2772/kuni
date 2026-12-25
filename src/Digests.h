@@ -23,9 +23,9 @@ class Diary;
  * A level-1 digest summarises about six raw entries; a level-N digest summarises about six level-(N-1) digests, so a
  * brief overview of the whole memory can be loaded without flooding the context. Digests are a cache over the raw
  * entries: they are built by the binary itself (`kuni pyramid-build`, see PyramidBuild.h) and are rebuildable from
- * scratch; the app never writes them at runtime.
+ * scratch. Sleep adds digests and rebuilds branches affected by verified diary updates.
  *
- * The digest file is a plain Markdown note without frontmatter:
+ * The digest file is a plain Markdown note:
  *
  * ```
  * # <title>
@@ -46,8 +46,8 @@ class Diary;
  * `[[name#heading]]` cite the same `name`. The digest's own id is the file stem up to the first space, e.g.
  * `digest-L1-0003`, and the level rides in the id (`digest-L3-0007` -> 3). A hand-written note whose name carries no
  * level: 1 when it has no source digests among its links, otherwise one more than the lowest level among them
- * (their names carry the level, no lookup needed). A frontmatter added by hand in Obsidian is skipped: the reader
- * interprets the body only, nothing is ever read from it.
+ * (their names carry the level, no lookup needed). The optional `memory_updates` frontmatter records the update
+ * ids incorporated in this digest revision.
  *
  * The title is the visible text: link markup is stripped from it (`# [[Куни|Куня]] week` -> `Куня week`), the way
  * the Python builder titles its digests. Source names resolve the way Obsidian resolves `[[links]]` — exact match
@@ -108,6 +108,8 @@ public:
          * @brief File stem the digest is stored under, e.g. `digest-L1-0003 Week of December 1st`.
          */
         AString fileName;
+        /** Stable ids of the diary updates incorporated when this revision was built. */
+        AStringVector appliedUpdates;
     };
 
     /**
@@ -257,8 +259,8 @@ public:
      * @brief The classified sources of the digest: what each `[[wikilink]]` of its {@link Digest::links} names,
      *       decided against the diary and the digest listing (see the class docs).
      * @details
-     * One classification path for every reader: #diary_read renders from it, #entry_search's covered-check and the
-     * `sources=` count of the digest cards come from it, #entry_grep's ranking and #diary_read's citing line answer
+     * One classification path for every reader: #diary_read renders from it, #diary_search's covered-check and the
+     * `sources=` count of the digest cards come from it, #diary_grep's ranking and #diary_read's citing line answer
      * from it. The entity links of the text name pages, not notes: they are not sources and are not returned.
      *
      * A digest of the digests listing is answered from the per-listing source map ({@link classifiedSources}),

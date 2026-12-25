@@ -1,10 +1,10 @@
 //
-// Tests for the page_find and diary_read tools.
+// Tests for the diary_find_pages and diary_read tools.
 //
 
-#include "tools/page_find.h"
+#include "tools/diary_find_pages.h"
 #include "tools/diary_read.h"
-#include "tools/entry_grep.h"
+#include "tools/diary_grep.h"
 #include "tools/page_common.h"
 
 #include "OpenAIMock.h"
@@ -15,6 +15,8 @@
 #include <AUI/IO/AFileOutputStream.h>
 
 #include <gmock/gmock.h>
+#include <chrono>
+#include <valarray>
 
 namespace {
 
@@ -78,22 +80,50 @@ struct Fixture {
 
 }   // namespace
 
-TEST(PageFindTest, ToolMetadata) {
+TEST(PageToolsTest, RecentEvidenceForNumericPageRequiresValidatedId) {
     Fixture f;
-    auto tool = tools::pageFind(f.diary);
-    EXPECT_EQ(tool.name, "page_find");
+    f.savePage(
+        { .title = "Project member", .aliases = { "Member" }, .properties = { { .key = "id", .value = "200" } }, .note = "Project member profile." });
+    const auto page = f.diary.pages().byId(200);
+    ASSERT_TRUE(page.hasValue());
+
+    const auto now =
+        std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+    const auto legacyId = "{}"_format(now - 3);
+    const auto conflictingId = "{}"_format(now - 2);
+    const auto validatedId = "{}"_format(now - 1);
+    const std::valarray<double> query { 1.0, 0.0, 0.0 };
+    f.diary.save(Diary::EntryEx {
+      .id = legacyId, .metadata = { .embedding = query }, .freeformBody = "[[Project member]] worked on a design." });
+    f.diary.save(Diary::EntryEx {
+      .id = conflictingId,
+      .metadata = { .embedding = query },
+      .users = { 300 },
+      .freeformBody = "[[Project member|Member]] worked on a design." });
+    f.diary.save(Diary::EntryEx {
+      .id = validatedId, .metadata = { .embedding = { 0.8, 0.6, 0.0 } }, .users = { 200 }, .freeformBody = "We worked on a design." });
+
+    const auto recent = util::await_synchronously(page_tools::recentLinkedEntries(f.diary, *page, query));
+    ASSERT_EQ(recent.size(), 1u);
+    EXPECT_EQ(recent.front().entry->id, validatedId);
+}
+
+TEST(DiaryFindPagesTest, ToolMetadata) {
+    Fixture f;
+    auto tool = tools::diaryFindPages(f.diary);
+    EXPECT_EQ(tool.name, "diary_find_pages");
     EXPECT_FALSE(tool.description.empty());
     EXPECT_TRUE(tool.parameters.required.contains("query"));
     EXPECT_TRUE(tool.parameters.properties.contains("query"));
 }
 
-TEST(PageFindTest, SubstringOverTitlesAndAliasesCaseInsensitive) {
+TEST(DiaryFindPagesTest, SubstringOverTitlesAndAliasesCaseInsensitive) {
     Fixture f;
     f.savePage({ .title = "Лиса", .aliases = AStringVector { "Пётр Смирнов", "FoxRunner" }, .properties = { Pages::Property { .key = "id", .value = "123456789" } },
                  .note = "Соседка сверху, любит кошек." });
     f.savePage({ .title = "Курсы английского", .note = "Ходить по вторникам после работы." });
 
-    auto tool = tools::pageFind(f.diary);
+    auto tool = tools::diaryFindPages(f.diary);
 
     // Cyrillic case-insensitive substring over the title
     auto byTitle = f.run(tool, AJson::Object { { "query", "лиса" } });
@@ -108,13 +138,13 @@ TEST(PageFindTest, SubstringOverTitlesAndAliasesCaseInsensitive) {
     EXPECT_TRUE(none.contains("No page found")) << none;
 }
 
-TEST(PageFindTest, WordsOfTheTitleAndAnAliasInsideAQuestion) {
+TEST(DiaryFindPagesTest, WordsOfTheTitleAndAnAliasInsideAQuestion) {
     Fixture f;
     f.savePage({ .title = "Лиса Хитрюга", .aliases = AStringVector { "LISA-HITRYUGA", "@lisa_hit" }, .properties = { Pages::Property { .key = "id", .value = "200" } },
                  .note = "Жена, кризисы." });
     f.savePage({ .title = "Белка", .aliases = AStringVector { "сестра Белки" }, .note = "Старшая сестра." });
     f.savePage({ .title = "Курсы английского", .note = "Ходить по вторникам." });
-    auto tool = tools::pageFind(f.diary);
+    auto tool = tools::diaryFindPages(f.diary);
 
     // the words of the title, spelled with a dash instead of a space
     auto dashed = f.run(tool, AJson::Object { { "query", "лиса-хитрюга" } });
@@ -125,11 +155,11 @@ TEST(PageFindTest, WordsOfTheTitleAndAnAliasInsideAQuestion) {
     EXPECT_TRUE(question.contains("Старшая сестра.")) << question;
 }
 
-TEST(PageFindTest, NumericQueryMatchesIds) {
+TEST(DiaryFindPagesTest, NumericQueryMatchesIds) {
     Fixture f;
     f.savePage({ .title = "Лиса", .properties = { Pages::Property { .key = "id", .value = "123456789" } }, .note = "Соседка сверху, любит кошек." });
 
-    auto tool = tools::pageFind(f.diary);
+    auto tool = tools::diaryFindPages(f.diary);
     auto result = f.run(tool, AJson::Object { { "query", "345678" } });
     EXPECT_TRUE(result.contains("Лиса")) << result;
 
@@ -137,14 +167,14 @@ TEST(PageFindTest, NumericQueryMatchesIds) {
     EXPECT_TRUE(wholeId.contains("Соседка сверху")) << wholeId;
 }
 
-TEST(PageFindTest, SingleMatchReturnsPageInFull) {
+TEST(DiaryFindPagesTest, SingleMatchReturnsPageInFull) {
     Fixture f;
     f.savePage({ .title = "Лиса", .aliases = AStringVector { "Пётр Смирнов" }, .properties = { Pages::Property { .key = "id", .value = "123456789" } },
                  .note = "Соседка сверху. См. [[Курсы английского]]." });
     f.savePage({ .title = "Курсы английского", .note = "Ходить по вторникам после работы." });
     f.saveEntry("1739000001", "Лиса опять кормит хорька соседей");
 
-    auto tool = tools::pageFind(f.diary);
+    auto tool = tools::diaryFindPages(f.diary);
     auto result = f.run(tool, AJson::Object { { "query", "лиса" } });
 
     // the same output as diary_read: page block, links and attached entries
@@ -154,12 +184,12 @@ TEST(PageFindTest, SingleMatchReturnsPageInFull) {
     EXPECT_TRUE(result.contains("id=1739000001")) << result;
 }
 
-TEST(PageFindTest, MultipleMatchesListedAsCards) {
+TEST(DiaryFindPagesTest, MultipleMatchesListedAsCards) {
     Fixture f;
     f.savePage({ .title = "Лиса", .properties = { Pages::Property { .key = "id", .value = "111" } }, .note = "Соседка сверху." });
     f.savePage({ .title = "Лисичка-норушка", .note = "Героиня сказок." });
 
-    auto tool = tools::pageFind(f.diary);
+    auto tool = tools::diaryFindPages(f.diary);
     auto result = f.run(tool, AJson::Object { { "query", "лис" } });
 
     EXPECT_TRUE(result.contains("<pages found=\"2\" shown=\"2\">")) << result;
@@ -195,7 +225,7 @@ TEST(PageReadTest, OpensPageInFullWithLinksAndAttachedEntries) {
     auto tool = tools::diaryRead(f.diary);
     auto result = f.run(tool, AJson::Object { { "note", "Лиса" } });
 
-    EXPECT_TRUE(result.contains("<page title=\"Лиса\" id=\"123456789\" aliases=\"Пётр Смирнов\">")) << result;
+    EXPECT_TRUE(result.contains("<page title=\"Лиса\" id=\"123456789\" aliases=\"Пётр Смирнов\" revision=\"")) << result;
     EXPECT_TRUE(result.contains("Соседка сверху. См. [[Курсы английского]] и [[Барсик]].")) << result;
 
     // links: one resolved to the existing page, one marked as a stub
@@ -213,10 +243,10 @@ TEST(PageReadTest, OpensPageInFullWithLinksAndAttachedEntries) {
     // the unattached entries are not shown
     EXPECT_FALSE(result.contains("id=1739000001")) << result;
     EXPECT_FALSE(result.contains("id=1739000000")) << result;
-    EXPECT_FALSE(result.contains("more: use entry_search")) << result;
+    EXPECT_FALSE(result.contains("more: use diary_search")) << result;
 }
 
-TEST(PageReadTest, MoreThanThirtyAttachedEntriesGetOverflowLine) {
+TEST(PageReadTest, AttachedEntriesAreLimitedToFiveNames) {
     Fixture f;
     f.savePage({ .title = "Лиса", .properties = { Pages::Property { .key = "id", .value = "123456789" } }, .note = "Соседка сверху." });
     for (int i = 0; i < 35; ++i) {
@@ -226,8 +256,8 @@ TEST(PageReadTest, MoreThanThirtyAttachedEntriesGetOverflowLine) {
     auto tool = tools::diaryRead(f.diary);
     auto result = f.run(tool, AJson::Object { { "note", "Лиса" } });
 
-    EXPECT_TRUE(result.contains("<entries_attached total=\"35\" shown=\"30\"")) << result;
-    EXPECT_TRUE(result.contains("5 more: use entry_search / entry_grep")) << result;
+    EXPECT_TRUE(result.contains("<entries_attached total=\"35\" shown=\"5\"")) << result;
+    EXPECT_TRUE(result.contains("30 more: use diary_search / diary_grep")) << result;
 }
 
 TEST(PageReadTest, UnknownTitleSuggestsExistingPages) {
@@ -300,14 +330,14 @@ TEST(PageReadTest, StatesInboundCount) {
     auto tool = tools::diaryRead(f.diary);
     auto result = f.run(tool, AJson::Object { { "note", "Лиса" } });
 
-    EXPECT_TRUE(result.contains("4 notes link to this page: #entry_grep \"[[Лиса]]\" finds them.")) << result;
+    EXPECT_TRUE(result.contains("4 notes link to this page: #diary_grep \"[[Лиса]]\" finds them.")) << result;
 
     // nobody links to Белка: the count line is not printed at all
     auto belka = f.run(tool, AJson::Object { { "note", "Белка" } });
     EXPECT_FALSE(belka.contains("notes link to this page")) << belka;
 }
 
-TEST(PageFindTest, PageFindOrdersByInboundLinks) {
+TEST(DiaryFindPagesTest, PageFindOrdersByInboundLinks) {
     Fixture f;
     // the listing is sorted by title: «Лиса» stands before «Лиса Хитрюга»; the chat page has the most notes
     // linking to it and must come first
@@ -318,7 +348,7 @@ TEST(PageFindTest, PageFindOrdersByInboundLinks) {
     f.saveEntry("1739000001", "[[Лиса Хитрюга]] и ещё кто-то болтали до утра");
     f.saveEntry("1739000002", "[[Лиса Хитрюга]] опять всех разыграла");
 
-    auto tool = tools::pageFind(f.diary);
+    auto tool = tools::diaryFindPages(f.diary);
     auto result = f.run(tool, AJson::Object { { "query", "лис" } });
 
     ASSERT_NE(result.find("title=\"Лиса Хитрюга\""), AString::NPOS) << result;
@@ -326,14 +356,14 @@ TEST(PageFindTest, PageFindOrdersByInboundLinks) {
     EXPECT_LT(result.find("title=\"Лиса Хитрюга\""), result.find("title=\"Лиса\"")) << result;
 }
 
-TEST(PageFindTest, TieKeepsTheListingOrder) {
+TEST(DiaryFindPagesTest, TieKeepsTheListingOrder) {
     Fixture f;
     f.savePage({ .title = "Лиса",
                  .properties = { Pages::Property { .key = "id", .value = "111" } },
                  .note = "Соседка сверху." });
     f.savePage({ .title = "Лиса Хитрюга", .note = "Чат, где она шалит." });
     // nobody links anywhere: both counts are zero, the order of the pages folder stands
-    auto tool = tools::pageFind(f.diary);
+    auto tool = tools::diaryFindPages(f.diary);
     auto result = f.run(tool, AJson::Object { { "query", "лис" } });
 
     EXPECT_TRUE(result.contains("<pages found=\"2\" shown=\"2\">")) << result;
@@ -350,7 +380,7 @@ TEST(CompactMatchTest, RunTogetherSpellingFindsThePage) {
     Fixture f;
     f.savePage({ .title = "Лиса Хитрюга", .note = "Чат, где она шалит." });
 
-    auto tool = tools::pageFind(f.diary);
+    auto tool = tools::diaryFindPages(f.diary);
     // the folded paths cannot match ("лисахитрюга" contains neither "лиса хитрюга" nor shares its words);
     // the compact form is the only way in
     auto result = f.run(tool, AJson::Object { { "query", "лисахитрюга" } });
@@ -373,7 +403,7 @@ TEST(CompactMatchTest, ShortCompactFormMatchesNothing) {
 
     // "K.P." compacts to two letters: the compact path is closed for it, and no other path matches it either —
     // otherwise an abbreviation would sit inside half of the dictionary
-    auto tool = tools::pageFind(f.diary);
+    auto tool = tools::diaryFindPages(f.diary);
     auto result = f.run(tool, AJson::Object { { "query", "K.P." } });
     EXPECT_TRUE(result.contains("No page found")) << result;
 }
@@ -531,7 +561,7 @@ TEST(SearchRank, SeesTheLinksOfARebuiltPage) {
     // as they are now
     EXPECT_EQ(entry_tools::inboundLinkCount(f.diary.noteLinkCounts(), AVector<AStringView> { "1776310404" }), 1);
 
-    auto grepTool = tools::entryGrep(f.diary);
+    auto grepTool = tools::diaryGrep(f.diary);
     auto grep = f.run(grepTool, AJson::Object { { "pattern", "Prague" } });
     // the hit is the link the open tool takes: the entry opens by its note name
     EXPECT_TRUE(grep.contains("## [[2026-04-16 03-33-24 Anna moved to Prague]]")) << "result = " << grep;
@@ -600,7 +630,7 @@ IOpenAIChat::Session contextWithRead(const AString& argsJson, const AString& res
 
         // the page that is not in the context reads normally
         auto other = runIn(tool, f.tools, AJson::Object { { "note", "Курсы английского" } }, context);
-        EXPECT_TRUE(other.contains("<page title=\"Курсы английского\">")) << "result = " << other;
+        EXPECT_TRUE(other.contains("<page title=\"Курсы английского\" revision=\"")) << "result = " << other;
         EXPECT_TRUE(other.contains("Ходить по вторникам после работы.")) << "result = " << other;
     }
 

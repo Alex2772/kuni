@@ -50,15 +50,16 @@
  * embedding request of its own costs the turn its confirmation, never the build - the message and the
  * reasoning probes are untouched.
  *
- * Knobs (misc.diary_injection_*) are read live from the config; every trigger is off by default:
- * misc.diary_injection_max_entries = 0 turns the message-embedding trigger off, and the name, the
- * reasoning and the short-alias triggers are off by default too (misc.diary_injection_names,
- * misc.diary_injection_reasoning, misc.diary_injection_short_aliases). enabled()
+ * Knobs (misc.diary_injection_*) are read live from the config. The general message-embedding and
+ * reasoning probes are off by default. Page recall can still retrieve an entry linked by a validated
+ * numeric key even if the corresponding page is already in context. When semantic page recall has
+ * left a subject of an explicit question uncovered, one lexically and semantically relevant entry may supply
+ * the missing passage without attaching it to a page. enabled()
  * is true when any trigger is on and the diary is not empty; when it is false, build() returns an
  * empty string without touching the embedding
- * endpoint. With max_entries = 0 and the name trigger on, only page cards are built and no
- * message-embedding request is made. misc.diary_injection_max_age_days (0, the default, meaning no
- * limit) caps how old an entry card may be - the entry cards of both probes; the page cards are
+ * endpoint. With max_entries = 0, the general message-embedding request is skipped.
+ * misc.diary_injection_max_age_days (0, the default, meaning no limit) caps how old an entry card
+ * may be - the entry cards of both probes and the explicit-question evidence; the page cards are
  * unaffected. Usage counters and the diary cache are left untouched.
  *
  * One instance owns one cooldown ring (misc.diary_injection_cooldown): the same entry - or page,

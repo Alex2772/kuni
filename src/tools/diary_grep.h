@@ -5,5 +5,5 @@
 #include <OpenAITools.h>
 
 namespace tools {
-OpenAITools::Tool pageFind(Diary& diary);
+OpenAITools::Tool diaryGrep(Diary& diary);
 }

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <span>
 
 #include <AUI/Common/AMap.h>
 #include <AUI/Common/AOptional.h>
@@ -20,6 +21,31 @@
 // rule-1 guard) is core plumbing and must not reach into the tool family's headers.
 
 namespace context_dedup {
+
+inline constexpr AStringView DIARY_VIEWS_REFRESHED = "<diary_views_refreshed />";
+
+/** Sleep may publish new versions while retaining the same shared context. */
+inline std::span<const IOpenAIChat::Message> currentDiaryTail(const IOpenAIChat::Session& session) {
+    std::span<const IOpenAIChat::Message> tail(session);
+    for (std::size_t i = tail.size(); i > 0; --i) {
+        const auto& result = tail[i - 1];
+        if (result.role != IOpenAIChat::Message::Role::TOOL || !result.content.endsWith(DIARY_VIEWS_REFRESHED) ||
+            result.tool_call_id.empty()) {
+            continue;
+        }
+        const auto beforeResult = tail.first(i - 1);
+        const bool fromSleep = std::any_of(beforeResult.begin(), beforeResult.end(), [&](const auto& message) {
+            return message.role == IOpenAIChat::Message::Role::ASSISTANT &&
+                   std::any_of(message.tool_calls.begin(), message.tool_calls.end(), [&](const auto& call) {
+                       return call.function.name == "sleep" && call.id == result.tool_call_id;
+                   });
+        });
+        if (fromSleep) {
+            return tail.subspan(i);
+        }
+    }
+    return tail;
+}
 
 enum class NoteKind { ENTRY, PAGE, DIGEST };
 
@@ -83,6 +109,18 @@ inline NoteReference parseNoteReference(AStringView reference) {
  */
 inline AString noteNameKey(AStringView name) { return util::foldCase(parseNoteReference(name).name); }
 
+/** A page already presented as a persistent page block in this conversation. */
+inline bool pageShown(const IOpenAIChat::Session& session, AStringView title) {
+    const auto tag = "<page title=\"{}\""_format(title);
+    const auto card = "## [[{}]] (page excerpt)\n"_format(title);
+    const auto tail = currentDiaryTail(session);
+    return std::any_of(tail.begin(), tail.end(), [&](const auto& message) {
+        return ((message.role == IOpenAIChat::Message::Role::USER || message.role == IOpenAIChat::Message::Role::TOOL) &&
+                message.content.contains(tag)) ||
+               (message.role == IOpenAIChat::Message::Role::TOOL && message.content.contains(card));
+    });
+}
+
 /**
  * @brief Parses tool-call arguments; nullopt when the model sent something that is not JSON.
  */
@@ -143,7 +181,7 @@ inline AString canonicalCallKey(AStringView toolName, const AJson& args) {
  * @brief True when the session holds the tool result of the call with the given id (a non-empty TOOL message
  *        answered it).
  */
-inline bool hasResult(const IOpenAIChat::Session& session, AStringView toolCallId) {
+inline bool hasResult(std::span<const IOpenAIChat::Message> session, AStringView toolCallId) {
     if (toolCallId.empty()) {
         return false;
     }
@@ -179,7 +217,8 @@ inline bool isCompleteRead(AStringView content, const Reader& reader) {
  */
 inline bool sameCallInContext(const IOpenAIChat::Session& session, AStringView toolName, const AJson& args) {
     const auto key = canonicalCallKey(toolName, args);
-    for (const auto& message : session) {
+    const auto tail = currentDiaryTail(session);
+    for (const auto& message : tail) {
         if (message.role != IOpenAIChat::Message::Role::ASSISTANT) {
             continue;
         }
@@ -191,7 +230,7 @@ inline bool sameCallInContext(const IOpenAIChat::Session& session, AStringView t
             if (!callArgs || canonicalCallKey(toolName, *callArgs) != key) {
                 continue;
             }
-            if (hasResult(session, call.id)) {
+            if (hasResult(tail, call.id)) {
                 return true;
             }
         }
@@ -209,7 +248,8 @@ inline bool sameCallInContext(const IOpenAIChat::Session& session, AStringView t
  */
 inline AMap<AString, AString> openedNotes(const IOpenAIChat::Session& session, AOptional<NoteKind> kind = {}) {
     AMap<AString, AString> result;
-    for (const auto& message : session) {
+    const auto tail = currentDiaryTail(session);
+    for (const auto& message : tail) {
         if (message.role != IOpenAIChat::Message::Role::ASSISTANT) {
             continue;
         }
@@ -224,7 +264,7 @@ inline AMap<AString, AString> openedNotes(const IOpenAIChat::Session& session, A
                 continue;
             }
             const IOpenAIChat::Message* toolMessage = nullptr;
-            for (const auto& m : session) {
+            for (const auto& m : tail) {
                 if (m.role == IOpenAIChat::Message::Role::TOOL && m.tool_call_id == call.id && !m.content.empty()) {
                     toolMessage = &m;
                     break;

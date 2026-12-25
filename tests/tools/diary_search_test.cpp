@@ -1,10 +1,11 @@
 //
-// Tests for the entry_search tool: semantic search over the diary returning search-engine hit cards - a
+// Tests for the diary_search tool: semantic search over the diary returning search-engine hit cards - a
 // `## [[name]]` heading, the attribute line and the passage of the entry that matches the query's words.
 //
 
 #include "tools/entry_common.h"
-#include "tools/entry_search.h"
+#include "tools/diary_search.h"
+#include "tools/page_common.h"
 #include <Pages.h>
 #include "../OpenAIMock.h"
 #include "../common.h"
@@ -139,35 +140,26 @@ struct PageHeadCharsGuard {
     int saved;
 };
 
-/**
- * @brief Sets misc.search_page_tail_cards for the scope of the object: config() is a process-wide singleton
- *        shared by all suites, so the previous value is restored when the guard dies.
- */
-struct TailCardsGuard {
-    explicit TailCardsGuard(int cards) : saved(config().searchPageTailCards) {
-        const_cast<Config&>(config()).searchPageTailCards = cards;
-    }
-    ~TailCardsGuard() { const_cast<Config&>(config()).searchPageTailCards = saved; }
-    int saved;
-};
 }   // namespace
 
-TEST(EntrySearchTest, ToolMetadata) {
+TEST(DiarySearchTest, ToolMetadata) {
     auto openAI = _new<OpenAIMock>();
-    Diary diary({.diaryDir = makeDiaryDir("entry_search_diary"), .openAI = openAI});
-    auto tool = tools::entrySearch(diary);
+    Diary diary({.diaryDir = makeDiaryDir("diary_search_diary"), .openAI = openAI});
+    auto tool = tools::diarySearch(diary);
 
-    EXPECT_EQ(tool.name, "entry_search");
+    EXPECT_EQ(tool.name, "diary_search");
     EXPECT_FALSE(tool.description.empty());
     EXPECT_TRUE(tool.parameters.required.contains("query"));
     EXPECT_TRUE(tool.parameters.required.contains("max_results"));
+    EXPECT_TRUE(tool.parameters.required.contains("include_content"));
+    EXPECT_TRUE(tool.parameters.required.contains("newest_first"));
     ASSERT_TRUE(tool.parameters.properties.contains("max_results"));
     EXPECT_TRUE(tool.parameters.properties.at("max_results").nullable);
 }
 
-TEST(EntrySearchTest, ReturnsCardsWithIdRelatednessAndReadStats) {
+TEST(DiarySearchTest, ReturnsCardsWithIdRelatednessAndReadStats) {
     auto openAI = _new<OpenAIMock>();
-    auto diaryDir = makeDiaryDir("entry_search_diary");
+    auto diaryDir = makeDiaryDir("diary_search_diary");
     Diary diary({.diaryDir = diaryDir, .openAI = openAI});
 
     saveEntry(diary, "1738000001", "Anna went to the gym with Lara", std::valarray<double> { 1.0, 0.0, 0.0 });
@@ -180,7 +172,7 @@ TEST(EntrySearchTest, ReturnsCardsWithIdRelatednessAndReadStats) {
         return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0, 0.0 });
     });
 
-    auto tool = tools::entrySearch(diary);
+    auto tool = tools::diarySearch(diary);
     OpenAITools tools {};
 
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
@@ -206,9 +198,9 @@ TEST(EntrySearchTest, ReturnsCardsWithIdRelatednessAndReadStats) {
     }
 }
 
-TEST(EntrySearchTest, PageNamedByTheQueryComesFirst) {
+TEST(DiarySearchTest, PageNamedByTheQueryComesFirst) {
     auto openAI = _new<OpenAIMock>();
-    auto diaryDir = makeDiaryDir("entry_search_diary");
+    auto diaryDir = makeDiaryDir("diary_search_diary");
     Diary diary({.diaryDir = diaryDir, .openAI = openAI});
 
     saveEntry(diary, "1738000001", "Anna went to the gym with Lara", std::valarray<double> { 1.0, 0.0, 0.0 });
@@ -218,7 +210,7 @@ TEST(EntrySearchTest, PageNamedByTheQueryComesFirst) {
         return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0, 0.0 });
     });
 
-    auto tool = tools::entrySearch(diary);
+    auto tool = tools::diarySearch(diary);
     OpenAITools tools {};
 
     // the query names the page: the page comes before the cards
@@ -226,9 +218,9 @@ TEST(EntrySearchTest, PageNamedByTheQueryComesFirst) {
         {"query", "Anna gym"},
         {"max_results", AJson() /* null = default */},
     })));
-    EXPECT_TRUE(withPage.startsWith("<page title=\"Anna\"")) << withPage;
-    EXPECT_TRUE(withPage.contains("Gym buddy, Tuesdays.")) << withPage;
-    EXPECT_LT(withPage.find("</page>"), withPage.find("<diary_search")) << withPage;
+    EXPECT_TRUE(withPage.startsWith("## [[Anna]]")) << withPage;
+    EXPECT_TRUE(withPage.contains("**Gym** buddy, Tuesdays.")) << withPage;
+    EXPECT_LT(withPage.find("(open with #diary_read)"), withPage.find("<diary_search")) << withPage;
 
     // the query names nobody: cards only
     const auto withoutPage = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
@@ -238,9 +230,9 @@ TEST(EntrySearchTest, PageNamedByTheQueryComesFirst) {
     EXPECT_FALSE(withoutPage.contains("<page")) << withoutPage;
 }
 
-TEST(EntrySearchTest, PassesMaxResultsThroughAndClamps) {
+TEST(DiarySearchTest, PassesMaxResultsThroughAndClamps) {
     auto openAI = _new<OpenAIMock>();
-    auto diaryDir = makeDiaryDir("entry_search_diary");
+    auto diaryDir = makeDiaryDir("diary_search_diary");
     Diary diary({.diaryDir = diaryDir, .openAI = openAI});
 
     for (int i = 0; i < 3; ++i) {
@@ -251,7 +243,7 @@ TEST(EntrySearchTest, PassesMaxResultsThroughAndClamps) {
         return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0, 0.0 });
     });
 
-    auto tool = tools::entrySearch(diary);
+    auto tool = tools::diarySearch(diary);
     OpenAITools tools {};
 
     auto run = [&](AJson maxResults) {
@@ -274,15 +266,15 @@ TEST(EntrySearchTest, PassesMaxResultsThroughAndClamps) {
     EXPECT_TRUE(hugeClamped.contains("shown=\"3\"")) << "result = " << hugeClamped;
 }
 
-TEST(EntrySearchTest, EmptyResultMessage) {
+TEST(DiarySearchTest, EmptyResultMessage) {
     auto openAI = _new<OpenAIMock>();
-    Diary diary({.diaryDir = makeDiaryDir("entry_search_diary"), .openAI = openAI});
+    Diary diary({.diaryDir = makeDiaryDir("diary_search_diary"), .openAI = openAI});
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).WillRepeatedly([](auto&&...) {
         return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0, 0.0 });
     });
 
-    auto tool = tools::entrySearch(diary);
+    auto tool = tools::diarySearch(diary);
     OpenAITools tools {};
 
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
@@ -306,9 +298,9 @@ void writeDigest(const APath& diaryDir, AStringView fileStem, AStringView text) 
 
 }   // namespace
 
-TEST(EntrySearchTest, DigestsBetweenPageAndCards) {
+TEST(DiarySearchTest, DigestsBetweenPageAndCards) {
     auto openAI = _new<OpenAIMock>();
-    auto diaryDir = makeDiaryDir("entry_search_digests_diary");
+    auto diaryDir = makeDiaryDir("diary_search_digests_diary");
     Diary diary({.diaryDir = diaryDir, .openAI = openAI});
 
     saveEntry(diary, "1738000001", "Anna went to the gym with Lara", std::valarray<double> { 1.0, 0.0, 0.0 });
@@ -328,7 +320,7 @@ TEST(EntrySearchTest, DigestsBetweenPageAndCards) {
         return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0, 0.0 });
     }));
 
-    auto tool = tools::entrySearch(diary);
+    auto tool = tools::diarySearch(diary);
     OpenAITools tools {};
 
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
@@ -343,14 +335,14 @@ TEST(EntrySearchTest, DigestsBetweenPageAndCards) {
     // page -> digests -> cards. The page block ends with </entries_attached> when the page has
     // attached entries (both entries mention Anna), otherwise with </page>.
     const auto pageEnd =
-        result.contains("</entries_attached>") ? result.find("</entries_attached>") : result.find("</page>");
+        result.contains("</entries_attached>") ? result.find("</entries_attached>") : result.find("(open with #diary_read)");
     EXPECT_LT(pageEnd, result.find("<memory_digests")) << "result = " << result;
     EXPECT_LT(result.find("<memory_digests"), result.find("<diary_search")) << "result = " << result;
 }
 
-TEST(EntrySearchTest, DigestCoveredByCardsIsSkipped) {
+TEST(DiarySearchTest, DigestCoveredByCardsIsSkipped) {
     auto openAI = _new<OpenAIMock>();
-    auto diaryDir = makeDiaryDir("entry_search_digests_diary");
+    auto diaryDir = makeDiaryDir("diary_search_digests_diary");
     Diary diary({.diaryDir = diaryDir, .openAI = openAI});
 
     saveEntry(diary, "1738000001", "Anna went to the gym with Lara", std::valarray<double> { 1.0, 0.0, 0.0 });
@@ -368,7 +360,7 @@ TEST(EntrySearchTest, DigestCoveredByCardsIsSkipped) {
         return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0, 0.0 });
     }));
 
-    auto tool = tools::entrySearch(diary);
+    auto tool = tools::diarySearch(diary);
     OpenAITools tools {};
 
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
@@ -382,9 +374,9 @@ TEST(EntrySearchTest, DigestCoveredByCardsIsSkipped) {
     EXPECT_TRUE(result.contains("id=1738000001")) << "result = " << result;
 }
 
-TEST(EntrySearchTest, DigestCoveredThroughLooseSourceNamesIsSkipped) {
+TEST(DiarySearchTest, DigestCoveredThroughLooseSourceNamesIsSkipped) {
     auto openAI = _new<OpenAIMock>();
-    auto diaryDir = makeDiaryDir("entry_search_digests_diary");
+    auto diaryDir = makeDiaryDir("diary_search_digests_diary");
     Diary diary({.diaryDir = diaryDir, .openAI = openAI});
 
     saveEntry(diary, "1738000001", "Anna went to the gym with Lara", std::valarray<double> { 1.0, 0.0, 0.0 });
@@ -403,7 +395,7 @@ TEST(EntrySearchTest, DigestCoveredThroughLooseSourceNamesIsSkipped) {
         return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0, 0.0 });
     }));
 
-    auto tool = tools::entrySearch(diary);
+    auto tool = tools::diarySearch(diary);
     OpenAITools tools {};
 
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
@@ -415,16 +407,16 @@ TEST(EntrySearchTest, DigestCoveredThroughLooseSourceNamesIsSkipped) {
     EXPECT_TRUE(result.contains("id=1738000001")) << "result = " << result;
 }
 
-TEST(EntrySearchTest, DigestCardCountsSourcesWithoutEntityLinks) {
+TEST(DiarySearchTest, DigestCardCountsSourcesWithoutEntityLinks) {
     auto openAI = _new<OpenAIMock>();
-    auto diaryDir = makeDiaryDir("entry_search_digests_diary");
+    auto diaryDir = makeDiaryDir("diary_search_digests_diary");
     Diary diary({.diaryDir = diaryDir, .openAI = openAI});
 
     saveEntry(diary, "1738000001", "Anna went to the gym with Lara", std::valarray<double> { 1.0, 0.0, 0.0 });
-    saveEntry(diary, "1738000002", "Anna likes the park near the gym", std::valarray<double> { 1.0, 0.0, 0.0 });
+    saveEntry(diary, "1738000002", "Anna likes the park near the gym", std::valarray<double> { -1.0, 0.0, 0.0 });
     // two entry sources and five entity links ([[Anna]], [[Prague]], [[Lara]], [[Annochka]] of the text,
     // [[Zoo]] of the Sources section; [[Prague]] repeats and stays one link): the card counts the sources only.
-    // One card is requested, so the second cited entry is not among the returned cards and the digest is not
+    // The second cited entry is outside the relevance threshold, so the digest is not
     // covered - it is listed
     writeDigest(diaryDir, "digest-L1-0001 Anna summary",
                 "# Anna summary\n"
@@ -439,12 +431,12 @@ TEST(EntrySearchTest, DigestCardCountsSourcesWithoutEntityLinks) {
         return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0, 0.0 });
     }));
 
-    auto tool = tools::entrySearch(diary);
+    auto tool = tools::diarySearch(diary);
     OpenAITools tools {};
 
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
                                                                             {"query", "Anna gym"},
-                                                                            {"max_results", 1},
+                                                                            {"max_results", 5},
                                                                           })));
 
     EXPECT_TRUE(result.contains("<memory_digests shown=\"1\">")) << "result = " << result;
@@ -452,9 +444,9 @@ TEST(EntrySearchTest, DigestCardCountsSourcesWithoutEntityLinks) {
     EXPECT_FALSE(result.contains("sources=7")) << "result = " << result;
 }
 
-TEST(EntrySearchTest, UnrelatedDigestIsNotShown) {
+TEST(DiarySearchTest, UnrelatedDigestIsNotShown) {
     auto openAI = _new<OpenAIMock>();
-    auto diaryDir = makeDiaryDir("entry_search_digests_diary");
+    auto diaryDir = makeDiaryDir("diary_search_digests_diary");
     Diary diary({.diaryDir = diaryDir, .openAI = openAI});
 
     saveEntry(diary, "1738000001", "Anna went to the gym with Lara", std::valarray<double> { 1.0, 0.0, 0.0 });
@@ -469,7 +461,7 @@ TEST(EntrySearchTest, UnrelatedDigestIsNotShown) {
         return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0, 0.0 });
     }));
 
-    auto tool = tools::entrySearch(diary);
+    auto tool = tools::diarySearch(diary);
     OpenAITools tools {};
 
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
@@ -481,9 +473,9 @@ TEST(EntrySearchTest, UnrelatedDigestIsNotShown) {
     EXPECT_TRUE(result.contains("id=1738000001")) << "result = " << result;
 }
 
-TEST(EntrySearchTest, QueryIsEmbeddedExactlyOncePerSearch) {
+TEST(DiarySearchTest, QueryIsEmbeddedExactlyOncePerSearch) {
     auto openAI = _new<OpenAIMock>();
-    auto diaryDir = makeDiaryDir("entry_search_single_embed_diary");
+    auto diaryDir = makeDiaryDir("diary_search_single_embed_diary");
     Diary diary({.diaryDir = diaryDir, .openAI = openAI});
 
     saveEntry(diary, "1738000001", "Anna went to the gym with Lara", std::valarray<double> { 1.0, 0.0, 0.0 });
@@ -502,7 +494,7 @@ TEST(EntrySearchTest, QueryIsEmbeddedExactlyOncePerSearch) {
             return AFuture<std::valarray<double>>::fromValue(std::valarray<double> { 1.0, 0.0, 0.0 });
         }));
 
-    auto tool = tools::entrySearch(diary);
+    auto tool = tools::diarySearch(diary);
     OpenAITools tools {};
 
     auto run = [&] {
@@ -531,9 +523,9 @@ TEST(EntrySearchTest, QueryIsEmbeddedExactlyOncePerSearch) {
 // no attached block), then annotated cards, then per page the rest.
 // =====================================================================
 
-TEST(EntrySearchTest, PageCardComesWithoutAttachedEntriesBlock) {
+TEST(DiarySearchTest, PageCardComesWithoutAttachedEntriesBlock) {
     auto openAI = _new<OpenAIMock>();
-    auto diaryDir = makeDiaryDir("entry_search_pages_diary");
+    auto diaryDir = makeDiaryDir("diary_search_pages_diary");
     Diary diary({.diaryDir = diaryDir, .openAI = openAI});
 
     // two entries a diary_read would print as attached (they mention the page title)
@@ -545,7 +537,7 @@ TEST(EntrySearchTest, PageCardComesWithoutAttachedEntriesBlock) {
         return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0, 0.0 });
     });
 
-    auto tool = tools::entrySearch(diary);
+    auto tool = tools::diarySearch(diary);
     OpenAITools tools {};
 
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
@@ -554,22 +546,22 @@ TEST(EntrySearchTest, PageCardComesWithoutAttachedEntriesBlock) {
                                                                           })));
 
     // the page head: the note and the resolved links
-    EXPECT_TRUE(result.startsWith("<page title=\"Лиса\" id=\"123456789\"")) << "result = " << result;
+    EXPECT_TRUE(result.startsWith("## [[Лиса]]")) << "result = " << result;
     EXPECT_TRUE(result.contains("Соседка сверху.")) << "result = " << result;
-    EXPECT_TRUE(result.contains("[[Белка]] -> stub")) << "result = " << result;
+    EXPECT_TRUE(result.contains("[[Белка]]")) << "result = " << result;
 
-    // the newest-first attached block belongs to #diary_read; entry_search does not print it
+    // the newest-first attached block belongs to #diary_read; diary_search does not print it
     EXPECT_FALSE(result.contains("<entries_attached")) << "result = " << result;
-    EXPECT_LT(result.find("</page>"), result.find("<diary_search")) << "result = " << result;
+    EXPECT_LT(result.find("(open with #diary_read)"), result.find("<diary_search")) << "result = " << result;
 
     // the cards themselves are the answer to the query
     EXPECT_TRUE(result.contains("id=1739000001")) << "result = " << result;
     EXPECT_TRUE(result.contains("id=1739000002")) << "result = " << result;
 }
 
-TEST(EntrySearchTest, CardsAreAnnotatedWithTheirPage) {
+TEST(DiarySearchTest, CardsAreAnnotatedWithTheirPage) {
     auto openAI = _new<OpenAIMock>();
-    auto diaryDir = makeDiaryDir("entry_search_annotation_diary");
+    auto diaryDir = makeDiaryDir("diary_search_annotation_diary");
     Diary diary({.diaryDir = diaryDir, .openAI = openAI});
 
     diary.pages().save(Pages::Page { .title = "Лиса",
@@ -589,7 +581,7 @@ TEST(EntrySearchTest, CardsAreAnnotatedWithTheirPage) {
         return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0, 0.0 });
     });
 
-    auto tool = tools::entrySearch(diary);
+    auto tool = tools::diarySearch(diary);
     OpenAITools tools {};
 
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
@@ -608,9 +600,9 @@ TEST(EntrySearchTest, CardsAreAnnotatedWithTheirPage) {
     EXPECT_FALSE(result.contains("<page_entries")) << "result = " << result;
 }
 
-TEST(EntrySearchTest, CardAttachedToTwoPagesNamesBoth) {
+TEST(DiarySearchTest, CardAttachedToTwoPagesNamesBoth) {
     auto openAI = _new<OpenAIMock>();
-    auto diaryDir = makeDiaryDir("entry_search_two_pages_diary");
+    auto diaryDir = makeDiaryDir("diary_search_two_pages_diary");
     Diary diary({.diaryDir = diaryDir, .openAI = openAI});
 
     // the person and the chat she haunts: the query names both pages
@@ -627,16 +619,16 @@ TEST(EntrySearchTest, CardAttachedToTwoPagesNamesBoth) {
         return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0, 0.0 });
     });
 
-    auto tool = tools::entrySearch(diary);
+    auto tool = tools::diarySearch(diary);
     OpenAITools tools {};
 
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
-                                                                            {"query", "Лиса"},
-                                                                            {"max_results", AJson()},
+                                                                            {"query", "Лиса Хитрюга"},
+                                                                            {"max_results", 8},
                                                                           })));
 
-    EXPECT_TRUE(result.contains("<page title=\"Лиса\"")) << "result = " << result;
-    EXPECT_TRUE(result.contains("<page title=\"Лиса Хитрюга\"")) << "result = " << result;
+    EXPECT_TRUE(result.contains("## [[Лиса]]")) << "result = " << result;
+    EXPECT_TRUE(result.contains("## [[Лиса Хитрюга]]")) << "result = " << result;
 
     const auto cardLine = lineAround(result, "id=1739000001");
     EXPECT_NE(cardLine.find("page=\"Лиса\""), AString::NPOS) << "result = " << result;
@@ -646,9 +638,9 @@ TEST(EntrySearchTest, CardAttachedToTwoPagesNamesBoth) {
     EXPECT_FALSE(result.contains("<page_entries")) << "result = " << result;
 }
 
-TEST(EntrySearchTest, PerPageBlockListsTheRestByRelevanceCappedAtTen) {
+TEST(DiarySearchTest, ResultLimitIncludesPageAndEntries) {
     auto openAI = _new<OpenAIMock>();
-    auto diaryDir = makeDiaryDir("entry_search_per_page_diary");
+    auto diaryDir = makeDiaryDir("diary_search_per_page_diary");
     Diary diary({.diaryDir = diaryDir, .openAI = openAI});
 
     diary.pages().save(Pages::Page { .title = "Лиса", .properties = { Pages::Property { .key = "id", .value = "123456789" } }, .note = "Соседка сверху." });
@@ -663,40 +655,25 @@ TEST(EntrySearchTest, PerPageBlockListsTheRestByRelevanceCappedAtTen) {
         return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0, 0.0 });
     });
 
-    auto tool = tools::entrySearch(diary);
+    auto tool = tools::diarySearch(diary);
     OpenAITools tools {};
 
-    // max_results=2: the main list holds the two best, the per-page section draws from the pool beyond it
+    // max_results=2 leaves one slot for the named page and one for the best entry
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
                                                                             {"query", "Лиса"},
                                                                             {"max_results", 2},
                                                                           })));
 
-    EXPECT_TRUE(result.contains("<diary_search shown=\"2\">")) << "result = " << result;
-    EXPECT_TRUE(lineAround(result, "id=1739000000").contains("relatedness=")) << "result = " << result;
-    EXPECT_LT(result.find("id=1739000000"), result.find("</diary_search>")) << "result = " << result;
-    EXPECT_LT(result.find("id=1739000001"), result.find("</diary_search>")) << "result = " << result;
-
-    // the section header: the page, how many entries are attached in total, and that #diary_read shows the newest
-    EXPECT_TRUE(result.contains("<page_entries page=\"Лиса\" attached=\"13\" shown=\"10\">")) << "result = " << result;
-    EXPECT_TRUE(result.contains("the newest ones with #diary_read")) << "result = " << result;
-
-    // the rest by relevance: the next ten of the pool, best first, capped at ten
-    EXPECT_LT(result.find("</diary_search>"), result.find("id=1739000002")) << "result = " << result;
-    EXPECT_LT(result.find("id=1739000002"), result.find("id=1739000003")) << "result = " << result;
-    EXPECT_LT(result.find("id=1739000003"), result.find("id=1739000004")) << "result = " << result;
-    // the section's cards carry no page annotation: they sit under the page's header
-    EXPECT_EQ(lineAround(result, "id=1739000002").find("page="), AString::NPOS) << "result = " << result;
-
-    // two attached entries did not fit beyond the cap: i=2..11 are shown, i=12 is not
-    EXPECT_EQ(countOccurrences(result, "id=17390000"), 12) << "result = " << result;
-    EXPECT_FALSE(result.contains("id=1739000012")) << "result = " << result;
-    EXPECT_TRUE(result.contains("id=1739000011")) << "result = " << result;
+    EXPECT_TRUE(result.contains("## [[Лиса]]")) << result;
+    EXPECT_TRUE(result.contains("<diary_search shown=\"1\">")) << result;
+    EXPECT_EQ(countOccurrences(result, "id=17390000"), 1) << result;
+    EXPECT_FALSE(result.contains("<page_entries")) << result;
 }
 
-TEST(EntrySearchTest, PageWithNothingBeyondTheMainListPrintsNoBlock) {
+
+TEST(DiarySearchTest, PageWithNothingBeyondTheMainListPrintsNoBlock) {
     auto openAI = _new<OpenAIMock>();
-    auto diaryDir = makeDiaryDir("entry_search_no_rest_diary");
+    auto diaryDir = makeDiaryDir("diary_search_no_rest_diary");
     Diary diary({.diaryDir = diaryDir, .openAI = openAI});
 
     // two pages the query names: one has its only attached entry in the main list, the other has none at all
@@ -711,23 +688,23 @@ TEST(EntrySearchTest, PageWithNothingBeyondTheMainListPrintsNoBlock) {
         return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0, 0.0 });
     });
 
-    auto tool = tools::entrySearch(diary);
+    auto tool = tools::diarySearch(diary);
     OpenAITools tools {};
 
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
                                                                             {"query", "Лиса и Незнакомец"},
-                                                                            {"max_results", AJson()},
+                                                                            {"max_results", 8},
                                                                           })));
 
-    EXPECT_TRUE(result.contains("<page title=\"Лиса\"")) << "result = " << result;
-    EXPECT_TRUE(result.contains("<page title=\"Незнакомец\"")) << "result = " << result;
+    EXPECT_TRUE(result.contains("## [[Лиса]]")) << "result = " << result;
+    EXPECT_TRUE(result.contains("## [[Незнакомец]]")) << "result = " << result;
     EXPECT_FALSE(result.contains("<page_entries")) << "result = " << result;
     EXPECT_TRUE(result.contains("<diary_search shown=\"2\">")) << "result = " << result;
 }
 
-TEST(EntrySearchTest, NoPageMatchedLeavesTheCardsUnannotated) {
+TEST(DiarySearchTest, NoPageMatchedLeavesTheCardsUnannotated) {
     auto openAI = _new<OpenAIMock>();
-    auto diaryDir = makeDiaryDir("entry_search_no_page_diary");
+    auto diaryDir = makeDiaryDir("diary_search_no_page_diary");
     Diary diary({.diaryDir = diaryDir, .openAI = openAI});
 
     // a page exists, but the query does not name it
@@ -740,7 +717,7 @@ TEST(EntrySearchTest, NoPageMatchedLeavesTheCardsUnannotated) {
         return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0, 0.0 });
     });
 
-    auto tool = tools::entrySearch(diary);
+    auto tool = tools::diarySearch(diary);
     OpenAITools tools {};
 
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
@@ -755,9 +732,9 @@ TEST(EntrySearchTest, NoPageMatchedLeavesTheCardsUnannotated) {
     EXPECT_TRUE(lineAround(result, "id=1738000001").contains("relatedness=")) << "result = " << result;
 }
 
-TEST(EntrySearchTest, PageOrderFollowsInboundLinks) {
+TEST(DiarySearchTest, ExactPageNameOutranksPartialMatch) {
     auto openAI = _new<OpenAIMock>();
-    auto diaryDir = makeDiaryDir("entry_search_rank_diary");
+    auto diaryDir = makeDiaryDir("diary_search_rank_diary");
     Diary diary({.diaryDir = diaryDir, .openAI = openAI});
 
     // the listing is sorted by title: «Лиса» stands before «Лиса Хитрюга»; the chat page has the most notes
@@ -775,24 +752,24 @@ TEST(EntrySearchTest, PageOrderFollowsInboundLinks) {
         return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0, 0.0 });
     });
 
-    auto tool = tools::entrySearch(diary);
+    auto tool = tools::diarySearch(diary);
     OpenAITools tools {};
 
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
-                                                                            {"query", "лис"},
-                                                                            {"max_results", AJson()},
+                                                                            {"query", "Лиса Хитрюга"},
+                                                                            {"max_results", 8},
                                                                           })));
 
-    const auto chatCard = result.find("<page title=\"Лиса Хитрюга\"");
-    const auto personCard = result.find("<page title=\"Лиса\"");
+    const auto chatCard = result.find("## [[Лиса Хитрюга]]");
+    const auto personCard = result.find("## [[Лиса]]");
     ASSERT_NE(chatCard, AString::NPOS) << "result = " << result;
     ASSERT_NE(personCard, AString::NPOS) << "result = " << result;
     EXPECT_LT(chatCard, personCard) << "result = " << result;
 }
 
-TEST(EntrySearchTest, CompactQueryFindsThePage) {
+TEST(DiarySearchTest, CompactQueryFindsThePage) {
     auto openAI = _new<OpenAIMock>();
-    auto diaryDir = makeDiaryDir("entry_search_compact_diary");
+    auto diaryDir = makeDiaryDir("diary_search_compact_diary");
     Diary diary({.diaryDir = diaryDir, .openAI = openAI});
 
     diary.pages().save(Pages::Page { .title = "Лиса Хитрюга", .note = "Чат, где она шалит." });
@@ -802,7 +779,7 @@ TEST(EntrySearchTest, CompactQueryFindsThePage) {
         return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0, 0.0 });
     });
 
-    auto tool = tools::entrySearch(diary);
+    auto tool = tools::diarySearch(diary);
     OpenAITools tools {};
 
     // the run-together spelling names the page through the compact form alone
@@ -811,7 +788,7 @@ TEST(EntrySearchTest, CompactQueryFindsThePage) {
                                                                             {"max_results", AJson()},
                                                                           })));
 
-    EXPECT_TRUE(result.startsWith("<page title=\"Лиса Хитрюга\"")) << "result = " << result;
+    EXPECT_TRUE(result.startsWith("## [[Лиса Хитрюга]]")) << "result = " << result;
 }
 
 // =====================================================================
@@ -824,10 +801,10 @@ TEST(EntrySearchTest, CompactQueryFindsThePage) {
 // A card of the main list: the heading is the note name (what #diary_read accepts), the attribute line under
 // it keeps id=, relatedness= and the read stats on one line, and the passage is the content line that carries
 // the query's words - not the beginning of the entry. A query word of one codepoint ("у") is no term, the way
-// #entry_grep rejects a pattern that short.
-TEST(EntrySearchTest, CardIsASearchEngineHitWithThePassageAroundTheQueryWords) {
+// #diary_grep rejects a pattern that short.
+TEST(DiarySearchTest, CardIsASearchEngineHitWithThePassageAroundTheQueryWords) {
     auto openAI = _new<OpenAIMock>();
-    Diary diary({ .diaryDir = makeDiaryDir("entry_search_cards_diary"), .openAI = openAI });
+    Diary diary({ .diaryDir = makeDiaryDir("diary_search_cards_diary"), .openAI = openAI });
 
     // a migrated note: the dated note name (the file name) is what #diary_read accepts, the body opens with
     // its bold title line, the fact stands in the middle
@@ -841,7 +818,7 @@ TEST(EntrySearchTest, CardIsASearchEngineHitWithThePassageAroundTheQueryWords) {
         return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0, 0.0 });
     });
 
-    auto tool = tools::entrySearch(diary);
+    auto tool = tools::diarySearch(diary);
     OpenAITools tools {};
 
     auto result = util::await_synchronously(tool.handler(ctxFor(
@@ -872,9 +849,9 @@ TEST(EntrySearchTest, CardIsASearchEngineHitWithThePassageAroundTheQueryWords) {
 
 // A purely semantic hit: none of the query's words occurs in the entry, so the passage falls back to the
 // beginning of the entry - without saying anything about the fallback. No word matched, so nothing is bolded.
-TEST(EntrySearchTest, PurelySemanticHitFallsBackToTheBeginning) {
+TEST(DiarySearchTest, PurelySemanticHitFallsBackToTheBeginning) {
     auto openAI = _new<OpenAIMock>();
-    Diary diary({ .diaryDir = makeDiaryDir("entry_search_fallback_diary"), .openAI = openAI });
+    Diary diary({ .diaryDir = makeDiaryDir("diary_search_fallback_diary"), .openAI = openAI });
 
     saveEntry(diary, "1738000001", "Anna went to the gym with Lara", std::valarray<double> { 1.0, 0.0, 0.0 });
 
@@ -882,7 +859,7 @@ TEST(EntrySearchTest, PurelySemanticHitFallsBackToTheBeginning) {
         return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0, 0.0 });
     });
 
-    auto tool = tools::entrySearch(diary);
+    auto tool = tools::diarySearch(diary);
     OpenAITools tools {};
 
     auto result = util::await_synchronously(tool.handler(ctxFor(
@@ -900,9 +877,9 @@ TEST(EntrySearchTest, PurelySemanticHitFallsBackToTheBeginning) {
 // The budget of a main-list card: one line carrying three far-apart query words prints three windows of ~240
 // codepoints each; the passage is cut to about 400 codepoints before the bolding, `…` where something was cut
 // away, and what stands beyond the budget stays out of sight.
-TEST(EntrySearchTest, MainCardPassageRespectsItsBudget) {
+TEST(DiarySearchTest, MainCardPassageRespectsItsBudget) {
     auto openAI = _new<OpenAIMock>();
-    Diary diary({ .diaryDir = makeDiaryDir("entry_search_budget_diary"), .openAI = openAI });
+    Diary diary({ .diaryDir = makeDiaryDir("diary_search_budget_diary"), .openAI = openAI });
 
     AString filler;
     for (int i = 0; i < 62; ++i) {
@@ -918,7 +895,7 @@ TEST(EntrySearchTest, MainCardPassageRespectsItsBudget) {
         return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0, 0.0 });
     });
 
-    auto tool = tools::entrySearch(diary);
+    auto tool = tools::diarySearch(diary);
     OpenAITools tools {};
 
     auto result = util::await_synchronously(tool.handler(ctxFor(
@@ -940,73 +917,16 @@ TEST(EntrySearchTest, MainCardPassageRespectsItsBudget) {
     EXPECT_GE(entry_tools::codepointLength(stripped), std::size_t(350)) << "passage = " << passage;
 }
 
-// A page's tail card: the same heading and attribute line as a card of the main list, but the passage is one
-// line within about 200 codepoints.
-TEST(EntrySearchTest, TailCardPassageIsOneLineWithinItsBudget) {
-    auto openAI = _new<OpenAIMock>();
-    auto diaryDir = makeDiaryDir("entry_search_tail_diary");
-    Diary diary({ .diaryDir = diaryDir, .openAI = openAI });
-
-    diary.pages().save(Pages::Page {
-      .title = "Лиса", .properties = { Pages::Property { .key = "id", .value = "123456789" } }, .note = "Соседка сверху." });
-
-    // the one card of the main list
-    saveEntry(diary, "1739000001", "Лиса в главной списке.", std::valarray<double> { 1.0, 0.0, 0.0 }, { 123456789 });
-    // two lines carry the query's word: the tail card shows one line of the passage, not both
-    saveEntry(
-        diary, "1739000002", "Лиса постучала вечером.\nЛиса утром ушла по магазинам.", std::valarray<double> { 1.0, 0.1, 0.0 }, { 123456789 });
-    // one long line: windowed around the word, then cut to the tail budget
-    AString filler;
-    for (int i = 0; i < 40; ++i) {
-        filler += "токен{} "_format(i);
-    }
-    saveEntry(diary, "1739000003", "Лиса " + filler + "длинный хвост.", std::valarray<double> { 1.0, 0.2, 0.0 }, { 123456789 });
-
-    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).WillRepeatedly([](auto&&...) {
-        return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0, 0.0 });
-    });
-
-    auto tool = tools::entrySearch(diary);
-    OpenAITools tools {};
-
-    auto result = util::await_synchronously(tool.handler(ctxFor(
-        tools,
-        AJson::Object {
-          { "query", "Лиса" },
-          { "max_results", 1 },
-        })));
-
-    EXPECT_TRUE(result.contains("<page_entries page=\"Лиса\" attached=\"3\" shown=\"2\">")) << "result = " << result;
-
-    // the tail cards carry the same heading and attribute line as the main list, no page attribute
-    EXPECT_TRUE(result.contains("## [[{}]]"_format(noteNameOf(diary, "1739000002")))) << "result = " << result;
-    const auto attr = lineAround(result, "id=1739000002");
-    EXPECT_NE(attr.find("relatedness="), AString::NPOS) << "result = " << result;
-    EXPECT_EQ(attr.find("page="), AString::NPOS) << "result = " << result;
-
-    // one line of passage: the entry's other line stays out
-    EXPECT_EQ(passageAfterAttrLine(result, "1739000002"), "**Лиса** утром ушла по магазинам.");
-
-    // about 200 codepoints: the windowed line is cut, the tail of the line stays out of sight
-    const auto longLine = passageAfterAttrLine(result, "1739000003");
-    EXPECT_NE(longLine.find("**Лиса**"), AString::NPOS) << "result = " << result;
-    EXPECT_EQ(longLine.find("хвост"), AString::NPOS) << "result = " << result;
-    const auto stripped = longLine.replacedAll("**", "");
-    EXPECT_LE(entry_tools::codepointLength(stripped), std::size_t(202)) << "passage = " << longLine;
-    EXPECT_GE(entry_tools::codepointLength(stripped), std::size_t(150)) << "passage = " << longLine;
-}
-
 // =====================================================================
-// misc.search_card_lines / misc.search_card_chars: the passage budget of a main-list card. The tail cards
-// of a page's attached-entries section stay at their fixed one line / 200 codepoints whatever the knobs say.
+// misc.search_card_lines / misc.search_card_chars: the passage budget of an entry card.
 // =====================================================================
 
 // misc.search_card_lines: no line of the note carries every term of the three-word query, so the passage
 // covers them line by line - all three at the default, two with the knob at 2, all three again with the knob
 // at 0 (a value below 1 means the default).
-TEST(EntrySearchTest, CardPassageLinesKnob) {
+TEST(DiarySearchTest, CardPassageLinesKnob) {
     auto openAI = _new<OpenAIMock>();
-    Diary diary({ .diaryDir = makeDiaryDir("entry_search_card_lines_diary"), .openAI = openAI });
+    Diary diary({ .diaryDir = makeDiaryDir("diary_search_card_lines_diary"), .openAI = openAI });
 
     // the first line is the note's title and carries no query term, so the three content lines stay in the
     // passage pool (a content line wins over the title line)
@@ -1017,7 +937,7 @@ TEST(EntrySearchTest, CardPassageLinesKnob) {
         return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0, 0.0 });
     });
 
-    auto tool = tools::entrySearch(diary);
+    auto tool = tools::diarySearch(diary);
     OpenAITools tools {};
 
     const auto run = [&] {
@@ -1043,9 +963,9 @@ TEST(EntrySearchTest, CardPassageLinesKnob) {
 
 // misc.search_card_chars: the card is cut to about the given codepoint count before the bolding, `…` where
 // something was cut away - only the first fragment's window survives the budget of 160.
-TEST(EntrySearchTest, CardPassageCharsKnob) {
+TEST(DiarySearchTest, CardPassageCharsKnob) {
     auto openAI = _new<OpenAIMock>();
-    Diary diary({ .diaryDir = makeDiaryDir("entry_search_card_chars_diary"), .openAI = openAI });
+    Diary diary({ .diaryDir = makeDiaryDir("diary_search_card_chars_diary"), .openAI = openAI });
 
     AString filler;
     for (int i = 0; i < 62; ++i) {
@@ -1061,7 +981,7 @@ TEST(EntrySearchTest, CardPassageCharsKnob) {
         return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0, 0.0 });
     });
 
-    auto tool = tools::entrySearch(diary);
+    auto tool = tools::diarySearch(diary);
     OpenAITools tools {};
 
     CardBudgetGuard guard(3, 160);
@@ -1081,9 +1001,9 @@ TEST(EntrySearchTest, CardPassageCharsKnob) {
 
 // A value of 0 falls back to the defaults for both knobs: three lines for the three-term note, the cut at
 // about 400 codepoints for the long line - the same cards the budget tests assert at the defaults.
-TEST(EntrySearchTest, CardBudgetZeroFallsBackToTheDefaults) {
+TEST(DiarySearchTest, CardBudgetZeroFallsBackToTheDefaults) {
     auto openAI = _new<OpenAIMock>();
-    Diary diary({ .diaryDir = makeDiaryDir("entry_search_card_budget_zero_diary"), .openAI = openAI });
+    Diary diary({ .diaryDir = makeDiaryDir("diary_search_card_budget_zero_diary"), .openAI = openAI });
 
     // a title line without a query term again, so all three content lines stay in the passage pool
     saveEntry(
@@ -1102,7 +1022,7 @@ TEST(EntrySearchTest, CardBudgetZeroFallsBackToTheDefaults) {
         return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0, 0.0 });
     });
 
-    auto tool = tools::entrySearch(diary);
+    auto tool = tools::diarySearch(diary);
     OpenAITools tools {};
 
     CardBudgetGuard guard(0, 0);
@@ -1123,13 +1043,13 @@ TEST(EntrySearchTest, CardBudgetZeroFallsBackToTheDefaults) {
     EXPECT_GE(entry_tools::codepointLength(stripped), std::size_t(350)) << "passage = " << passage;
 }
 
-// misc.search_page_head_chars: at the default 0 the page named by the query is the whole note (the <page>
-// block, as before); at 600 it is a compact card - the heading, the aliases, the passage of the page's lines
+// misc.search_page_head_chars: zero falls back to 300 codepoints; at 600 the compact card shows more of the
+// page - the heading, the aliases, the passage of the page's lines
 // around the query's words within the budget and the (open with #diary_read) hint; a page whose text carries
 // none of the query's words falls back to the beginning of its note.
-TEST(EntrySearchTest, PageHeadAsACardWhenTheKnobSaysSo) {
+TEST(DiarySearchTest, PageHeadAsACardWhenTheKnobSaysSo) {
     auto openAI = _new<OpenAIMock>();
-    Diary diary({ .diaryDir = makeDiaryDir("entry_search_page_head_diary"), .openAI = openAI });
+    Diary diary({ .diaryDir = makeDiaryDir("diary_search_page_head_diary"), .openAI = openAI });
 
     AString filler;
     for (int i = 0; i < 62; ++i) {
@@ -1149,7 +1069,7 @@ TEST(EntrySearchTest, PageHeadAsACardWhenTheKnobSaysSo) {
         return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0, 0.0 });
     });
 
-    auto tool = tools::entrySearch(diary);
+    auto tool = tools::diarySearch(diary);
     OpenAITools tools {};
 
     const auto run = [&] {
@@ -1159,18 +1079,15 @@ TEST(EntrySearchTest, PageHeadAsACardWhenTheKnobSaysSo) {
             tools,
             AJson::Object {
               { "query", "лиса уса белка парк незнакомец" },
-              { "max_results", AJson() },
+              { "max_results", 8 },
             })));
     };
 
-    // at 0 the whole note, byte for byte the head block of today
     {
         PageHeadCharsGuard guard(0);
         const auto result = run();
-        EXPECT_TRUE(result.contains("<page title=\"Лиса\"")) << "result = " << result;
-        EXPECT_TRUE(result.contains("конец записи.")) << "result = " << result;
-        EXPECT_FALSE(result.contains("(open with #diary_read)")) << "result = " << result;
-        EXPECT_FALSE(result.contains("## [[Лиса]]")) << "result = " << result;
+        EXPECT_TRUE(result.contains("## [[Лиса]]")) << result;
+        EXPECT_FALSE(result.contains("конец записи.")) << result;
     }
     {
         PageHeadCharsGuard guard(600);
@@ -1178,7 +1095,6 @@ TEST(EntrySearchTest, PageHeadAsACardWhenTheKnobSaysSo) {
         EXPECT_TRUE(result.contains("## [[Лиса]]")) << "result = " << result;
         EXPECT_TRUE(result.contains("aliases: Лисичка")) << "result = " << result;
         EXPECT_TRUE(result.contains("(open with #diary_read)")) << "result = " << result;
-        EXPECT_FALSE(result.contains("<page title=\"Лиса\"")) << "result = " << result;
         EXPECT_FALSE(result.contains("конец записи.")) << "result = " << result;
 
         // the passage is cut at the budget, the query words in it bolded
@@ -1202,61 +1118,7 @@ TEST(EntrySearchTest, PageHeadAsACardWhenTheKnobSaysSo) {
     }
 }
 
-// misc.search_page_tail_cards: a negative value means the default of 10 tail cards, 2 lists two of the page's
-// remaining attached entries, 0 lists none - no per-page section at all.
-TEST(EntrySearchTest, PageTailCardsKnob) {
-    auto openAI = _new<OpenAIMock>();
-    Diary diary({ .diaryDir = makeDiaryDir("entry_search_tail_cards_diary"), .openAI = openAI });
 
-    diary.pages().save(Pages::Page {
-      .title = "Лиса",
-      .properties = { Pages::Property { .key = "id", .value = "123456789" } },
-      .note = "Соседка сверху.",
-    });
-    for (int i = 0; i < 13; ++i) {
-        saveEntry(
-            diary,
-            "{}"_format(1739000000 + i),
-            "Запись про соседку номер {}"_format(i),
-            std::valarray<double> { 1.0, 0.05 * i, 0.0 },
-            { 123456789 });
-    }
-
-    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).WillRepeatedly([](auto&&...) {
-        return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0, 0.0 });
-    });
-
-    auto tool = tools::entrySearch(diary);
-    OpenAITools tools {};
-
-    const auto run = [&] {
-        return util::await_synchronously(
-            tool.handler(ctxFor(tools, AJson::Object { { "query", "Лиса" }, { "max_results", 2 } })));
-    };
-
-    // a negative value means the default of ten, the shape the existing cap test asserts
-    {
-        TailCardsGuard guard(-1);
-        const auto result = run();
-        EXPECT_TRUE(result.contains("<page_entries page=\"Лиса\" attached=\"13\" shown=\"10\">")) << "result = " << result;
-        EXPECT_EQ(countOccurrences(result, "id=17390000"), 12) << "result = " << result;
-    }
-    // two tail cards: the next two of the pool, best first
-    {
-        TailCardsGuard guard(2);
-        const auto result = run();
-        EXPECT_TRUE(result.contains("<page_entries page=\"Лиса\" attached=\"13\" shown=\"2\">")) << "result = " << result;
-        EXPECT_LT(result.find("id=1739000002"), result.find("id=1739000003")) << "result = " << result;
-        EXPECT_FALSE(result.contains("id=1739000004")) << "result = " << result;
-    }
-    // zero: no per-page section at all
-    {
-        TailCardsGuard guard(0);
-        const auto result = run();
-        EXPECT_TRUE(result.contains("<diary_search shown=\"2\">")) << "result = " << result;
-        EXPECT_FALSE(result.contains("<page_entries")) << "result = " << result;
-    }
-}
 
 namespace {
 
@@ -1310,9 +1172,9 @@ namespace {
         };
     }
 
-    TEST(EntrySearchTest, DedupOnCollapsesTheCardOfAnOpenedNote) {
+    TEST(DiarySearchTest, DedupOnCollapsesTheCardOfAnOpenedNote) {
         auto openAI = _new<OpenAIMock>();
-        auto diaryDir = makeDiaryDir("entry_search_dedup_diary");
+        auto diaryDir = makeDiaryDir("diary_search_dedup_diary");
         Diary diary({.diaryDir = diaryDir, .openAI = openAI});
 
         saveEntry(diary, "1739000000", "Лиса поставила полку для специй", std::valarray<double> { 1.0, 0.0, 0.0 });
@@ -1327,7 +1189,7 @@ namespace {
             R"({"note": "1739000000"})",
             "<diary_entry id=\"1739000000\">\nЛиса поставила полку для специй\n</diary_entry>");
 
-        auto tool = tools::entrySearch(diary);
+        auto tool = tools::diarySearch(diary);
         OpenAITools tools {};
         ToolsDedupGuard on(true);
 
@@ -1336,7 +1198,7 @@ namespace {
         const auto name0 = noteNameOf(diary, "1739000000");
         ASSERT_FALSE(name0.empty());
         auto result = util::await_synchronously(
-            tool.handler(ctxIn(tools, AJson::Object { {"query", "Лиса полка"}, {"max_results", AJson()} }, context)));
+            tool.handler(ctxIn(tools, AJson::Object { {"query", "Лиса полка"}, {"max_results", 8} }, context)));
 
         EXPECT_TRUE(result.contains("## [[" + name0 + "]]\n(already in the context above)")) << "result = " << result;
         EXPECT_FALSE(result.contains("id=1739000000")) << "result = " << result;
@@ -1346,42 +1208,59 @@ namespace {
         EXPECT_TRUE(result.contains("<diary_search shown=\"2\">")) << "result = " << result;
     }
 
-    TEST(EntrySearchTest, DedupOnCollapsesATailCardOfAnOpenedNote) {
-        auto openAI = _new<OpenAIMock>();
-        auto diaryDir = makeDiaryDir("entry_search_dedup_diary");
-        Diary diary({.diaryDir = diaryDir, .openAI = openAI});
 
-        diary.pages().save(Pages::Page { .title = "Лиса", .properties = { Pages::Property { .key = "id", .value = "123456789" } }, .note = "Соседка сверху." });
-        saveEntry(diary, "1739000000", "Лиса поставила полку для специй", std::valarray<double> { 1.0, 0.0, 0.0 },
-                  { 123456789 });
-        saveEntry(diary, "1739000001", "Лиса и хорёк спят на той полке", std::valarray<double> { 1.0, 0.05, 0.0 },
-                  { 123456789 });
-
-        EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).WillRepeatedly([](auto&&...) {
-            return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0, 0.0 });
-        });
-
-        // the context holds 1739000001 opened by its id; max_results=1 leaves it to the per-page section
-        const auto context = contextWithRead(
-            R"({"note": "1739000001"})",
-            "<diary_entry id=\"1739000001\">\nЛиса и хорёк спят на той полке\n</diary_entry>");
-
-        auto tool = tools::entrySearch(diary);
-        OpenAITools tools {};
-        ToolsDedupGuard on(true);
-
-        auto result = util::await_synchronously(
-            tool.handler(ctxIn(tools, AJson::Object { {"query", "Лиса полка"}, {"max_results", 1} }, context)));
-
-        // the main card runs normally
-        EXPECT_TRUE(result.contains("id=1739000000")) << "result = " << result;
-        // the tail card of the opened note collapses (the heading carries the note name, not the raw id)
-        const auto name1 = noteNameOf(diary, "1739000001");
-        ASSERT_FALSE(name1.empty());
-        EXPECT_TRUE(result.contains("<page_entries page=\"Лиса\" attached=\"2\" shown=\"1\">"))
-            << "result = " << result;
-        EXPECT_TRUE(result.contains("## [[" + name1 + "]]\n(already in the context above)")) << "result = " << result;
-        EXPECT_FALSE(result.contains("id=1739000001")) << "result = " << result;
-    }
 
 }   // namespace
+
+TEST(DiarySearchTest, NamesOnlyAndNewestFirst) {
+    auto openAI = _new<OpenAIMock>();
+    Diary diary({ .diaryDir = makeDiaryDir("diary_search_recent"), .openAI = openAI });
+    saveEntry(diary, "1738000001", "Old project\nA private historical detail", {1.0, 0.0, 0.0});
+    saveEntry(diary, "1738000002", "New project\nA current detail", {1.0, 0.05, 0.0});
+    diary.pages().save(Pages::Page { .title = "Project", .note = "A page body" });
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).WillRepeatedly([](auto&&...) {
+        return AFuture<std::valarray<double>>(std::valarray<double> {1.0, 0.0, 0.0});
+    });
+    auto tool = tools::diarySearch(diary);
+    OpenAITools tools {};
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
+        {"query", "project"}, {"max_results", 2}, {"include_content", false}, {"newest_first", true},
+    })));
+    EXPECT_LT(result.find("id=1738000002"), result.find("id=1738000001")) << result;
+    EXPECT_FALSE(result.contains("A private historical detail")) << result;
+    EXPECT_FALSE(result.contains("A current detail")) << result;
+    EXPECT_FALSE(result.contains("A page body")) << result;
+    EXPECT_TRUE(result.contains("<diary_search shown=\"2\">")) << result;
+}
+
+TEST(DiarySearchTest, FreshnessBonusUsesLinkedEntryDates) {
+    page_tools::RecentPageActivity activity { .cutoff = 1738000000 };
+    activity.observe(Diary::EntryEx { .id = "1738000100", .freeformBody = "[[Older topic]]" });
+    activity.observe(Diary::EntryEx { .id = "1738864000", .freeformBody = "[[Recent topic]]" });
+    const Pages::Page older { .title = "Older topic" };
+    const Pages::Page recent { .title = "Recent topic" };
+    EXPECT_GT(activity.bonus(recent), activity.bonus(older));
+    EXPECT_LE(activity.bonus(recent), 0.05);
+}
+
+TEST(DiarySearchTest, LimitsHistoricalSearchToRequestedDates) {
+    auto openAI = _new<OpenAIMock>();
+    Diary diary({ .diaryDir = makeDiaryDir("diary_search_date_range"), .openAI = openAI });
+    saveEntry(diary, "1796256000", "Early project conflict", {1.0, 0.0, 0.0});
+    saveEntry(diary, "1796860800", "Later project conflict", {1.0, 0.0, 0.0});
+    saveEntry(diary, "1797984000", "Recent project conflict", {1.0, 0.0, 0.0});
+    diary.pages().save(Pages::Page { .title = "Project", .note = "Current state" });
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).WillRepeatedly([](auto&&...) {
+        return AFuture<std::valarray<double>>(std::valarray<double> {1.0, 0.0, 0.0});
+    });
+    auto tool = tools::diarySearch(diary);
+    OpenAITools tools {};
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
+        {"query", "project conflict"}, {"max_results", 10}, {"newest_first", true},
+        {"from_date", "2026-12-01"}, {"to_date", "2026-12-10"},
+    })));
+    EXPECT_TRUE(result.contains("id=1796256000")) << result;
+    EXPECT_TRUE(result.contains("id=1796860800")) << result;
+    EXPECT_FALSE(result.contains("id=1797984000")) << result;
+    EXPECT_FALSE(result.contains("Current state")) << result;
+}

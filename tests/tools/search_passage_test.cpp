@@ -9,8 +9,8 @@
 #include "tools/search_passage.h"
 
 #include "tools/entry_common.h"
-#include "tools/entry_grep.h"
-#include "tools/entry_search.h"
+#include "tools/diary_grep.h"
+#include "tools/diary_search.h"
 
 #include "../OpenAIMock.h"
 #include "../common.h"
@@ -140,7 +140,7 @@ TEST(SearchPassageTest, StemMatchesOnlyBeforeALetter) {
 }
 
 // =====================================================================
-// The tools: an #entry_grep hit and an #entry_search card find the inflected form and bold the stem only
+// The tools: an #diary_grep hit and an #diary_search card find the inflected form and bold the stem only
 // while misc.search_inflection is on.
 // =====================================================================
 
@@ -152,7 +152,7 @@ TEST(SearchPassageTest, GrepHitBoldsWithStemsWhenTheKeyIsOn) {
     // grep never consults the embedding model.
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryGrep(diary);
+    auto tool = tools::diaryGrep(diary);
     OpenAITools tools {};
 
     {
@@ -186,7 +186,7 @@ TEST(SearchPassageTest, SearchCardPassageBoldsWithStemsWhenTheKeyIsOn) {
         return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0, 0.0 });
     });
 
-    auto tool = tools::entrySearch(diary);
+    auto tool = tools::diarySearch(diary);
     OpenAITools tools {};
 
     {

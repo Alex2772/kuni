@@ -17,8 +17,12 @@
 
 #include "OpenAIMock.h"
 #include "common.h"
+#include "tools/diary_read.h"
+#include "tools/page_common.h"
 #include "util/await_synchronously.h"
+#include "util/diary_save_entries.h"
 
+#include <AUI/IO/AFileInputStream.h>
 #include <AUI/IO/AFileOutputStream.h>
 
 #include <gmock/gmock.h>
@@ -72,9 +76,9 @@ AArc<IOpenAIChat::StreamingResponse> makeStreamingResponse(AString content) {
  * @brief The response of a dead endpoint: the request completes with an exception, no answer ever comes —
  *       a transport failure, the only kind the abort guard counts.
  */
-AArc<IOpenAIChat::StreamingResponse> makeNoAnswerResponse() {
+AArc<IOpenAIChat::StreamingResponse> makeNoAnswerResponse(AString message = "connection refused") {
     auto result = _new<IOpenAIChat::StreamingResponse>();
-    result->completed = AFuture<>::fromException(std::make_exception_ptr(AException("connection refused")));
+    result->completed = AFuture<>::fromException(std::make_exception_ptr(AException(std::move(message))));
     return result;
 }
 
@@ -1058,6 +1062,110 @@ TEST(PyramidBuildTest, JournalsTransportFailures) {
 }
 
 // ---------------------------------------------------------------- the nightly build (buildIncremental)
+
+TEST(PyramidIncrementalTest, VerifiedMailUpdateRebuildsTheDependentBranchAcrossRestart) {
+    Fixture f("pyramid_memory_updates");
+    const AString old = "Ira plays the violin.";
+    f.diary.pages().save({ .title = "Ira", .properties = { { "id", "200" } }, .note = old });
+    f.diary.pages().save({ .title = "Another Ira", .aliases = { "Ira" }, .properties = { { "id", "201" } }, .note = old });
+    f.diary.save({ .id = "1776310400", .users = { 200 }, .freeformBody = old + " Ira restores old clocks." });
+    f.diary.save({ .id = "1776310500", .users = { 201 }, .freeformBody = old });
+    const auto dir = f.diaryDir / "digests";
+    dir.makeDirs();
+    const auto leaf = dir / "digest-L1-0001 Ira.md";
+    const auto parent = dir / "digest-L2-0001 Evening.md";
+    const auto other = dir / "digest-L1-0002 Another Ira.md";
+    AFileOutputStream(leaf) << "# Ira\n\n- " + old + "\n\n## Sources\n- [[1776310400]]\n";
+    AFileOutputStream(parent) << "# Evening\n\n- Ira is a violinist.\n\n## Sources\n- [[digest-L1-0001 Ira]]\n";
+    AFileOutputStream(other) << "# Another Ira\n\n- " + old + "\n\n## Sources\n- [[1776310500]]\n";
+    const auto otherBytes = AByteBuffer::fromStream(AFileInputStream(other));
+
+    const AString replace =
+        R"(Update: {"page_id":200,"source":"mail:letter-7","target":"digest-L1-0001","relation":"replaces","old":"Ira plays the violin.","quote":"I don't play the violin."})";
+    const AString supplement =
+        R"(Update: {"page_id":200,"source":"mail:letter-7","target":"digest-L1-0001","relation":"supplements","old":"","quote":"I repair pocket watches."})";
+    const AString namesake =
+        R"(Update: {"page_id":200,"source":"mail:letter-7","target":"digest-L1-0002","relation":"replaces","old":"Ira plays the violin.","quote":"I don't play the violin."})";
+    const memory_update::SourceChannel mail { .verify = [](const memory_update::Update& update) {
+        return AFuture<bool>::fromValue(update.pageId == 200 && update.source == "mail:letter-7" &&
+            AStringView("I don't play the violin. I repair pocket watches.").contains(update.quote));
+    } };
+    const auto entries = util::await_synchronously(util::diarySaveEntries(
+        f.diary, replace + "\n---\n" + supplement + "\n---\n" + namesake, {}, {}, mail));
+    ASSERT_EQ(entries.size(), 2);
+    const auto persisted = memory_update::fromProperty(entries[0].extraFrontmatter.front());
+    ASSERT_TRUE(persisted);
+    EXPECT_EQ(persisted->sourceEntries, AStringVector { "1776310400" });
+    f.diary.reload();
+    const auto otherPage = f.diary.pages().byId(201);
+    ASSERT_TRUE(otherPage);
+    EXPECT_FALSE(page_tools::renderPageFull(f.diary, *otherPage).contains(entries[0].fileName));
+
+    const auto readParent = [](Diary& diary) {
+        auto read = tools::diaryRead(diary);
+        OpenAITools actions {};
+        return util::await_synchronously(read.handler({ .tools = actions,
+            .args = AJson::Object { { "note", "digest-L2-0001" } },
+            .temporaryContext = emptySession(), .allToolCalls = noToolCalls() }));
+    };
+    const auto stale = readParent(f.diary);
+    EXPECT_TRUE(stale.contains("awaits rebuild"));
+    EXPECT_TRUE(stale.contains("I don't play the violin."));
+    EXPECT_TRUE(stale.contains("I repair pocket watches."));
+    EXPECT_TRUE(stale.contains(entries[0].fileName));
+    EXPECT_FALSE(stale.contains("Ira is a violinist."));
+
+    bool endpointAvailableForParent = false;
+    AStringVector rebuiltFrom;
+    EXPECT_CALL(*f.openAI, chatStreaming(testing::_, testing::_))
+        .WillRepeatedly(Invoke([&](auto, IOpenAIChat::Session messages) {
+            const auto ids = idsFromPrompt(messages);
+            EXPECT_EQ(ids.size(), 1);
+            if (ids.empty()) {
+                return makeNoAnswerResponse();
+            }
+            rebuiltFrom << ids.front();
+            EXPECT_TRUE(messages.last().content.contains("I don't play the violin."));
+            EXPECT_TRUE(messages.last().content.contains("I repair pocket watches."));
+            EXPECT_FALSE(messages.last().content.contains(old));
+            if (ids.front() == "digest-L1-0001" && !endpointAvailableForParent) {
+                return makeNoAnswerResponse("HTTP 500");
+            }
+            return makeStreamingResponse("# Updated notes\n- Ira restores old clocks.\n- Ira repairs pocket watches.");
+        }));
+    EXPECT_CALL(*f.openAI, embedding(testing::_, testing::_)).Times(2)
+        .WillRepeatedly(Invoke([](auto&&...) {
+            return AFuture<std::valarray<double>>::fromValue(std::valarray<double> { 1.0, 0.0 });
+        }));
+
+    const auto first = f.runIncremental({});
+    EXPECT_EQ(first.built, 1);
+    EXPECT_EQ(first.failedTransport, 1);
+    EXPECT_EQ(first.pendingUpdates, 1);
+    EXPECT_TRUE(readParent(f.diary).contains("awaits rebuild"));
+
+    Diary reopened({ .diaryDir = f.diaryDir, .openAI = f.openAI });
+    EXPECT_TRUE(readParent(reopened).contains("awaits rebuild"));
+    endpointAvailableForParent = true;
+    rebuiltFrom.clear();
+    const auto options = pyramid::BuildOptions { .diaryDir = f.diaryDir, .openAI = f.openAI };
+    const auto second = util::await_synchronously(pyramid::buildIncremental(options, reopened));
+    EXPECT_EQ(second.built, 1);
+    EXPECT_EQ(second.pendingUpdates, 0);
+    EXPECT_EQ(rebuiltFrom, AStringVector { "digest-L1-0001" });
+    const auto current = readParent(reopened);
+    EXPECT_FALSE(current.contains("awaits rebuild"));
+    EXPECT_FALSE(current.contains("Ira is a violinist."));
+    EXPECT_TRUE(current.contains("I don't play the violin."));
+    EXPECT_TRUE(current.contains("I repair pocket watches."));
+    EXPECT_TRUE(current.contains(entries[0].fileName));
+    EXPECT_EQ(AByteBuffer::fromStream(AFileInputStream(other)), otherBytes);
+    EXPECT_TRUE(parent.isRegularFileExists());
+    EXPECT_TRUE(leaf.isRegularFileExists());
+    EXPECT_EQ(f.noteCount(), 3);
+    EXPECT_EQ(util::await_synchronously(pyramid::buildIncremental(options, reopened)).built, 0);
+    EXPECT_EQ(rebuiltFrom.size(), 1);
+}
 
 // A clean slate: every entry lands in exactly one level-1 digest, numbering starts at 1, and a second run with
 // no new entries makes zero model calls.

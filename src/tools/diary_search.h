@@ -5,5 +5,5 @@
 #include <OpenAITools.h>
 
 namespace tools {
-OpenAITools::Tool entrySearch(Diary& diary);
+OpenAITools::Tool diarySearch(Diary& diary);
 }

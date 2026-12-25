@@ -10,6 +10,7 @@
 #include "IOpenAIChat.h"
 #include "PageLifecycle.h"
 #include "PyramidBuild.h"
+#include "util/context_dedup.h"
 
 #include <AUI/Logging/ALogger.h>
 #include <AUI/Thread/AThread.h>
@@ -72,8 +73,8 @@ AFuture<AString> sleep(SleepParams params, Consolidator consolidator) {
                                                .count() });
     ALogger::info(LOG_TAG) << "Woke up after {} minutes (extended by {}); consolidation: {}"_format(
       slept.count(), extendedMinutes.count(), outcome.journalOutcome);
-    co_return "Success.\n\nYou have been sleeping for {} minutes. Current time: {} UTC"_format(slept.count(),
-                                                                                              std::chrono::system_clock::now());
+    co_return "Success.\n\nYou have been sleeping for {} minutes. Current time: {} UTC\n{}"_format(
+      slept.count(), std::chrono::system_clock::now(), context_dedup::DIARY_VIEWS_REFRESHED);
 }
 
 AFuture<Outcome> consolidateDiary(Diary& diary, _<IOpenAIChat> openAI, maintenance_log::Session session) {
@@ -122,7 +123,8 @@ AFuture<Outcome> consolidateDiary(Diary& diary, _<IOpenAIChat> openAI, maintenan
                                  { .stage = "pages.refresh", .what = e.getMessage() });
         }
         co_return Outcome {
-          .journalOutcome = result.abortedAfterFailures > 0 ? AString("aborted") : AString("done"),
+          .journalOutcome = result.abortedAfterFailures > 0 ? AString("aborted")
+                            : result.pendingUpdates > 0 ? AString("pending") : AString("done"),
         };
     } catch (const AException& e) {
         co_return Outcome { .journalOutcome = "failed", .error = e.getMessage() };

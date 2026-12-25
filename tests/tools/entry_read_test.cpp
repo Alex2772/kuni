@@ -34,7 +34,7 @@ void writeDigest(const APath& diaryDir, AStringView fileStem, AStringView text) 
 }
 
 // a migrated-diary entry: the note carries a date-titled name (`YYYY-MM-DD HH-MM-SS <title>`) while the numeric
-// id rides in the frontmatter - exactly the shape #entry_grep heads its hits with
+// id rides in the frontmatter - exactly the shape #diary_grep heads its hits with
 void writeMigratedEntry(const APath& diaryDir, AStringView fileStem, AStringView id, AStringView body) {
     AFileOutputStream(diaryDir / "{}.md"_format(AString(fileStem)))
         << "---\nid: {}\nscore: 0\nlastUsed: \"never\"\nusageCount: 0\n---\n{}\n"_format(AString(id), AString(body));

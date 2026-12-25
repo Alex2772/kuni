@@ -1,17 +1,17 @@
 //
-// digest_overview: the table of contents of the memory - the digests of the highest level present, one line each.
+// diary_overview: the table of contents of the memory - the digests of the highest level present, one line each.
 // A handful of lines instead of thousands of raw entries.
 //
 
-#include "digest_overview.h"
+#include "diary_overview.h"
 
 #include <algorithm>
 
 #include "digest_common.h"
 
-OpenAITools::Tool tools::digestOverview(Diary& diary) {
+OpenAITools::Tool tools::diaryOverview(Diary& diary) {
     return {
-        .name = "digest_overview",
+        .name = "diary_overview",
         .description = "Shows the table of contents of YOUR long-term memory: the top-level digests - short "
                        "summaries kuni pyramid-build makes over groups of your diary entries. One line each: id, "
                        "level, how many sources it covers, the title and the first line of the digest. Use it to "
@@ -47,7 +47,7 @@ OpenAITools::Tool tools::digestOverview(Diary& diary) {
                     break;
                 }
                 // the honest count: entity links of the text are not sources and do not show up in the card
-                out += digest_tools::renderDigestLine(index++, *digest, Digests::classifySources(diary, all, *digest)) + "\n";
+                out += digest_tools::renderDigestLine(diary, index++, *digest, Digests::classifySources(diary, all, *digest)) + "\n";
             }
             out += "</memory_digests>";
             if (topLevelDigests.size() > digest_tools::MAX_OVERVIEW_LINES) {

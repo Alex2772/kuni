@@ -6,19 +6,19 @@
 
 #include "proxy_tool_set.h"
 
-#include "digest_overview.h"
-#include "entry_grep.h"
+#include "diary_overview.h"
+#include "diary_grep.h"
 #include "diary_read.h"
-#include "entry_search.h"
-#include "page_find.h"
+#include "diary_search.h"
+#include "diary_find_pages.h"
 
 OpenAITools tools::proxyToolSet(Diary& diary, AOptional<OpenAITools::Tool> sleepTool) {
     OpenAITools tools {
-        tools::entrySearch(diary),
+        tools::diarySearch(diary),
         tools::diaryRead(diary),
-        tools::entryGrep(diary),
-        tools::pageFind(diary),
-        tools::digestOverview(diary),
+        tools::diaryGrep(diary),
+        tools::diaryFindPages(diary),
+        tools::diaryOverview(diary),
     };
     if (sleepTool) {
         tools.insert(*std::move(sleepTool));

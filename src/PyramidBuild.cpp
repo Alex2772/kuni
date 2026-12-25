@@ -15,6 +15,7 @@
 #include "tools/page_common.h"
 #include "util/file_mtime.h"
 #include "util/frontmatter.h"
+#include "util/publish_file.h"
 #include "util/visible_text.h"
 
 #include <AUI/Common/AByteBuffer.h>
@@ -781,6 +782,7 @@ struct Ctx {
     Budget& budget;
     AMap<AString, AString>& noteNames;   // id -> note name of what a digest's Sources section can cite
     AMap<AString, DigestRow>& allDigests;   // every digest the output folder holds, this run's included
+    memory_updates::Index memoryUpdates;
 };
 
 // ---------------------------------------------------------------- model access
@@ -894,17 +896,48 @@ struct DigestOutcome {
     AString fileName;
     AString title;
     AString body;
+    AVector<memory_updates::Record> updates;
+    bool rebuilt = false;
 };
 
 /**
  * @brief Builds one digest over one cluster: the prompt, the request(s), the link guard, the embedding, the note.
  */
-AFuture<DigestOutcome> buildOne(Ctx& ctx, int level, int n, const AVector<Item>& sources) {
+AFuture<DigestOutcome> buildOne(Ctx& ctx, int level, int n, const AVector<Item>& sources,
+                               AOptional<Digests::Digest> existing = {}) {
     DigestOutcome outcome;
-    outcome.id = digestIdFor(level, n);
+    outcome.id = existing ? existing->id : digestIdFor(level, n);
+    outcome.rebuilt = existing.hasValue();
 
-    const auto userPrompt = buildPrompt(sources);
-    const auto systemPrompt = systemPromptFor(level, ctx.pages, userPrompt, sources.size());
+    if (existing) {
+        if (auto it = ctx.memoryUpdates.digests.find(existing->id); it != ctx.memoryUpdates.digests.end()) {
+            outcome.updates = it->second;
+        }
+    }
+    for (const auto& source : sources) {
+        if (auto it = ctx.memoryUpdates.direct.find(source.id); it != ctx.memoryUpdates.direct.end()) {
+            memory_updates::merge(outcome.updates, it->second);
+        }
+        if (auto it = ctx.memoryUpdates.digests.find(source.id); it != ctx.memoryUpdates.digests.end()) {
+            memory_updates::merge(outcome.updates, it->second);
+        }
+    }
+    AVector<memory_update::Update> replacements;
+    auto userPrompt = buildPrompt(sources);
+    if (!outcome.updates.empty()) {
+        for (const auto& record : outcome.updates) {
+            if (!record.update.supplements) {
+                replacements << record.update;
+            }
+        }
+        userPrompt = "## Verified memory updates\n" + memory_updates::render(outcome.updates) + "\n" +
+                     memory_update::apply(userPrompt, replacements);
+    }
+    auto systemPrompt = systemPromptFor(level, ctx.pages, userPrompt, sources.size());
+    if (!outcome.updates.empty()) {
+        systemPrompt += "\nVerified memory updates take precedence for current claims. Keep the chronology of "
+                        "the earlier events and include their verified updates.";
+    }
 
     AOptional<DigestAnswer> kept;
     int attempts = 0;
@@ -993,6 +1026,10 @@ AFuture<DigestOutcome> buildOne(Ctx& ctx, int level, int n, const AVector<Item>&
 
     AString title = std::move(kept->title);
     AString body = std::move(kept->body);
+    if (!replacements.empty()) {
+        title = memory_update::apply(title, replacements);
+        body = memory_update::apply(body, replacements);
+    }
     AString markedUp = title;
     markedUp += "\n";
     markedUp += body;
@@ -1036,10 +1073,19 @@ AFuture<DigestOutcome> buildOne(Ctx& ctx, int level, int n, const AVector<Item>&
         ALogger::warn(LOG_TAG) << "{}: embedding failed; will retry at the level transition"_format(outcome.id);
     }
 
-    outcome.fileName = "{} {}"_format(outcome.id, cleanFilename(title));
+    outcome.fileName = existing ? existing->fileName : "{} {}"_format(outcome.id, cleanFilename(title));
     ctx.digestsDir.makeDirs();
-    AFileOutputStream(ctx.digestsDir / (outcome.fileName + ".md"))
-      << digestMarkdown(title, body, sources, ctx.noteNames);
+    const auto path = ctx.digestsDir / (outcome.fileName + ".md");
+    AString markdown;
+    if (!outcome.updates.empty()) {
+        AStringVector ids;
+        for (const auto& record : outcome.updates) {
+            ids << record.id;
+        }
+        markdown = "---\nmemory_updates: \"{}\"\n---\n"_format(ids.join(" "));
+    }
+    markdown += digestMarkdown(title, body, sources, ctx.noteNames);
+    util::publishFile(path, markdown);
     outcome.title = std::move(title);
     outcome.body = std::move(body);
     outcome.ok = true;
@@ -1057,6 +1103,9 @@ void registerDigest(Ctx& ctx, const DigestOutcome& outcome) {
                                              .title = outcome.title,
                                              .text = outcome.body };
     ctx.noteNames[outcome.id] = outcome.fileName;
+    if (!outcome.updates.empty()) {
+        ctx.memoryUpdates.digests[outcome.id] = outcome.updates;
+    }
 }
 
 /**
@@ -1068,7 +1117,7 @@ void journalDigest(const maintenance_log::Session& session, int level, const Dig
         maintenance_log::log(session, "pyramid.digest",
                              { .level = level,
                                .id = outcome.id,
-                               .outcome = "built",
+                               .outcome = outcome.rebuilt ? "rebuilt" : "built",
                                .attempts = outcome.attempts,
                                .linksRetried = outcome.linksRetried,
                                .linksModel = outcome.linksModel,
@@ -1449,12 +1498,12 @@ struct RollUp {
 };
 
 RollUp rollUpDueFor(Diary& diary, const AVector<ResumedNote>& resumed, const AMap<AString, DigestRow>& allDigests,
-                    int level, int target, int topNotes) {
+                    int level, int target, int topNotes, const ASet<AString>& pendingUpdates) {
     RollUp rollUp;
     rollUp.aboveExists = !digestsOfLevel(allDigests, level + 1).empty();
     const auto covered = namedIds(diary, resumed, level + 1);
     for (const auto& row : digestsOfLevel(allDigests, level)) {
-        if (!covered.contains(row.id)) {
+        if (!covered.contains(row.id) && !pendingUpdates.contains(row.id)) {
             rollUp.uncovered << row;
         }
     }
@@ -1540,6 +1589,62 @@ struct BatchOutcome {
     int failed = 0;
     int givenUp = 0;
 };
+
+AFuture<int> rebuildUpdatedDigests(IncrementalRun& run, const AVector<Digests::Digest>& listing,
+                                  ASet<AString>& pending) {
+    int highestBuilt = 0;
+    for (const auto& digest : listing) {
+        if (!pending.contains(digest.id)) {
+            continue;
+        }
+        if (run.ctx.budget.exhausted() || (run.options.limit > 0 && run.built >= run.options.limit) ||
+            (run.options.abortAfter > 0 && run.consecutiveTransportFailures >= run.options.abortAfter)) {
+            break;
+        }
+        const auto sources = Digests::classifySources(run.ctx.diary, listing, digest);
+        AVector<Item> items;
+        for (const auto& source : sources) {
+            if (source.kind == Digests::Source::Kind::ENTRY) {
+                if (const auto* entry = run.ctx.diary.entryByNoteName(source.noteName)) {
+                    items << Item { .id = source.id, .noteName = source.noteName, .body = entry->freeformBody };
+                }
+            } else if (source.kind == Digests::Source::Kind::DIGEST && !pending.contains(source.id)) {
+                if (auto row = run.ctx.allDigests.find(source.id); row != run.ctx.allDigests.end()) {
+                    items << Item { .id = source.id, .noteName = source.noteName, .body = row->second.text };
+                }
+            }
+        }
+        if (items.empty() || items.size() != sources.size()) {
+            maintenance_log::log(run.session, "pyramid.digest", { .level = digest.level,
+                .id = digest.id, .outcome = "pending", .reason = "source-unavailable" });
+            continue;
+        }
+        const auto outcome = co_await buildOne(run.ctx, digest.level, 0, items, digest);
+        journalDigest(run.session, digest.level, outcome);
+        if (outcome.budgetStopped) {
+            break;
+        }
+        if (!outcome.ok) {
+            if (outcome.failReason == "transport") {
+                ++run.failedTransport;
+                ++run.consecutiveTransportFailures;
+            } else {
+                ++run.failedFormat;
+                run.consecutiveTransportFailures = 0;
+            }
+            ++run.failed;
+            continue;
+        }
+        run.consecutiveTransportFailures = 0;
+        ++run.built;
+        highestBuilt = digest.level;
+        registerDigest(run.ctx, outcome);
+        pending.erase(digest.id);
+        // A caller may read between rebuilds. The file and its incorporated update ids are published together.
+        run.ctx.diary.invalidateDigestViews();
+    }
+    co_return highestBuilt;
+}
 
 /**
  * @brief Builds the given clusters of one level in batches of `misc.pyramid_build_streams`: the clusters were
@@ -1753,12 +1858,24 @@ AFuture<BuildResult> buildIncremental(BuildOptions options, Diary& diary) {
               .pages = pages,
               .budget = budget,
               .noteNames = noteNames,
-              .allDigests = allDigests };
+              .allDigests = allDigests,
+              .memoryUpdates = digestsDir == diary.directory() / "digests" ? diary.memoryUpdates()
+                              : memory_updates::Index { .direct = diary.memoryUpdates().entryAnchors } };
     auto failedState = pyramid_failed::load(options.diaryDir);
     IncrementalRun run { .ctx = ctx,
                          .options = options,
                          .session = session,
                          .failedState = failedState };
+    auto revisionListing = ctx.memoryUpdates.digests.empty() ? AVector<Digests::Digest>() : diary.digests().list();
+    std::stable_sort(revisionListing.begin(), revisionListing.end(),
+                     [](const auto& a, const auto& b) { return a.level < b.level; });
+    ASet<AString> pendingUpdates;
+    for (const auto& digest : revisionListing) {
+        if (auto it = ctx.memoryUpdates.digests.find(digest.id);
+            it != ctx.memoryUpdates.digests.end() && memory_updates::pending(digest, it->second)) {
+            pendingUpdates << digest.id;
+        }
+    }
 
     ALogger::info(LOG_TAG)
         << "incremental build: entries {} (skipped {} without a stored embedding, {} empty); digests kept from "
@@ -1831,7 +1948,7 @@ AFuture<BuildResult> buildIncremental(BuildOptions options, Diary& diary) {
     const auto dueReport = [&] {
         result.estimatedClusters = static_cast<int>(clusters.size());
         for (int n = 1; !digestsOfLevel(allDigests, n).empty(); ++n) {
-            const auto rollUp = rollUpDueFor(diary, resumed, allDigests, n, options.target, options.topNotes);
+            const auto rollUp = rollUpDueFor(diary, resumed, allDigests, n, options.target, options.topNotes, pendingUpdates);
             result.dueByLevel << IncrementalLevelDue { .level = n,
                                                        .uncovered = static_cast<int>(rollUp.uncovered.size()),
                                                        .rollUpDue = rollUp.due,
@@ -1844,6 +1961,7 @@ AFuture<BuildResult> buildIncremental(BuildOptions options, Diary& diary) {
         }
     };
     if (options.dryRun) {
+        result.pendingUpdates = static_cast<int>(pendingUpdates.size());
         dueReport();
         co_return result;
     }
@@ -1859,17 +1977,22 @@ AFuture<BuildResult> buildIncremental(BuildOptions options, Diary& diary) {
         if (result.limitReached) {
             return "limit";
         }
+        if (!pendingUpdates.empty()) {
+            return "updates-pending";
+        }
         return "complete";
     };
 
     // -------- level 1, built
-    int highestBuilt = 0;
+    int highestBuilt = co_await rebuildUpdatedDigests(run, revisionListing, pendingUpdates);
+    result.built = run.built;
+    result.failed = run.failed;
     {
         auto batch = co_await buildClusterBatches(run, 1, std::move(todo));
         result.built += batch.built;
         result.failed += batch.failed;
         if (batch.built > 0) {
-            highestBuilt = 1;
+            highestBuilt = std::max(highestBuilt, 1);
         }
         maintenance_log::log(session, "pyramid.level_done", { .level = 1,
                                                               .built = batch.built,
@@ -1899,6 +2022,7 @@ AFuture<BuildResult> buildIncremental(BuildOptions options, Diary& diary) {
                   .failed = result.failed,
                   .failedTransport = result.failedTransport,
                   .failedFormat = result.failedFormat,
+              .pendingUpdates = pendingUpdates.empty() ? AOptional<int>() : static_cast<int>(pendingUpdates.size()),
                   .givenUp = result.givenUp,
                   .kept = 0,
                   .levels = highestBuilt,
@@ -1907,13 +2031,16 @@ AFuture<BuildResult> buildIncremental(BuildOptions options, Diary& diary) {
                   .entriesEmpty = result.entriesEmpty,
                   .stoppedBy = stoppedBy,
                   .seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - startedAt).count() });
+            result.levels = highestBuilt;
+            result.pendingUpdates = static_cast<int>(pendingUpdates.size());
+            diary.invalidateDigestViews();
             co_return result;
         }
     }
 
     // -------- the climb: roll up the uncovered digests until a level has nothing due
     for (int n = 1;; ++n) {
-        const auto rollUp = rollUpDueFor(diary, resumed, allDigests, n, options.target, options.topNotes);
+        const auto rollUp = rollUpDueFor(diary, resumed, allDigests, n, options.target, options.topNotes, pendingUpdates);
         if (!rollUp.due) {
             break;   // nothing due here: the pyramid above is as far as tonight goes
         }
@@ -2015,6 +2142,7 @@ AFuture<BuildResult> buildIncremental(BuildOptions options, Diary& diary) {
     }
 
     result.levels = highestBuilt;
+    result.pendingUpdates = static_cast<int>(pendingUpdates.size());
     result.failedTransport = run.failedTransport;
     result.failedFormat = run.failedFormat;
     saveGiveUpState(run);
@@ -2027,6 +2155,7 @@ AFuture<BuildResult> buildIncremental(BuildOptions options, Diary& diary) {
           .failed = result.failed,
           .failedTransport = result.failedTransport,
           .failedFormat = result.failedFormat,
+          .pendingUpdates = pendingUpdates.empty() ? AOptional<int>() : result.pendingUpdates,
           .givenUp = result.givenUp,
           .kept = 0,
           .levels = result.levels,
@@ -2037,6 +2166,7 @@ AFuture<BuildResult> buildIncremental(BuildOptions options, Diary& diary) {
           .seconds = wallSeconds });
     ALogger::info(LOG_TAG) << "incremental build finished in {:.1f}s: {} built, {} failed ({})"_format(
       wallSeconds, result.built, result.failed, stoppedBy);
+    diary.invalidateDigestViews();
     co_return result;
 }
 
@@ -2083,7 +2213,8 @@ AFuture<BuildResult> build(BuildOptions options, Diary& diary) {
               .pages = pages,
               .budget = budget,
               .noteNames = noteNames,
-              .allDigests = allDigests };
+              .allDigests = allDigests,
+              .memoryUpdates = { .direct = diary.memoryUpdates().entryAnchors } };
 
     ALogger::info(LOG_TAG) << "entries {} (skipped {} without a stored embedding, {} empty); digests kept from previous runs: {}; pages {}"_format(
         result.entriesUsed, result.entriesSkipped, result.entriesEmpty, resumed.size(), pages.size());

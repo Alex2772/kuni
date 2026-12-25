@@ -250,7 +250,7 @@ static const std::unordered_map<AStringView, AStringView> CONFIG_COMMENTS = {
       "short question sit at 0.70-0.75, so 0.8 leaves such a question without a single card, while a bare\n"
       "\"привет\" scores 0.835. The value does not tell a relevant memory from an irrelevant one; it only keeps\n"
       "out the cards for messages far away from the diary's topics. The same bar decides which digests\n"
-      "entry_search lists: they are ranked by the embedding alone.",
+      "diary_search lists: they are ranked by the embedding alone.",
     },
     {
       "misc.diary_injection_cooldown",
@@ -294,8 +294,9 @@ static const std::unordered_map<AStringView, AStringView> CONFIG_COMMENTS = {
     },
     {
       "misc.diary_injection_max_age_days",
-      "When not 0, an entry card of the mandatory diary injection (the message probe and the reasoning\n"
-      "probe; page cards are unaffected) is built only for an entry whose age is at most this many days.\n"
+      "When not 0, an entry card of the mandatory diary injection (the message probe, the reasoning\n"
+      "probe and the explicit-question evidence; page cards are unaffected) is built only for an entry\n"
+      "whose age is at most this many days.\n"
       "The entry's date is the one its note name carries (the YYYY-MM-DD HH-MM-SS prefix, else the numeric\n"
       "id as unix seconds); an entry dated in the future passes, an entry whose date cannot be determined\n"
       "is left out. 0 (the default) means no limit. A filtered candidate is skipped, not a stop: a younger\n"
@@ -331,8 +332,10 @@ static const std::unordered_map<AStringView, AStringView> CONFIG_COMMENTS = {
       "embedding about the character's own life. Topical matches must also rank among the first 40 pages.\n"
       "For broad questions, a cached semantic intent check distinguishes the character from other people\n"
       "before permitting a weaker current-page match.\n"
-      "At most two cards, after the name triggers, through the same cooldown and opened-page guards.\n"
-      "Warm page vectors are required.",
+      "A page summary is deduplicated independently of its recent linked entry evidence. Warm page vectors\n"
+      "are required for page ranking. When the general entry probe is off, an explicit question whose\n"
+      "subject is absent from the recalled cards can also recall one entry directly, provided a rare\n"
+      "question word matches the entry and its embedding passes diary_injection_min_relatedness.",
     },
     {
       "misc.page_injection_max_chars",
@@ -364,14 +367,14 @@ static const std::unordered_map<AStringView, AStringView> CONFIG_COMMENTS = {
     },
     {
       "misc.grep_colines_cap",
-      "Cap on the co-occurrence bonus of entry_grep: at most this many lines per note count as lines that\n"
+      "Cap on the co-occurrence bonus of diary_grep: at most this many lines per note count as lines that\n"
       "carry every matched term of the query. 0 (or a negative value) counts every such line, as before -\n"
       "a positive value saturates the bonus the way BM25 saturates the term frequency, so a digest that\n"
       "mentions a name on fifty lines stops outranking the entry that states a fact once.",
     },
     {
       "misc.grep_truncation_hint",
-      "When true, a truncated entry_grep result (shown smaller than notes_matched) ends with one extra line:\n"
+      "When true, a truncated diary_grep result (shown smaller than notes_matched) ends with one extra line:\n"
       "how many of the matching notes are shown and that titles_by_day=true lists every matching entry as a\n"
       "dated index, one line each. Off by default: the result ends with the usual footer and nothing else.",
     },
@@ -381,14 +384,14 @@ static const std::unordered_map<AStringView, AStringView> CONFIG_COMMENTS = {
       "reader (diary_read) called for a note whose complete content an earlier read\n"
       "already put into the context answers with a one-line reference instead of the content, an identical\n"
       "repeat of a marked tool call (the diary reader and searches) is answered by a stub naming the tool,\n"
-      "and a hit card of an already opened note in entry_grep or entry_search shrinks to its heading and one\n"
+      "and a hit card of an already opened note in diary_grep or diary_search shrinks to its heading and one\n"
       "reference line (the dated index is untouched) - hundreds of tokens saved a turn. Set it to false and\n"
       "every tool output stays byte-identical to the ungated one.",
     },
     {
       "misc.search_inflection",
       "Exact-text search matches a term as it is spelled and (on by default) also its inflected forms in\n"
-      "entry_grep and in the passages of entry_search: a letters-only term of at least 5 codepoints (in any\n"
+      "diary_grep and in the passages of diary_search: a letters-only term of at least 5 codepoints (in any\n"
       "script) also matches its stems - the term without its last 1 or 2 codepoints, at least 4 remaining -\n"
       "as the beginning of a longer word (\"картотека\" finds \"картотеку\"). Terms shorter than 5 codepoints and\n"
       "terms carrying a digit or a separator never get stems; the exact spelling keeps matching either way.\n"
@@ -399,27 +402,15 @@ static const std::unordered_map<AStringView, AStringView> CONFIG_COMMENTS = {
     },
     {
       "misc.search_card_lines",
-      "How many lines at most the passage of an entry_search card of the main list shows (a page's\n"
-      "attached-entries tail always shows one). A value below 1 means the default of 3.",
+      "How many lines at most the passage of a diary_search card shows. A value below 1 means the default of 3.",
     },
     {
       "misc.search_card_chars",
-      "The passage of an entry_search card of the main list is cut to about this many codepoints before the\n"
-      "bolding, so ** never dangles (a page's attached-entries tail is cut to 200). A value below 1 means the\n"
-      "default of 400.",
+      "The passage of a diary_search entry card is cut to this many codepoints. A value below 1 means 400.",
     },
     {
       "misc.search_page_head_chars",
-      "How a page named by an entry_search query is shown. 0 (the default) shows the page's whole note as the\n"
-      "head block, as before. A value of 1 or more shows the page as a compact card instead: the heading, its\n"
-      "aliases and the passage of the page's lines around the query's words, cut at this many codepoints, then\n"
-      "an (open with #diary_read) hint.",
-    },
-    {
-      "misc.search_page_tail_cards",
-      "How many of a page's remaining attached entries an entry_search result lists after its main cards (best\n"
-      "first; the newest-first list is diary_read's). A negative value means the default of 10; 0 lists no tail\n"
-      "cards for that page.",
+      "The maximum codepoints in a diary_search page excerpt. A value below 1 means 300.",
     },
     {
       "misc.chat_max_history_length",

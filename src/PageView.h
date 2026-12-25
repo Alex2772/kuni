@@ -50,7 +50,8 @@ struct Subject {
 struct Source {
     AString note;    ///< the note name on disk, as links point at it (e.g. `digest-L4-0001 Тема`).
     int level = 0;   ///< the pyramid level; 0 for a diary entry.
-    AString text;    ///< the verbatim body of the note.
+    AString text;    ///< the body available for recall.
+    AString revision;
 };
 
 /**

@@ -129,22 +129,21 @@ AString ownedBodyFingerprint(const APath& diaryDir, const Pages::Page& page) {
     const auto file = diaryDir / "pages" / "{}.md"_format(Diary::sanitizeFileName(page.title));
     const auto onDisk = Pages::parseFile(
         file.filenameWithoutExtension(), AString::fromUtf8(AByteBuffer::fromStream(AFileInputStream(file))));
-    return fingerprintHex(fnv1a(onDisk.note.bytes()));
+    return bodyFingerprint(onDisk.note);
 }
 
 /**
  * @brief The fingerprint of the set of digests that name the subject: the rebuild trigger of a harness-owned page.
  * @details
- * Every digest whose text names the subject takes part by its note name, sorted — any level, because the body is
- * built from levels 4..2 and `## See also` reads the level below. A digest written, rebuilt or deleted changes the
- * set and triggers a rebuild; a re-read does not.
+ * Every digest whose text names the subject takes part by note name and, when available, by revision. That covers
+ * both a new source and a source rebuilt under its existing name.
  */
 AString digestSetFingerprint(const page_view::Subject& subject, const AVector<page_view::Source>& digests) {
     const auto folds = page_view::subjectFolds(subject);
     AStringVector notes;
     for (const auto& digest : digests) {
         if (page_view::namesSubject(page_view::foldName(digest.text), folds)) {
-            notes << digest.note;
+            notes << (digest.revision.empty() ? digest.note : digest.note + "\t" + digest.revision);
         }
     }
     std::sort(notes.begin(), notes.end());
@@ -593,6 +592,8 @@ void dissolveResolvedNames(State& state, const AMap<AString, AString>& folds, AS
 
 AString foldSpelling(AStringView spelling) { return Diary::foldedNoteName(page_tools::foldName(spelling)); }
 
+AString bodyFingerprint(AStringView note) { return fingerprintHex(fnv1a(note.bytes())); }
+
 State readState(const APath& diaryDir) {
     const auto path = statePath(diaryDir);
     if (!path.isRegularFileExists()) {
@@ -946,11 +947,16 @@ AFuture<PassResult> runPass(PassOptions options, Diary& diary) {
 
     // what the builder draws from: the whole pyramid and every entry, all read-only
     page_view::Digests sources;
+    const auto& pendingDigests = diary.memoryUpdates().pendingNoteNames;
     for (const auto& digest : Digests(Digests::Init { .diaryDir = options.diaryDir }).list()) {
-        sources.digests << page_view::Source { .note = digest.fileName, .level = digest.level, .text = digest.text };
+        sources.digests << page_view::Source { .note = digest.fileName, .level = digest.level,
+            .text = pendingDigests.contains(digest.fileName) ? AString() : digest.text,
+            .revision = digest.appliedUpdates.join(" ") };
     }
     for (const auto& row : rows) {
-        sources.entries << page_view::Source { .note = row.noteName, .level = 0, .text = row.entry->freeformBody };
+        if (!page_tools::isMemoryUpdate(*row.entry)) {
+            sources.entries << page_view::Source { .note = row.noteName, .level = 0, .text = row.entry->freeformBody };
+        }
     }
 
     int created = 0;
@@ -1165,15 +1171,18 @@ AFuture<RefreshResult> refreshPages(RefreshOptions options, Diary& diary) {
         maintenance_log::log(session, "pages.state_pruned", { .orphansDropped = orphans });
     }
 
-    // what the builder draws from: the whole pyramid and every entry, all read-only — nothing here writes into
-    // the digests folder (Alex2772, 13 Dec 2026: the owner ruled digests are never rewritten; a rebuilt page
-    // keeps its name, and its links follow the digests' note names as they are on disk)
+    // The page draws from the current digest and entry views. Its links follow the names on disk.
     page_view::Digests sources;
+    const auto& pendingDigests = diary.memoryUpdates().pendingNoteNames;
     for (const auto& digest : Digests(Digests::Init { .diaryDir = options.diaryDir }).list()) {
-        sources.digests << page_view::Source { .note = digest.fileName, .level = digest.level, .text = digest.text };
+        sources.digests << page_view::Source { .note = digest.fileName, .level = digest.level,
+            .text = pendingDigests.contains(digest.fileName) ? AString() : digest.text,
+            .revision = digest.appliedUpdates.join(" ") };
     }
     for (const auto& row : orderedEntries(diary)) {
-        sources.entries << page_view::Source { .note = row.noteName, .level = 0, .text = row.entry->freeformBody };
+        if (!page_tools::isMemoryUpdate(*row.entry)) {
+            sources.entries << page_view::Source { .note = row.noteName, .level = 0, .text = row.entry->freeformBody };
+        }
     }
 
     for (const auto& page : pages) {
@@ -1203,7 +1212,7 @@ AFuture<RefreshResult> refreshPages(RefreshOptions options, Diary& diary) {
         // no record behind (a phantom record a previous refresh minted made the page hand-made forever)
         const auto recordIt = state.pages.find(folded);
         const bool handMade = recordIt == state.pages.end() || recordIt->second.ownedBodyFp.empty();
-        const bool handEdited = !handMade && fingerprintHex(fnv1a(onDisk.note.bytes())) != recordIt->second.ownedBodyFp;
+        const bool handEdited = !handMade && bodyFingerprint(onDisk.note) != recordIt->second.ownedBodyFp;
         if ((handMade || handEdited) && !(options.force && named)) {
             maintenance_log::log(
                 session, "page.rebuild", { .reason = handMade ? AString("hand-made") : AString("hand-edited"), .title = page.title });

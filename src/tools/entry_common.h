@@ -15,7 +15,7 @@
 #include "util/word_stems.h"
 
 // Alex2772 (10 Dec 2026):
-// The model browses raw diary entries itself (entry_search/entry_grep/diary_read).
+// The model browses raw diary entries itself (diary_search/diary_grep/diary_read).
 // These helpers are shared by that tool family.
 
 namespace entry_tools {
@@ -119,7 +119,7 @@ inline AString titlePartOfName(AStringView name) {
 }
 
 /**
- * @brief One line of the dated index (#entry_grep's titles_by_day=true): the entry's own day and its full note
+ * @brief One line of the dated index (#diary_grep's titles_by_day=true): the entry's own day and its full note
  *        name.
  */
 struct TimelineEntry {

@@ -15,17 +15,18 @@
 
 #include "entry_common.h"
 #include "util/frontmatter.h"
+#include "util/cosine_similarity.h"
+#include "PageLifecycle.h"
 
 // Alex2772 (10 Dec 2026):
 // Pages are her working notes (one mechanism for all: no fixed entity types). They are written only by
-// the mandatory dump response; these helpers are shared by the page_* tools (#page_find, #diary_read)
+// the mandatory dump response; these helpers are shared by the page_* tools (#diary_find_pages, #diary_read)
 // and by the application's page injection. The diary does not know what a page's numeric key denotes;
 // the key is data Kuni writes and the diary stores, matches and prints.
 
 namespace page_tools {
 
-constexpr std::size_t MAX_ATTACHED_SHOWN = 30;
-constexpr std::size_t ATTACHED_EXCERPT_CODEPOINTS = 160;
+constexpr std::size_t MAX_ATTACHED_SHOWN = 5;
 constexpr std::size_t CARD_EXCERPT_CODEPOINTS = 120;
 
 /**
@@ -151,7 +152,7 @@ inline bool matchesByQuery(const Pages::Page& page, AStringView query) {
  * does not count for the page itself.
  *
  * The counts answer from the diary's all-notes link index (built once per listing, see {@link
- * Diary::noteLinkCounts}), the same index #entry_grep ranks its hits by; the pages listing is read fresh on
+ * Diary::noteLinkCounts}), the same index #diary_grep ranks its hits by; the pages listing is read fresh on
  * every call, so a page created or renamed since the index was built is answered from its names alone (a page
  * linked by nobody counts as 0, which is what a fresh page's count is).
  */
@@ -170,17 +171,41 @@ inline AMap<AString, int> inboundLinkCounts(Diary& diary) {
     return counts;
 }
 
-/**
- * @brief The pages a query names, at most `limit`, the page that the most notes link to first.
- * @details
- * A tie keeps the order of the pages folder (the listing is sorted by title). The counts are
- * {@link inboundLinkCounts} — one pass over the cached listings answers for every matched page at once, and a
- * query that names one page or none pays nothing.
- */
+/** Rank complete names above partial word matches when searching for pages. */
+inline int queryNameRank(const Pages::Page& page, AStringView query) {
+    const auto foldedQuery = foldName(query);
+    const auto compactQuery = compactName(query);
+    const auto rank = [&](AStringView name) {
+        const auto folded = foldName(name);
+        if (folded.empty()) {
+            return 0;
+        }
+        if (folded == foldedQuery || (entry_tools::codepointLength(compactQuery) >= 3 && compactName(name) == compactQuery)) {
+            return 1000;
+        }
+        const auto nameTokens = nameWords(folded);
+        const auto queryTokens = nameWords(foldedQuery);
+        if (!nameTokens.empty() && std::all_of(nameTokens.begin(), nameTokens.end(), [&](const auto& word) {
+                return queryTokens.contains(word);
+            })) {
+            return int(entry_tools::codepointLength(folded));
+        }
+        return 0;
+    };
+    auto best = rank(page.title);
+    for (const auto& alias : page.aliases) {
+        best = std::max(best, rank(alias));
+    }
+    return best;
+}
+
+/** Pages explicitly named by a search query, strongest spelling match first. */
 inline AVector<Pages::Page> pagesNamedBy(Diary& diary, AStringView query, std::size_t limit) {
-    // the listing reads the folder per call and comes back by value: hold it, so the filter pipes an lvalue
+    if (limit == 0) {
+        return {};
+    }
     const auto all = diary.pages().list();
-    auto matches = all | ranges::views::filter([&](const Pages::Page& page) { return matchesByQuery(page, query); })
+    auto matches = all | ranges::views::filter([&](const Pages::Page& page) { return queryNameRank(page, query) > 0; })
                    | ranges::to<AVector<Pages::Page>>;
     if (matches.size() > 1) {
         const auto counts = inboundLinkCounts(diary);
@@ -189,10 +214,135 @@ inline AVector<Pages::Page> pagesNamedBy(Diary& diary, AStringView query, std::s
             return it == counts.end() ? 0 : it->second;
         };
         std::stable_sort(matches.begin(), matches.end(), [&](const Pages::Page& a, const Pages::Page& b) {
-            return countOf(a) > countOf(b);
+            return std::pair(queryNameRank(a, query), countOf(a)) > std::pair(queryNameRank(b, query), countOf(b));
         });
     }
     return matches | ranges::view::take(limit) | ranges::to<AVector<Pages::Page>>;
+}
+
+struct RankedPage {
+    const Pages::Page* page;
+    double cosine;
+};
+
+inline AOptional<AVector<RankedPage>> rankAllPages(Diary& diary, const AVector<Pages::Page>& pages,
+                                                  const std::valarray<double>& query) {
+    if (query.size() == 0) {
+        return std::nullopt;
+    }
+    AVector<RankedPage> ranking;
+    for (const auto& page : pages) {
+        const auto vector = diary.pageVector(page, query.size());
+        if (!vector) {
+            return std::nullopt;
+        }
+        ranking << RankedPage { .page = &page, .cosine = util::cosine_similarity(query, *vector) };
+    }
+    std::stable_sort(ranking.begin(), ranking.end(), [](const RankedPage& a, const RankedPage& b) {
+        return a.cosine > b.cosine;
+    });
+    return ranking;
+}
+
+inline std::int64_t recentEntryCutoff() {
+    const auto now = std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    return now - 14 * 86'400;
+}
+
+/** Activity dates come from immutable entries, not the modification time of a derived page. */
+struct RecentPageActivity {
+    std::int64_t cutoff = recentEntryCutoff();
+    AMap<AString, std::int64_t> byTitle;
+    AMap<std::int64_t, std::int64_t> byId;
+
+    void observe(const Diary::EntryEx& entry) {
+        const auto date = page_lifecycle::entryDateUnix(entry).valueOr(0);
+        if (date < cutoff) {
+            return;
+        }
+        for (const auto& link : Diary::foldedLinkTargets(entry.freeformBody)) {
+            byTitle[link] = std::max(byTitle[link], date);
+        }
+        for (const auto id : entry.users) {
+            byId[id] = std::max(byId[id], date);
+        }
+    }
+
+    double bonus(const Pages::Page& page) const {
+        const auto date = [&] {
+            if (const auto id = page.id()) {
+                const auto it = byId.find(*id);
+                return it == byId.end() ? std::int64_t(0) : it->second;
+            }
+            const auto it = byTitle.find(util::foldCase(page.title));
+            return it == byTitle.end() ? std::int64_t(0) : it->second;
+        }();
+        return 0.05 * std::clamp(double(date - cutoff) / (14 * 86'400), 0.0, 1.0);
+    }
+};
+
+/** Freshness breaks close semantic matches; every candidate still has to meet the raw similarity bar. */
+inline const Pages::Page* freshestRelatedPage(Diary& diary, const AVector<RankedPage>& ranking) {
+    constexpr double MIN_COSINE = 0.55;
+    if (ranking.empty() || ranking.front().cosine < MIN_COSINE) {
+        return nullptr;
+    }
+    RecentPageActivity activity;
+    for (const auto& entry : diary.list()) {
+        activity.observe(entry);
+    }
+    const Pages::Page* best = nullptr;
+    double bestScore = 0;
+    for (const auto& ranked : ranking) {
+        if (ranked.cosine < MIN_COSINE) {
+            break;
+        }
+        const auto score = ranked.cosine + activity.bonus(*ranked.page);
+        if (score > bestScore) {
+            bestScore = score;
+            best = ranked.page;
+        }
+    }
+    return best;
+}
+
+inline bool isMemoryUpdate(const Diary::EntryEx& entry) {
+    return std::any_of(entry.extraFrontmatter.begin(), entry.extraFrontmatter.end(), [](const AString& property) {
+        return property.startsWith("memory_update:") || property.startsWith("page_correction:");
+    });
+}
+
+/** A bounded recent evidence list for a recalled topic. The entry must explicitly link to the page. */
+inline AFuture<AVector<Diary::EntryExAndRelatedness>> recentLinkedEntries(
+    Diary& diary, const Pages::Page& page, const std::valarray<double>& query) {
+    const auto cutoff = recentEntryCutoff();
+    const auto title = util::foldCase(page.title);
+    const auto id = page.id();
+    auto related = co_await diary.query(query, {
+        .maxEntryCount = 10,
+        .filter = [&](const Diary::EntryEx& entry) {
+            return page_lifecycle::entryDateUnix(entry).valueOr(0) >= cutoff &&
+                   !entry.freeformBody.contains("｜") &&
+                   (id ? std::find(entry.users.begin(), entry.users.end(), *id) != entry.users.end() :
+                         !isMemoryUpdate(entry) && Diary::foldedLinkTargets(entry.freeformBody).contains(title));
+        },
+    });
+    if (related.empty() || related.front().relatedness < 0.65) {
+        co_return AVector<Diary::EntryExAndRelatedness> {};
+    }
+    const auto closeEnd = std::find_if(related.begin(), related.end(), [&](const auto& hit) {
+        return hit.relatedness < related.front().relatedness - 0.04;
+    });
+    const auto latest = std::max_element(related.begin(), closeEnd, [](const auto& a, const auto& b) {
+        return page_lifecycle::entryDateUnix(*a.entry).valueOr(0) <
+               page_lifecycle::entryDateUnix(*b.entry).valueOr(0);
+    });
+    AVector<Diary::EntryExAndRelatedness> result { related.front() };
+    if (latest != related.begin()) {
+        result << *latest;
+    }
+    co_return result;
 }
 
 /**
@@ -258,11 +408,14 @@ inline AOptional<Pages::Page> findPage(const Pages& pages, AStringView title) {
  *        mentions the page's title or an alias.
  * @details
  * The attachment rule of {@link attachedEntries}, named so that other callers share it instead of copying the
- * predicate: #entry_search annotates its cards with the pages an entry is attached to by the very same rule.
+ * predicate: #diary_search annotates its cards with the pages an entry is attached to by the very same rule.
  */
 inline bool entryAttachedToPage(const Diary::EntryEx& entry, const Pages::Page& page) {
     if (page.id() && std::find(entry.users.begin(), entry.users.end(), *page.id()) != entry.users.end()) {
         return true;
+    }
+    if (isMemoryUpdate(entry)) {
+        return false;
     }
     const auto foldedBody = entry_tools::foldCase(entry.freeformBody);
     const auto mentions = [&](AStringView name) {
@@ -547,7 +700,7 @@ inline AVector<LinkifyCandidate> linkifyCandidates(const AVector<Pages::Page>& p
  * decided against a stem rule (2026-12-11).
  *
  * // Alex2772 (11 Dec 2026): by default the linking matches titles only. Aliases are for resolving — the links the
- * model writes itself (`normalizeLinks`) and the lookups of `page_find` — not for wrapping: pages carry role words
+ * model writes itself (`normalizeLinks`) and the lookups of `diary_find_pages` — not for wrapping: pages carry role words
  * and lowercase spellings as aliases, and wrapping them links wrong (a lowercase alias can be a common word) and
  * adds two and a half times as many links again. `misc.linkify_page_aliases` turns the alias wrapping on.
  */
@@ -743,12 +896,13 @@ inline AStringVector dropCollidingAliases(Pages::Page& page, const AVector<Pages
  * @brief The page and its resolved outgoing `[[links]]`: the head of {@link renderPageFull}, without the attached
  *        entries.
  * @details
- * #entry_search prints this head only: the cards below it already answer the query, and the newest-first attached
+ * #diary_search prints this head only: the cards below it already answer the query, and the newest-first attached
  * list (up to 30 lines of whatever was written last) would push those cards out of sight before the first one that
  * matters. The attached list is {@link renderPageFull}'s business (#diary_read): there "what is new about this
  * person" is exactly the question.
  */
 inline AString renderPageHead(Diary& diary, const Pages::Page& page) {
+    const auto note = diary.pages().noteForModel(page);
     AString out = "<page title=\"{}\""_format(page.title);
     if (page.id()) {
         out += " id=\"{}\""_format(*page.id());
@@ -756,9 +910,12 @@ inline AString renderPageHead(Diary& diary, const Pages::Page& page) {
     if (!page.aliases.empty()) {
         out += " aliases=\"{}\""_format(page.aliases.join(", "));
     }
-    out += ">\n{}\n</page>"_format(page.note);
+    if (!page.revision.empty() && note == page.note) {
+        out += " revision=\"{}\""_format(page.revision);
+    }
+    out += ">\n{}\n</page>"_format(note);
 
-    const auto links = outgoingLinks(diary.pages(), page.note);
+    const auto links = outgoingLinks(diary.pages(), note);
     if (!links.empty()) {
         out += "\nlinks:";
         for (const auto& link : links) {
@@ -773,7 +930,7 @@ inline AString renderPageHead(Diary& diary, const Pages::Page& page) {
 }
 
 /**
- * @brief The full page output of #diary_read (also returned by #page_find on an exactly one match): the note
+ * @brief The full page output of #diary_read (also returned by #diary_find_pages on an exactly one match): the note
  * verbatim, the resolved [[links]], how many notes link to the page, and the attached entries as compact
  * cards.
  */
@@ -782,7 +939,7 @@ inline AString renderPageFull(Diary& diary, const Pages::Page& page) {
 
     const auto inbound = inboundLinkCounts(diary);
     if (auto it = inbound.find(page.title); it != inbound.end() && it->second > 0) {
-        out += "\n{} notes link to this page: #entry_grep \"[[{}]]\" finds them."_format(it->second, page.title);
+        out += "\n{} notes link to this page: #diary_grep \"[[{}]]\" finds them."_format(it->second, page.title);
     }
 
     const auto attached = attachedEntries(diary.list(), page);
@@ -791,24 +948,20 @@ inline AString renderPageFull(Diary& diary, const Pages::Page& page) {
             attached.size(), std::min(attached.size(), MAX_ATTACHED_SHOWN));
         int index = 1;
         for (const auto& attachedEntry : attached | ranges::view::take(MAX_ATTACHED_SHOWN)) {
-            out += "[{}] id={} {} {} | {}\n"_format(
-                index++,
-                attachedEntry.entry->id,
-                attachedEntry.byId ? "users" : "mention",
-                entry_tools::readStats(*attachedEntry.entry),
-                entry_tools::excerpt(entry_tools::singleLine(attachedEntry.entry->freeformBody),
-                                     ATTACHED_EXCERPT_CODEPOINTS));
+            out += "[{}] id={} {} | [[{}]]\n"_format(
+                index++, attachedEntry.entry->id, attachedEntry.byId ? "users" : "mention",
+                attachedEntry.entry->fileStemOrId());
         }
         out += "</entries_attached>";
         if (attached.size() > MAX_ATTACHED_SHOWN) {
-            out += "\n{} more: use entry_search / entry_grep"_format(attached.size() - MAX_ATTACHED_SHOWN);
+            out += "\n{} more: use diary_search / diary_grep (include_content=false to list names only)"_format(attached.size() - MAX_ATTACHED_SHOWN);
         }
     }
     return out;
 }
 
 /**
- * @brief The card line of #page_find: title, id, aliases and the first line of the note.
+ * @brief The card line of #diary_find_pages: title, id, aliases and the first line of the note.
  */
 inline AString renderPageCard(int index, const Pages::Page& page) {
     AString out = "[{}] title=\"{}\""_format(index, page.title);

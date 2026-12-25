@@ -60,13 +60,24 @@ real turns, recall 36% of the genuine nickname mentions), which needs a vector f
 sidecar, invalidated when the page's visible text changes). Missing and stale page vectors warm up in the background at startup
 when the short-alias trigger is enabled; `kuni diary-embed --pages` fills them before the instance starts. While
 vectors are warming, a turn skips the confirmation instead of waiting. `misc.diary_injection_semantic_pages` (on by
-default) injects a page with a strong topical cosine match (at least 0.55; 11 of 12 judged picks in a 300-turn
+default) also requires the rank confirmation for single-word names of any length. Telegram page recall uses the latest
+sender's unread messages, excluding generated visual descriptions. Semantic recall injects a page with a strong topical cosine match (at least 0.55; 11 of 12 judged picks in a 300-turn
 replay were relevant). For weaker matches it ranks the pages named in working memory against what the conversation
 partner actually said, also considering an embedding instruction about the character's own life. Topical current-page
 matches must be among the first 40 pages by raw similarity and agree with the instructed query. For broad questions
 about current life, cached semantic reference embeddings distinguish questions about the character from those about other people before admitting a weaker
-page match. Open-ended questions can therefore surface a current page even when no title occurs in the message. It shares the page-card budget and
-the cooldown with the name triggers. The entry cards and the reasoning probe are off by default: `misc.diary_injection_max_entries`
+page match. Open-ended questions can therefore surface a current page even when no title occurs in the message.
+Topical recall runs when no named page was added, with the same cooldown. Weak topical matches also need lexical
+evidence from the note beyond its name. For weaker topical queries, recent entries that independently link to the
+same relevant page confirm the topic; a compact card can
+include recent dated evidence from those linked notes. Unchanged chat-open pages are kept once in the shared context,
+and their new relevant evidence is selected independently of the page's deduplication. Among pages that pass the semantic relevance
+threshold, a recent linked entry adds a freshness bonus of up to 0.05, fading over 14 days. Numeric page keys
+use the entry’s validated ids for that association. With semantic page recall enabled and the general entry probe disabled,
+an explicit question whose subject is missing from the recalled cards can still recall one entry directly. A subject word must occur
+in a small fraction of the entries, the entry must pass `misc.diary_injection_min_relatedness` by embedding similarity, and
+the card contains the passage matching that question. This search includes legacy entries without a numeric page association.
+The general entry probe and the reasoning probe are off by default: `misc.diary_injection_max_entries`
 cards — measured on replayed production turns, no injected trigger beat no injection and only about 3% of the entry
 cards helped the reply — and `misc.diary_injection_reasoning`, whose cards clearly helped 24% of the time but against
 no injection lost 58 : 40. A name standing in a tag attribute (a sender name), inside a `<system_reminder>` or inside
@@ -76,7 +87,7 @@ already put into the message as a block is not carded again. The reasoning probe
 with a reasoning between the previous user message and the incoming one) and adds at most one entry card before the
 message-probe cards; the reasoning never mixes into the message probe's query.
 `misc.diary_injection_max_age_days` (0, the default, meaning no limit) caps how old an injected entry card may be —
-the message probe's and the reasoning probe's; the page cards are unaffected.
+the message probe's, the reasoning probe's and the explicit-question evidence; the page cards are unaffected.
 
 Kuni requires some RLHF to adopt for its human collaborators. Just chat with it, and it will learn what is acceptable
 and what is not.
@@ -193,9 +204,10 @@ default, `--apply` writes, `--all` covers the harness-owned pages, `--title <t>`
 together with `--force` do hand-made and hand-edited ones among them get rebuilt.
 
 Names with one or two entries are not pages, and a page with ten or more linked entries newer than its file has
-grown: both are listed in the tail of the next dump (`prompts/page_lists.md`) and she decides there herself, by
-writing `Page:` pieces as usual — her pieces carry the `## See also` rule of the diary_save prompt (a page she
-writes cites what it was drawn from). A name belongs to one page: a piece saved with an alias that folds onto
+grown: both are listed in the tail of the next dump (`prompts/page_lists_append.md`). Existing pages use
+`Mode: append` for new material. A destructive `Mode: full-overwrite` requires a full read of the current
+revision and an unchanged harness-owned page. Both edits preserve frontmatter. A name belongs to one page: a
+new page with an alias that folds onto
 another page's title, or onto an alias another page already carries, loses that alias — the first page to claim a
 name keeps it — and the dropped names are journaled (`dropped_aliases` on `page.written`). The whole of it is
 journaled (`pages.pass`, `pages.list_enqueued` / `list_delivered` / `list_acted`, `page.written`, `page.rebuilt`,
@@ -221,9 +233,9 @@ when a chat opens it only resolves the page references (the chat's id, the sende
 loaded and composed into the message by the notification cycle itself (`page_injection::injectPages`), whatever
 the channel is. Kuni herself is the application's part that knows both.
 
-The model reaches all of it through tools that hand over the raw notes — `entry_search`, `entry_grep`, `page_find`, `digest_overview`, and `diary_read`.
+The model reaches all of it through tools that hand over the raw notes — `diary_search`, `diary_grep`, `diary_find_pages`, `diary_overview`, and `diary_read`.
 `diary_read` takes one `note` (an ID, name, alias or `[[wikilink]]`), and resolves the note among entries, pages and
-digests. If names collide, it lists the matching relative paths. `entry_grep` is the one
+digests. If names collide, it lists the matching relative paths. `diary_grep` is the one
 exact-text search over every kind of note — entries, digests and pages alike: a single `pattern`, a list of `any_of`
 terms (any of them matches) or a list of `all_of` terms (every one required). A hit is a link and the passage that
 answers the query: the heading `## [[name]]` is exactly the name the read tool takes, so the model opens the link it
@@ -237,16 +249,16 @@ count per note (0, the default, counts every one of them: relevance over the vol
 the note's own name lifting it, with only a
 small bonus for inbound links (a digest is also linked by each of its sources); ties go newest first. When the hit
 list is truncated, `misc.grep_truncation_hint` (off by default) adds one closing line saying how many of the
-matching notes are shown and pointing at `titles_by_day=true` — entry_grep's dated-index mode, which lists every
+matching notes are shown and pointing at `titles_by_day=true` — diary_grep's dated-index mode, which lists every
 matching diary entry as one line with its date and time, grouped by day, oldest first, up to 300 of them. A page the
-query names by its exact title or alias — compared compactly, as `page_find` compares names — is the first hit even
-when its text matches none of the words. `entry_search` is the semantic first call on most questions, and its cards
+query names by its exact title or alias — compared compactly, as `diary_find_pages` compares names — is the first hit even
+when its text matches none of the words. `diary_search` is the semantic first call on most questions, and its cards
 are hits of the same shape: the heading `## [[name]]` is exactly the name `diary_read` accepts, one attribute line
 under it keeps `id=`, `relatedness=`, a `page="…"` attribute per shown page the entry is attached to and the read
 stats (one line, so a reader that parses `id=` keeps working), and the passage below is the place of the entry that
-matches the query's words — the same windows and word-boundary bolding as `entry_grep`, at most three lines and
+matches the query's words — the same windows and word-boundary bolding as `diary_grep`, at most three lines and
 about 400 codepoints per card — the budgets of `misc.search_card_lines` and `misc.search_card_chars`, a value
-below 1 meaning those defaults of 3 and 400 (a page's attached-entries tail stays at one line, about 200); an
+below 1 meaning those defaults of 3 and 400; an
 entry none of the words
 occurs in falls back to the beginning of the entry — what a purely semantic hit has to offer. Both tools match a
 term as it is spelled and, on by default (`misc.search_inflection`; measured: with it the four carriers of a
@@ -255,12 +267,14 @@ also match inflected forms: a letters-only term of at
 least five codepoints (in any script) also matches its stems — the term without its last one or two codepoints,
 at least four remaining — as the beginning of a longer word («картотека» finds «картотеку»), and a stem the note
 uses is bolded the way a prefix match is. The flag reaches into the lexical boost of `Diary::query` — the
-keyword re-ranking under `entry_search` — so a query word in one form boosts an entry holding another
-form of the same word. Set it to false to match the exact spelling only. The page head itself answers to `misc.search_page_head_chars` (default 0, the whole note
-as before): a value of 1 or more shows a page named by the query as a compact card — the heading, its aliases
-and the passage of the page's lines around the query's words within the budget, then an open hint. The per-page
-tail answers to `misc.search_page_tail_cards` (default 10, as before; a negative value means the default, 0
-lists no tail cards). When opening a raw entry, `diary_read`
+keyword re-ranking under `diary_search` — so a query word in one form boosts an entry holding another
+form of the same word. Set it to false to match the exact spelling only. `diary_search` returns at most `max_results` items in total (default 5), including compact page and digest cards.
+Page excerpts are bounded by `misc.search_page_head_chars` (300 by default). Pass `include_content=false`
+for note names and metadata alone, or `newest_first=true` for a chronological browse of relevant entries.
+Both flags also work in `diary_grep`, where the newest results are taken from the exact matches.
+Both searches accept inclusive `from_date` and `to_date` bounds (YYYY-MM-DD, UTC) on the recording date of raw
+entries. Use these bounds for historical questions. A page read lists at most five attached entry titles with IDs.
+When opening a raw entry, `diary_read`
 ends with a «часть дайджеста» line listing the digests that cite the entry, highest level first — answered from the
 digests listing's source map, the sources of every digest resolved once per listing and dropped with it (the same
 map the link bonus builds on), never written into the entry. The reason is the same one sentence that governs the
@@ -269,8 +283,9 @@ When the model asks for a note the conversation already holds, `misc.tools_dedup
 tokens saved a turn) stops the
 repeat: a reader called for a note whose complete text an earlier read already put into the context answers with a
 one-line reference naming the note and the tool that opened it, an identical repeat of a diary reader's or search's
-call is answered by a stub instead of running again, and a hit card of an already opened note in `entry_grep` or
-`entry_search` shrinks to its heading and one reference line — the dated index is unaffected. With the knob off
+call is answered by a stub instead of running again, and a hit card of an already opened note in `diary_grep` or
+`diary_search` shrinks to its heading and one reference line. Repeated excerpts also shrink to a reference while
+different excerpts from the same note stay visible — the dated index is unaffected. With the knob off
 every tool output is byte-for-byte what it was before.
 
 ### Links
@@ -281,7 +296,7 @@ pages (`page_tools::normalizeLinks`: the title canonicalized up to case and spac
 `[[<title>|<alias as written>]]`), and then wraps every bare occurrence of an existing page's exact title into a link
 (`page_tools::linkifyPageTitles`): whole words, exactly as the page spells the title, longest name first, nothing
 inside an existing `[[…]]` touched, and a page does not link itself in its own body. Aliases are for resolving, not
-for wrapping — they resolve the model's own links and the lookups of `page_find`; `misc.linkify_page_aliases` turns
+for wrapping — they resolve the model's own links and the lookups of `diary_find_pages`; `misc.linkify_page_aliases` turns
 on wrapping them too. Header lines are never prose: an entry's `Users:` line and a page's `Page:` / `ID:` /
 `Aliases:` lines stay bare.
 
@@ -337,8 +352,10 @@ probability 0.8, a random one otherwise — plus its nearest uncovered neighbour
 lone entry becomes a digest of one source instead of waiting for neighbours. Level 1 first (the entries no
 level-1 digest names as a source), then the climb: uncovered digests of a level roll up while at least six of
 them have accumulated (fewer wait for a later sleep — they are already readable digests), and at the top of the
-pyramid only past fifty. Existing digest files are never rewritten; numbering continues after the highest
-existing number. Two guards keep the night finite. A dead endpoint stops it: after three requests in a row came
+pyramid only past fifty. Numbering continues after the highest existing number. Verified diary updates also queue
+affected digests for a rebuild under their existing note names, starting with their lowest dependencies. Until a
+digest incorporates the update, recall surfaces the verified quote and the source entry. Two guards keep the
+night finite. A dead endpoint stops it: after three requests in a row came
 back with no answer at all, the consolidator stops with an error in the journal, she wakes at the normal time,
 and the rest waits for the next sleep — an answer that came back but was rejected never counts. An indigestible
 cluster (a handful of one-line near-identical entries no honest digest can be built from) is given up after
@@ -645,8 +662,9 @@ context, and handles tool calls invisibly — the client sees a clean, uninterru
 
 - **Injects system prompt & hidden context** — prepends the system prompt, hidden tool call history, and Kuni-specific
   tool definitions before forwarding the request to the upstream LLM.
-- **Handles tool calls transparently** — when the LLM returns tool calls (e.g. `#entry_search`, `#diary_read`),
-  the proxy executes them locally and feeds the results back in follow-up requests. The client never sees the raw tool call round-trips — it just receives the final response.
+- **Handles tool calls transparently** — when the LLM returns local tool calls (e.g. `#diary_search`, `#diary_read`),
+  the proxy executes them and feeds the results back in follow-up requests. The client never
+  sees the raw tool call round-trips — it just receives the final response.
 - **Streams via SSE** — responses are streamed back to the client using Server-Sent Events. The `StreamingFilter`
   strips out tool-call artefacts and synthesises a clean `data: [DONE]` terminator.
 - **Passes through other API routes** — `/v1/embeddings`, `/v1/images/generations`, `/v1/audio/*`, `/v1/models`, etc.
@@ -852,13 +870,9 @@ A: Set `character_name = "CuteAnimeGirlName"` in `config.toml` (hot-reloaded, no
 
 A: Set `papik_name = "YourNerdyNickname"` and `papik_chat_id = <your Telegram user ID>` in `config.toml`. Also update `character_base.md` and `character_appearance.md` to mention your nickname.
 
-## Q: Can I disable some of her functionality, i.e. stable diffusion?
+## Q: Can I disable stable diffusion?
 
 A: Yes, just don't launch stable diffusion (remove it from docker compose).
-
-Don't specify Ollama search bearer key. I still recommend providing this key because it's free and it will improve her accuracy especially for small models.
-
-In both cases, if your Kuni attempts to use these tools, it will receive an error and will no longer use them.
 
 ## Q: Can I prioritize a chat?
 

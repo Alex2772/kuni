@@ -8,7 +8,7 @@
 namespace tools {
 
 /**
- * @brief The tool set the OpenAI-compatible proxy offers to an IDE client: diary tools.
+ * @brief The local tool set the OpenAI-compatible proxy offers to an IDE client.
  * @details
  * Both toolsFactory lambdas of main.cpp build the set through this function, so the tests exercise what the
  * proxy really offers. `sleepTool` rides only when the caller passes it: with Telegram on the factory passes

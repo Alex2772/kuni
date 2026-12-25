@@ -10,16 +10,16 @@
 #include "entry_common.h"
 
 // Alex2772 (14 Dec 2026):
-// The passage machinery of a search-engine hit, shared by #entry_grep and #entry_search: the query's terms
+// The passage machinery of a search-engine hit, shared by #diary_grep and #diary_search: the query's terms
 // with the spellings they may match, the lines that carry them, a window around every term and the bolding
-// at word boundaries. Extracted from entry_grep.cpp when the entry_search cards became hits of the same
-// shape; #entry_grep prints byte for byte what it printed with this code inline. The stem rule behind
+// at word boundaries. Extracted from diary_grep.cpp when the diary_search cards became hits of the same
+// shape; #diary_grep prints byte for byte what it printed with this code inline. The stem rule behind
 // `misc.search_inflection` lives in src/util/word_stems.h, shared with the lexical boost of Diary::query.
 
 namespace search_passage {
 
 /**
- * @brief A term shorter than this is not searchable: the minimum a #entry_grep pattern or term is held to.
+ * @brief A term shorter than this is not searchable: the minimum a #diary_grep pattern or term is held to.
  */
 inline constexpr std::size_t MIN_TERM_CODEPOINTS = 2;
 
@@ -67,8 +67,8 @@ int countVariantOccurrences(AStringView folded, const TermVariants& term);
 
 /**
  * @brief The query's words as terms: split at every codepoint that is not a word codepoint, folded the way
- *        #entry_grep folds, the words shorter than {@link MIN_TERM_CODEPOINTS} codepoints ignored (a
- *        #entry_grep term that short is rejected as well), deduplicated, first occurrence first. `inflection`
+ *        #diary_grep folds, the words shorter than {@link MIN_TERM_CODEPOINTS} codepoints ignored (a
+ *        #diary_grep term that short is rejected as well), deduplicated, first occurrence first. `inflection`
  *        is the `misc.search_inflection` knob, passed on to #makeTermVariants.
  */
 AVector<TermVariants> queryTerms(AStringView query, bool inflection = false);
@@ -104,7 +104,7 @@ AVector<LinePiece> termLines(AStringView text, const AVector<TermVariants>& term
  *        three fragments per line, the words of the query in bold where the match begins at a word boundary.
  * @details
  * `maxCodepoints` (0 = unlimited) cuts the plain passage to the budget before the bolding, `…` where something
- * was cut away - cut before the bolding, so `**` never dangles. The defaults are #entry_grep's shape: three
+ * was cut away - cut before the bolding, so `**` never dangles. The defaults are #diary_grep's shape: three
  * lines, no budget.
  */
 AString hitPassage(

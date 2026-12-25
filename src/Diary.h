@@ -12,10 +12,12 @@
 #include "Digests.h"
 #include "EmbeddingStore.h"
 #include "IOpenAIChat.h"
+#include "MemoryUpdates.h"
 #include "Pages.h"
 #include "util/cosine_similarity.h"
 #include "util/fold_case.h"
 #include "util/frontmatter.h"
+#include "util/memory_update.h"
 
 #include <chrono>
 #include <atomic>
@@ -134,8 +136,8 @@ public:
          * @brief Numeric keys of the pages this entry belongs to: Kuni declares them with the `Users:` line of the
          * dump piece (an entry that lists a page's key is attached to it), and the application validates them
          * against the ids that occur in the dumped context. The diary stores, matches and prints the numbers;
-         * what they denote is not the diary's business. Empty for old entries; those are attached to pages by
-         * mentioning a page title or alias instead.
+         * what they denote is not the diary's business. Empty for old entries; their text links can associate
+         * them with pages without a numeric key, and they remain discoverable by general diary search.
          */
         AVector<std::int64_t> users;
 
@@ -269,7 +271,7 @@ public:
     /**
      * @brief Asynchronously query the diary for entries related to a query text whose embedding is already at hand.
      * @details
-     * A caller that needs the query embedding anyway (e.g. entry_search, which feeds the same vector to the digest
+     * A caller that needs the query embedding anyway (e.g. diary_search, which feeds the same vector to the digest
      * section) passes it here instead of going through {@link query(const AString&, QueryOpts)} and paying for a
      * second identical embedding request. The keyword boost, the over-fetch and the cut are exactly the ones of the
      * text-only overload.
@@ -346,6 +348,11 @@ public:
      *        Unlike entries, pages are replaced on write and never embedded.
      */
     [[nodiscard]] Pages& pages() noexcept { return mPages; }
+    [[nodiscard]] const AVector<memory_update::Update>& updatesForSubject(std::int64_t pageId) const;
+    [[nodiscard]] const memory_updates::Index& memoryUpdates() const { return *mMemoryUpdates; }
+    [[nodiscard]] AString digestTextForModel(const Digests::Digest& digest) const;
+    [[nodiscard]] AString digestTitleForModel(const Digests::Digest& digest) const;
+    [[nodiscard]] AString entryTextForModel(const EntryEx& entry) const;
 
     /**
      * @brief The directory of the vault (`Diary::Init::diaryDir`).
@@ -353,8 +360,7 @@ public:
     [[nodiscard]] const APath& directory() const noexcept { return mInit.diaryDir; }
 
     /**
-     * @brief The digest pyramid: cached digests over groups of entries, `<diaryDir>/digests`. Read-only for the app:
-     *        digests are built by `kuni pyramid-build` and never written at runtime.
+     * @brief The digest pyramid: cached digests over groups of entries, `<diaryDir>/digests`.
      */
     [[nodiscard]] Digests& digests() noexcept { return mDigests; }
 
@@ -678,7 +684,7 @@ public:
      *        this target. One index over every kind of note: entries, digests and pages.
      * @details
      * Serves the search-engine ranking of the tools: the more notes link to a note, the higher it stands in the
-     * results (#entry_grep, and the page ordering of #entry_search / #page_find through {@link
+     * results (#diary_grep, and the page ordering of #diary_search / #diary_find_pages through {@link
      * page_tools::inboundLinkCounts}). The counts are keyed by the folded target, not by the note a target
      * resolves to, so the index outlives renames: resolving a target onto a note (a title claim beats an alias
      * claim, the way {@link page_tools::findPage} resolves) happens at query time against the listings as they
@@ -725,6 +731,8 @@ public:
         mCachedDiary.reset();
         // the indexes hold pointers into, and answer for, the old listing
         mNameIndex.reset();
+        mSubjectUpdates.reset();
+        mMemoryUpdates.reset();
         mNoteLinkCounts.reset();
     }
 
@@ -737,6 +745,10 @@ public:
      * reload()/unload(), which reset the same index along with the listings they invalidate.
      */
     void invalidateLinkIndex() { mNoteLinkCounts.reset(); }
+    void invalidateDigestViews() {
+        mMemoryUpdates.reset();
+        invalidateLinkIndex();
+    }
 
     /**
      * @brief At most this many embedding requests the lazy embedding path keeps in flight at once.
@@ -903,6 +915,11 @@ private:
      * @brief The name index of the cached listing, built lazily on the first use (see {@link NameIndex}).
      */
     aui::lazy<NameIndex> mNameIndex = [this] { return buildNameIndex(*mCachedDiary); };
+
+    using SubjectUpdates = AMap<std::int64_t, AVector<memory_update::Update>>;
+    static SubjectUpdates buildSubjectUpdates(const std::list<EntryEx>& listing);
+    aui::lazy<SubjectUpdates> mSubjectUpdates = [this] { return buildSubjectUpdates(*mCachedDiary); };
+    aui::lazy<memory_updates::Index> mMemoryUpdates = [this] { return memory_updates::buildIndex(*this); };
 
     /**
      * @brief The per-target link counts of the vault (see {@link noteLinkCounts}), built lazily on the first use

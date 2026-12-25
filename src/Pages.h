@@ -44,6 +44,8 @@
  */
 class Pages {
 public:
+    struct Page;
+
     struct Init {
         /**
          * @brief Directory of the diary vault; the pages live in its `pages` subfolder.
@@ -58,6 +60,7 @@ public:
          * index built before the write answers for the pages as they were then.
          */
         std::function<void()> onSaved;
+        std::function<AString(const Page&)> noteForModel;
     };
 
     /**
@@ -98,6 +101,9 @@ public:
          */
         AString fileName;
 
+        /** Revision of the complete file that was read from the vault. */
+        AString revision;
+
         /**
          * @brief The page's numeric key: the `id` property read as a number.
          * @details
@@ -113,7 +119,13 @@ public:
         [[nodiscard]] AOptional<AString> property(AStringView key) const;
     };
 
-    explicit Pages(Init init) : mDiaryDir(std::move(init.diaryDir)), mOnSaved(std::move(init.onSaved)) {}
+    explicit Pages(Init init)
+      : mDiaryDir(std::move(init.diaryDir)), mOnSaved(std::move(init.onSaved)), mNoteForModel(std::move(init.noteForModel)) {}
+
+    /** The rendered note for recall. Ownership and the file on disk use the original body. */
+    [[nodiscard]] AString noteForModel(const Page& page) const {
+        return mNoteForModel ? mNoteForModel(page) : page.note;
+    }
 
     /**
      * @brief Directory the page files are stored in.
@@ -140,6 +152,14 @@ public:
      * property mentioned with an empty value is removed.
      */
     void save(const Page& page) const;
+
+    /** Creates a draft at its canonical filename without overwriting an existing file. */
+    void create(const Page& page) const;
+
+    enum class WriteBodyResult { WRITTEN, UNCHANGED, STALE };
+
+    /** Changes only the body of the file whose revision was validated. */
+    [[nodiscard]] WriteBodyResult writeBody(const Page& current, AStringView body, bool append) const;
 
     /**
      * @brief True when a piece of the dump response claims to be a page: its first line starts with `Page:`.
@@ -183,4 +203,5 @@ public:
 private:
     APath mDiaryDir;
     std::function<void()> mOnSaved;
+    std::function<AString(const Page&)> mNoteForModel;
 };

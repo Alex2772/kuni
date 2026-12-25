@@ -1,5 +1,5 @@
 //
-// The passage machinery of a search-engine hit, extracted from entry_grep.cpp when the entry_search cards
+// The passage machinery of a search-engine hit, extracted from diary_grep.cpp when the diary_search cards
 // became hits of the same shape (see search_passage.h). The functions the header declares live in the named
 // namespace; the rest is shared between them here.
 //

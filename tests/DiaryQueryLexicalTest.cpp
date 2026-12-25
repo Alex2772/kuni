@@ -98,7 +98,7 @@ TEST(DiaryQueryLexicalTest, ZeroWeightLeavesTheEmbeddingOrder) {
     EXPECT_EQ(Fixture().firstIdOf("лиса"), "1738000001");
 }
 
-// The caller may have the query embedding already (entry_search embeds the query once for the entries and the
+// The caller may have the query embedding already (diary_search embeds the query once for the entries and the
 // digests): the (text, embedding) overload must give the same keyword boost, with no embedding request of its own.
 TEST(DiaryQueryLexicalTest, TextWithEmbeddingOverloadKeepsTheKeywordBoost) {
     LexicalKnobs knobs;
@@ -209,7 +209,7 @@ TEST(DiaryQueryLexicalTest, StemDoesNotMatchATruncatedWholeWord) {
 }
 
 // Two notes with bit-identical embeddings and the same lexical overlap tie on relatedness exactly; the order
-// used to be whatever the unstable sort left, and is now the entry_grep order - the newer note (the larger
+// used to be whatever the unstable sort left, and is now the diary_grep order - the newer note (the larger
 // name) first, whichever way the directory is read.
 TEST(DiaryQueryLexicalTest, ExactTiesListNewerFirst) {
     LexicalKnobs knobs;

@@ -7,6 +7,7 @@
 #include "../OpenAIMock.h"
 #include "AUI/Thread/AAsyncHolder.h"
 #include "AUI/Thread/AEventLoop.h"
+#include "config.h"
 #include "telegram/ITelegramClient.h"
 #include "util/await_synchronously.h"
 #include "util/page_injection.h"
@@ -719,6 +720,39 @@ td::td_api::object_ptr<td::td_api::chatTypeSupergroup> makeChannelType() {
 }
 
 }   // namespace
+
+TEST(TelegramTest, PageCorrectionChecksTheActualSenderAndQuote) {
+    auto telegram = _new<IdsTelegramMock>();
+    const auto chatId = config().papikChatId;
+    IOpenAIChat::Session context = { {
+      .role = IOpenAIChat::Message::Role::USER,
+      .content = "<message message_id=\"123\" chat_id=\"{}\" sender_id=\"200\">\n"
+                 "I don't play the violin.\n</message>"_format(chatId),
+    } };
+    const memory_update::Update correction {
+      .pageId = 200, .source = "telegram:{}:123"_format(chatId), .oldText = "Ira plays the violin.",
+      .quote = "I don't play the violin.",
+    };
+    int fetches = 0;
+    EXPECT_CALL(*telegram, sendQuery(testing::_)).Times(3).WillRepeatedly(
+        [&](td::td_api::object_ptr<td::td_api::Function> query) -> AFuture<ITelegramClient::Object> {
+            EXPECT_EQ(query->get_id(), td::td_api::getMessage::ID);
+            if (query->get_id() != td::td_api::getMessage::ID) {
+                co_return td::td_api::make_object<td::td_api::error>(404, "unexpected request");
+            }
+            const auto& request = static_cast<const td::td_api::getMessage&>(*query);
+            EXPECT_EQ(request.chat_id_, chatId);
+            EXPECT_EQ(request.message_id_, 123);
+            ++fetches;
+            co_return makeIdsTextMessage(123, chatId, fetches == 2 ? 201 : 200,
+                                      fetches == 3 ? "I play the violin." : "I don't play the violin.");
+        });
+
+    EXPECT_FALSE(util::await_synchronously(llmui::verifyMemoryUpdate(*telegram, {}, correction)));
+    EXPECT_TRUE(util::await_synchronously(llmui::verifyMemoryUpdate(*telegram, context, correction)));
+    EXPECT_FALSE(util::await_synchronously(llmui::verifyMemoryUpdate(*telegram, context, correction)));
+    EXPECT_FALSE(util::await_synchronously(llmui::verifyMemoryUpdate(*telegram, context, correction)));
+}
 
 TEST(TelegramTest, FormatChatHistoryMessage_PrivateChatCarriesIds) {
     auto telegram = _new<IdsTelegramMock>();

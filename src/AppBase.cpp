@@ -17,12 +17,12 @@
 #include "config.h"
 #include "MetricsBreadcumbs.h"
 #include "AUI/IO/AFileInputStream.h"
-#include "tools/digest_overview.h"
-#include "tools/entry_grep.h"
+#include "tools/diary_overview.h"
+#include "tools/diary_grep.h"
 #include "tools/diary_read.h"
 #include "llmui/context_ids.h"
-#include "tools/entry_search.h"
-#include "tools/page_find.h"
+#include "tools/diary_search.h"
+#include "tools/diary_find_pages.h"
 #include "util/diary_save_entries.h"
 #include "util/important_things_to_remember.h"
 
@@ -125,7 +125,8 @@ AFuture<> AppBase::diaryDumpMessages(IOpenAIChat::Session& temporaryContext) {
                                       // no tools should be involved.
                                     },
                                     llmui::collectContextIds(temporaryContext),
-                                    page_lifecycle::takeDumpTail(mDiary));
+                                    page_lifecycle::takeDumpTail(mDiary),
+                                    memoryUpdateSource(temporaryContext));
     {
         // do it in separate lines: first, we wait for LLM response, second, we overwrite file (destructive operation).
         auto workingMemoryMd = co_await importantThingsToRemember;
@@ -144,7 +145,7 @@ void AppBase::actProactively() {
         while (idx--) {
             entry++;
         }
-        prompt += entry->freeformBody;
+        prompt += mDiary.entryTextForModel(*entry);
         mDiary.unload(entry);
     }
     prompt += R"(
@@ -219,11 +220,11 @@ void AppBase::reportPhaseTiming(AString phase, std::chrono::milliseconds duratio
 
 void AppBase::updateTools(OpenAITools& actions, const IOpenAIChat::Session&) {
     ALOG_TRACE(LOG_TAG) << "updateTools";
-    actions.insert(tools::entrySearch(mDiary));
+    actions.insert(tools::diarySearch(mDiary));
     actions.insert(tools::diaryRead(mDiary));
-    actions.insert(tools::entryGrep(mDiary));
-    actions.insert(tools::pageFind(mDiary));
-    actions.insert(tools::digestOverview(mDiary));
+    actions.insert(tools::diaryGrep(mDiary));
+    actions.insert(tools::diaryFindPages(mDiary));
+    actions.insert(tools::diaryOverview(mDiary));
     mStickyNotes.updateTools(actions);
     actions.onAfterToolCall << [this](const AString& toolName, std::chrono::milliseconds duration) {
         if (toolName == "wait") {

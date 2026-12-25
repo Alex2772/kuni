@@ -823,9 +823,9 @@ TEST(PageLifecycleUnit, DumpCarriesTheListAndJournalsWhatSheDid) {
     EXPECT_EQ(acted[0]["not_written_titles"].asArray().size(), 0);   // nothing she ignored
 }
 
-TEST(PageLifecycleUnit, WithoutAListThePromptIsUnchanged) {
+TEST(PageLifecycleUnit, WithoutAListThePromptStillExplainsTheWriteModes) {
     Fixture f("pages_lifecycle_prompt_diary");
-    const auto before = prompts().diarySave;
+    const auto before = prompts().diarySave + "\n\n" + prompts().pageWrites;
 
     f.onChat = [](const IOpenAIChat::Params&, const IOpenAIChat::Session&) -> AString {
         return "Обычный ответ, длиннее двадцати символов, чтобы сохраниться как запись.";
@@ -836,9 +836,10 @@ TEST(PageLifecycleUnit, WithoutAListThePromptIsUnchanged) {
     };
     util::await_synchronously(util::diarySaveEntries(f.diary, context, { .systemPrompt = "тест" }, ASet<std::int64_t> {}));
 
-    // the last user message is exactly the diary-save prompt
+    // The usual dump rules apply even when there is no list from sleep.
     ASSERT_EQ(f.chatContexts.size(), 1);
     EXPECT_EQ(f.chatContexts[0].last().content, before);
+    EXPECT_TRUE(f.chatContexts[0].last().content.contains("Mode: full-overwrite is destructive"));
 }
 
 TEST(PageLifecycleUnit, DiarySaveSeedAsksForSeeAlso) {

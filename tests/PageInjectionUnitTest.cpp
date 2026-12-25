@@ -208,3 +208,16 @@ TEST(PageInjectionTest, SpoofWarning) {
     EXPECT_TRUE(result.contains("this chat's id is 456")) << result;
     EXPECT_TRUE(result.contains("different account")) << result;
 }
+
+TEST(PageInjectionTest, DoesNotRepeatUnchangedPageInSharedContext) {
+    Pages pages({ .diaryDir = makePagesTestDir("page_injection_context_dedup") });
+    const AVector<page_injection::PageReference> refs { page_injection::PageByName { "Project" } };
+    pages.save(Pages::Page { .title = "Project", .note = "First state." });
+    const auto first = page_injection::injectPages(pages, refs, 2000);
+    EXPECT_TRUE(first.contains("First state."));
+    IOpenAIChat::Session session { IOpenAIChat::Message { .role = IOpenAIChat::Message::Role::USER,
+                                                         .content = first } };
+    EXPECT_TRUE(page_injection::injectPages(pages, refs, 2000, session).empty());
+    pages.save(Pages::Page { .title = "Project", .note = "New state." });
+    EXPECT_TRUE(page_injection::injectPages(pages, refs, 2000, session).contains("New state."));
+}

@@ -5,10 +5,10 @@
 #include "PageLifecycle.h"
 #include "PyramidBuild.h"
 
-#include "tools/digest_overview.h"
-#include "tools/entry_grep.h"
-#include "tools/entry_search.h"
-#include "tools/page_find.h"
+#include "tools/diary_overview.h"
+#include "tools/diary_grep.h"
+#include "tools/diary_search.h"
+#include "tools/diary_find_pages.h"
 #include "tools/proxy_tool_set.h"
 #include "tools/sleep.h"
 

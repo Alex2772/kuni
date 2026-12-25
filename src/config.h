@@ -45,8 +45,7 @@
   X(bool, searchInflection, true, "misc.search_inflection") \
   X(int, searchCardLines, 3, "misc.search_card_lines") \
   X(int, searchCardChars, 400, "misc.search_card_chars") \
-  X(int, searchPageHeadChars, 0, "misc.search_page_head_chars") \
-  X(int, searchPageTailCards, 10, "misc.search_page_tail_cards") \
+  X(int, searchPageHeadChars, 300, "misc.search_page_head_chars") \
   X(size_t, chatMaxHistoryLength, 2000, "misc.chat_max_history_length") \
   X(AOptional<float>, llmTemperature, 0.2, "misc.llm_temperature") \
   X(AOptional<float>, llmTopP, std::nullopt, "misc.llm_top_p") \

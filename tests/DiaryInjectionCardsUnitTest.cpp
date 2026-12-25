@@ -15,7 +15,7 @@ namespace {
 // text round-trip does
 constexpr auto CARD =
     "<diary_entry id=1700000001 rel=1.00>\nsalad\n"
-    "diary_read(1700000001) opens the full entry; entry_search searches more\n"
+    "diary_read(1700000001) opens the full entry; diary_search searches more\n"
     "</diary_entry>\n";
 
 constexpr auto REMINDER = "\n<system_reminder>Have you called #ask yet this turn?</system_reminder>";

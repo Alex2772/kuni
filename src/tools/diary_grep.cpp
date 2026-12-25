@@ -1,5 +1,5 @@
 //
-// entry_grep: case-insensitive substring search over every note of the vault - diary entries (long-term memory),
+// diary_grep: case-insensitive substring search over every note of the vault - diary entries (long-term memory),
 // memory digests and pages. Substring rather than regex: the pattern comes from an LLM, and exact matching is
 // easier to get right for both sides.
 //
@@ -26,7 +26,7 @@
 // begins at a word boundary (an alphabetic term also as a prefix of a longer word, a term with a digit only as
 // a whole word), links bolded whole, a line bold as a whole left as is. links= and the kind labels stay out of model's
 // sight; the ranking alone uses them. The passage machinery itself (term spellings, windows, bolding) is
-// search_passage, shared with #entry_search, whose cards are hits of the same shape.
+// search_passage, shared with #diary_search, whose cards are hits of the same shape.
 //
 // Alex2772 (19 Dec 2026):
 // titles_by_day=true returns a dated index instead of the cards: every matching diary entry as one line with
@@ -37,7 +37,7 @@
 // stay out of it; misc.grep_truncation_hint can point the model at the mode when the card list is truncated.
 //
 
-#include "entry_grep.h"
+#include "diary_grep.h"
 
 #include <algorithm>
 #include <chrono>
@@ -49,12 +49,14 @@
 #include "PageLifecycle.h"
 #include "config.h"
 #include "entry_common.h"
+#include "diary_date_range.h"
+#include "diary_search_excerpt.h"
 #include "page_common.h"
 #include "search_passage.h"
 #include "util/context_dedup.h"
 
 namespace {
-constexpr int DEFAULT_MAX_RESULTS = 20;
+constexpr int DEFAULT_MAX_RESULTS = 5;
 constexpr int MAX_RESULTS = 50;
 
 // the dated index lists at most this many entries; a longer one gets a "… K more entries not listed" line
@@ -88,16 +90,16 @@ bool timelineOlderFirst(const entry_tools::TimelineEntry& a, const entry_tools::
 }
 }   // namespace
 
-OpenAITools::Tool tools::entryGrep(Diary& diary) {
+OpenAITools::Tool tools::diaryGrep(Diary& diary) {
     return {
-        .name = "entry_grep",
+        .name = "diary_grep",
         .description = "Finds any of YOUR notes - diary entries (long-term memory), memory digests and pages - "
                        "containing an exact word, name or phrase, case-insensitive (Latin and Cyrillic). Each hit "
                        "is a link and the passage that answers the query: the heading `## [[name]]` and the note's "
                        "line with the words of the query in bold - open the name with #diary_read. A page the query "
                        "names by its exact title or alias comes first, even when its text matches none of the "
                        "terms. Use it when you need an exact match (a nickname, a place, a quote); for recalling "
-                       "by meaning use #entry_search. To require several words pass them in all_of: only notes "
+                       "by meaning use #diary_search. To require several words pass them in all_of: only notes "
                        "containing every one of them match. any_of is the other direction (\"any of these words\") "
                        "- a good first probe when you only vaguely remember the topic. Hits are ranked by "
                        "relevance to the query - how strongly the words occur, the note's length taken into "
@@ -106,7 +108,9 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
                        "facts it summarises); ties go newest first. Pass titles_by_day=true for a dated index "
                        "instead of cards: every matching diary entry as one line with its date and time, grouped "
                        "by day, oldest first (up to 300 entries) - for a chronology, a history, or a 'when "
-                       "did…' question. Asking for a note that is already in the context returns a one-line "
+                       "did…' question. Use include_content=false to list names only and newest_first=true to list the newest "
+                       "matching diary entries first (without pages or digests). Use from_date/to_date to limit matches to entries "
+                       "recorded within an inclusive UTC date range. Asking for a note that is already in the context returns a one-line "
                        "reference instead of the content.",
         .parameters =
             {
@@ -129,10 +133,14 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
                                        .nullable = true,
                                        .items = OpenAITools::Tool::Parameters::Property::make({.type = "string"}),
                                    }},
-                        {"max_results", {.type = "integer", .description = "Max hits to list, default {}, capped at {}. Pass null for default."_format(DEFAULT_MAX_RESULTS, MAX_RESULTS), .nullable = true}},
+                        {"max_results", {.type = "integer", .description = "Max hits to list. Start with 3-5, increase if needed. Default {}, capped at {}. Pass null for default."_format(DEFAULT_MAX_RESULTS, MAX_RESULTS), .nullable = true}},
                         {"titles_by_day", {.type = "boolean", .description = "True returns a dated index instead of hit cards: every matching diary entry as one line with its date and time, grouped by day, oldest first (up to {} entries). Pages and digests have no single day and are left out; max_results is ignored in this mode. Pass null or false for the usual cards."_format(TIMELINE_MAX_ENTRIES), .nullable = true}},
+                        {"include_content", {.type = "boolean", .description = "Include excerpts; false lists only the matching note names. Null defaults to true.", .nullable = true}},
+                        {"newest_first", {.type = "boolean", .description = "List dated matching diary entries newest first. Null defaults to false. Ignored in titles_by_day mode.", .nullable = true}},
+                        {"from_date", {.type = "string", .description = "Earliest recording date, inclusive, YYYY-MM-DD UTC. Null for no lower bound.", .nullable = true}},
+                        {"to_date", {.type = "string", .description = "Latest recording date, inclusive, YYYY-MM-DD UTC. Null for no upper bound.", .nullable = true}},
                     },
-                .required = {"pattern", "all_of", "any_of", "max_results", "titles_by_day"},
+                .required = {"pattern", "all_of", "any_of", "max_results", "titles_by_day", "include_content", "newest_first", "from_date", "to_date"},
             },
         .dedupWhenRepeated = true,
         .handler = [&diary](OpenAITools::Ctx ctx) -> AFuture<AString> {
@@ -154,6 +162,9 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
             }
             const int maxResults = entry_tools::parseLimit(ctx.args["max_results"], DEFAULT_MAX_RESULTS, MAX_RESULTS);
             const bool titlesByDay = ctx.args["titles_by_day"].asBoolOpt().valueOr(false);
+            const bool includeContent = ctx.args["include_content"].asBoolOpt().valueOr(true);
+            const bool newestFirst = !titlesByDay && ctx.args["newest_first"].asBoolOpt().valueOr(false);
+            const auto dates = entry_tools::parseDiaryDateRange(ctx.args);
 
             if (pattern.empty() && allOf.empty() && anyOf.empty()) {
                 co_return "Pass either a single pattern or all_of / any_of terms.";
@@ -259,6 +270,9 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
             AVector<Candidate> candidates;
             const auto search = [&](NoteKind kind, AString name, AStringView nameText, int links, AStringView text,
                                     AOptional<std::int64_t> dateUnix = {}, AVector<AString> altNames = {}) {
+                if (!dates.contains(dateUnix)) {
+                    return;
+                }
                 // a digest or a page is searched as its title plus its body - what the open tool shows
                 const auto foldedBody = entry_tools::foldCase(text);
                 notesSearched += 1;
@@ -348,7 +362,7 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
                        entry.fileStemOrId(),
                        entry.fileStemOrId(),
                        entry_tools::inboundLinkCount(linkCounts, { entry.fileStemOrId(), entry.id }),
-                       entry.freeformBody,
+                       diary.entryTextForModel(entry),
                        page_lifecycle::entryDateUnix(entry),
                        { entry.id });
             }
@@ -357,7 +371,7 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
                        digest.fileName,
                        digest.fileName,
                        entry_tools::inboundLinkCount(linkCounts, { digest.id, digest.fileName }),
-                       digest.title + "\n" + digest.text,
+                       diary.digestTitleForModel(digest) + "\n" + diary.digestTextForModel(digest),
                        {},
                        { digest.id });
             }
@@ -373,7 +387,7 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
                        page.title,
                        page.title + " " + AStringVector(page.aliases).join(" "),
                        entry_tools::inboundLinkCount(linkCounts, names),
-                       page.title + "\n" + page.note,
+                       page.title + "\n" + diary.pages().noteForModel(page),
                        {},
                        std::move(altNames));
             }
@@ -428,7 +442,7 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
             AString navTitle;
             AString navLine;
             bool navIsCandidate = false;
-            if (termTotal == 1) {
+            if (termTotal == 1 && !dates.active()) {
                 const auto singleTerm = allOf.empty() ? (anyOf.empty() ? pattern : anyOf.first()) : allOf.first();
                 const bool literal = pattern.empty() ||
                                      pattern.find_first_of(".^$|()[]{}*+?\\") == AString::NPOS;
@@ -452,7 +466,7 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
                             // that states what the page is about
                             const auto foldedPageTitle = entry_tools::foldCase(page.title);
                             const AString* contentLine = nullptr;
-                            const auto noteLines = AString(page.note).split('\n');
+                            const auto noteLines = diary.pages().noteForModel(page).split('\n');
                             for (const auto& line : noteLines) {
                                 if (entry_tools::foldCase(entry_tools::stripTitleMarkup(line)) == foldedPageTitle) {
                                     continue;
@@ -487,7 +501,7 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
                 if (!anyOf.empty()) {
                     query += " any_of=\"{}\" terms_total=\"{}\""_format(AStringVector(anyOf).join(", "), anyOf.size());
                 }
-                co_return "No notes contain{}. If you recall by meaning rather than by exact text, try #entry_search."_format(query);
+                co_return "No notes contain{}. If you recall by meaning rather than by exact text, try #diary_search."_format(query);
             }
 
             std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) {
@@ -517,6 +531,15 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
                     nav.lines.push_back(search_passage::LinePiece { .text = std::move(navLine) });
                     candidates.insert(candidates.begin(), std::move(nav));
                 }
+            }
+
+            if (newestFirst) {
+                candidates.erase(std::remove_if(candidates.begin(), candidates.end(), [](const Candidate& candidate) {
+                    return candidate.kind != NoteKind::ENTRY || !candidate.dateUnix;
+                }), candidates.end());
+                std::stable_sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) {
+                    return *a.dateUnix > *b.dateUnix;
+                });
             }
 
             AString out = "<diary_grep";
@@ -556,8 +579,11 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
             // one line per note anyway, there is nothing to save.
             const auto openedNotes =
                 config().toolsDedup ? context_dedup::openedNotes(ctx.temporaryContext) : AMap<AString, AString> {};
-            const auto isOpened = [&openedNotes](const Candidate& hit) {
-                return context_dedup::anyNameOpened(openedNotes, hit.dedupKeys);
+            const auto skimmed = config().toolsDedup && includeContent ? entry_tools::skimmedExcerpts(ctx.temporaryContext) : entry_tools::SkimmedExcerpts {};
+            const auto isOpened = [&](const Candidate& hit) {
+                return context_dedup::anyNameOpened(openedNotes, hit.dedupKeys) ||
+                       (config().toolsDedup && hit.kind == NoteKind::PAGE &&
+                        context_dedup::pageShown(ctx.temporaryContext, hit.name));
             };
 
             // the navigational page counts as matched the same way it counts in shown: the two numbers are the
@@ -570,9 +596,15 @@ OpenAITools::Tool tools::entryGrep(Diary& diary) {
                     out += "## [[{}]]\n(already in the context above)\n\n"_format(hit.name);
                     continue;
                 }
+                const auto passage = includeContent ? search_passage::hitPassage(hit.lines, hit.matchedTerms, hit.matchedVariants, termDf) : AString {};
+                if (entry_tools::alreadySkimmed(skimmed, hit.name, passage)) {
+                    out += "## [[{}]]\n(matching excerpt already in the context above)\n\n"_format(hit.name);
+                    continue;
+                }
                 out += "## [[{}]]\n\n"_format(hit.name);
-                out += search_passage::hitPassage(hit.lines, hit.matchedTerms, hit.matchedVariants, termDf);
-                out += "\n\n";
+                if (includeContent) {
+                    out += passage + "\n\n";
+                }
             }
 
             // the footer: one line, the same name that stands in the brackets; the closing tag on its own line,

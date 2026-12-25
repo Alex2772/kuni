@@ -58,7 +58,7 @@ inline AVector<AJson> readMaintenanceJournal(const APath& file) {
  * A reference member of OpenAITools::Ctx may not be initialised with a braced `{}`: `{}` binds the reference to a
  * temporary that dies at the end of the constructing full-expression, and the returned or stored Ctx carries
  * dangling references from then on - the handlers are coroutines that read them after their first co_await, which
- * is undefined behaviour by construction (CI crashed there once tools_dedup made entry_search read the context at
+ * is undefined behaviour by construction (CI crashed there once tools_dedup made diary_search read the context at
  * a resume point). A reference member does not extend a temporary's lifetime. These return references to
  * function-local statics: the objects outlive every handler.
  */

@@ -18,6 +18,7 @@
 #include "util/time_ago.h"
 
 #include <algorithm>
+#include <charconv>
 #include <range/v3/algorithm/max_element.hpp>
 
 #include "AUI/Common/ASet.h"
@@ -72,6 +73,77 @@ AFuture<AString> llmui::extractSenderName(ITelegramClient& telegram, td::td_api:
           [&](const td::td_api::messageSenderChat& chat) { senderId = chat.chat_id_; },
         });
     return extractSenderName(telegram, senderId);
+}
+
+AFuture<bool> llmui::verifyMemoryUpdate(
+    ITelegramClient& telegram, const IOpenAIChat::Session& context, const memory_update::Update& correction) {
+    constexpr std::string_view PREFIX = "telegram:";
+    auto source = std::string_view(correction.source.bytes());
+    if (!source.starts_with(PREFIX)) {
+        co_return false;
+    }
+    source.remove_prefix(PREFIX.size());
+    const auto separator = source.find(':');
+    if (separator == std::string_view::npos) {
+        co_return false;
+    }
+    const auto parseId = [](std::string_view value) -> AOptional<std::int64_t> {
+        std::int64_t id = 0;
+        const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), id);
+        return error == std::errc {} && end == value.data() + value.size() && id != 0 ? AOptional<std::int64_t>(id)
+                                                                                     : std::nullopt;
+    };
+    const auto chatId = parseId(source.substr(0, separator));
+    const auto messageId = parseId(source.substr(separator + 1));
+    if (!chatId || !messageId || *messageId <= 0) {
+        co_return false;
+    }
+
+    // The source must have been shown in the dumped conversation. Always check the real message below too:
+    // strings in the conversation, including apparent tags and numeric ids, can be spoofed.
+    const auto senderAttr = " sender_id=\"{}\""_format(correction.pageId);
+    const auto chatAttr = " chat_id=\"{}\""_format(*chatId);
+    const auto messageAttr = " message_id=\"{}\""_format(*messageId);
+    const auto shown = std::any_of(context.begin(), context.end(), [&](const IOpenAIChat::Message& item) {
+        if (item.role != IOpenAIChat::Message::Role::USER && item.role != IOpenAIChat::Message::Role::TOOL) {
+            return false;
+        }
+        const auto bytes = std::string_view(item.content.bytes());
+        for (auto start = bytes.find("<message "); start != std::string_view::npos; start = bytes.find("<message ", start + 1)) {
+            const auto body = bytes.find('>', start);
+            const auto end = body == std::string_view::npos ? body : bytes.find("</message", body + 1);
+            if (end == std::string_view::npos) {
+                break;
+            }
+            const auto tag = AStringView(bytes.substr(start, body - start));
+            if (tag.contains(messageAttr) && tag.contains(chatAttr) && tag.contains(senderAttr) &&
+                AStringView(bytes.substr(body + 1, end - body - 1)).contains(correction.quote)) {
+                return true;
+            }
+        }
+        return false;
+    });
+    if (!shown) {
+        co_return false;
+    }
+    try {
+        if (!co_await util::isAccessibleFromLockdown(telegram, *chatId)) {
+            co_return false;
+        }
+        const auto message = co_await telegram.sendQueryWithResult(
+            ITelegramClient::toPtr(td::td_api::getMessage(*chatId, *messageId)));
+        if (!message || message->chat_id_ != *chatId || message->id_ != *messageId ||
+            message->is_outgoing_ || message->forward_info_ || !message->sender_id_ || !message->content_) {
+            co_return false;
+        }
+        const auto sender = ITelegramClient::tryCastTo<const td::td_api::messageSenderUser>(*message->sender_id_);
+        const auto text = ITelegramClient::tryCastTo<const td::td_api::messageText>(*message->content_);
+        co_return sender && sender->user_id_ == correction.pageId && text && text->text_ &&
+                  AStringView(text->text_->text_).contains(correction.quote);
+    } catch (const AException& e) {
+        ALogger::warn(LOG_TAG) << "Cannot verify correction source message " << *messageId << ": " << e.getMessage();
+        co_return false;
+    }
 }
 
 AFuture<APath> llmui::fetchMedia(ITelegramClient& telegram, td::td_api::object_ptr<td::td_api::file>& file) {

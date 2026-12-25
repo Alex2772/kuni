@@ -5,6 +5,7 @@
 #include "Pages.h"
 
 #include "Diary.h"
+#include "util/publish_file.h"
 
 #include <algorithm>
 
@@ -48,6 +49,14 @@ AOptional<std::pair<AString, std::string_view>> headerKeyValue(AStringView line)
     }
     // the keys are ASCII (`Page:`, `ID:`, `Aliases:`): AStringView::lowercase is fine for them
     return std::pair { key.trim().lowercase(), line.substr(colon + 1).trim() };
+}
+
+AOptional<std::pair<AString, std::string_view>> pageHeader(AStringView line) {
+    line = line.trim();
+    if (line.size() >= 4 && line.startsWith("**") && line.endsWith("**")) {
+        line = line.substr(2, line.size() - 4);
+    }
+    return headerKeyValue(line);
 }
 
 /**
@@ -206,12 +215,71 @@ void Pages::save(const Page& page) const {
     }
 }
 
+void Pages::create(const Page& page) const {
+    directory().makeDirs();
+    util::publishFile(directory() / (Diary::sanitizeFileName(page.title) + ".md"), serialize(page), false);
+    if (mOnSaved) {
+        mOnSaved();
+    }
+}
+
+Pages::WriteBodyResult Pages::writeBody(const Page& current, AStringView body, bool append) const {
+    const auto path = directory() / (current.fileName + ".md");
+    if (!path.isRegularFileExists()) {
+        return WriteBodyResult::STALE;
+    }
+    const auto raw = AString::fromUtf8(AByteBuffer::fromStream(AFileInputStream(path)));
+    if (current.revision != "{:016x}"_format(EmbeddingStore::fingerprint(raw))) {
+        return WriteBodyResult::STALE;
+    }
+    const auto addition = AString(body.trim());
+    if (addition.empty()) {
+        return WriteBodyResult::UNCHANGED;
+    }
+    AString result;
+    if (append) {
+        const auto paragraphs = "\n\n" + AString(current.note.trim()) + "\n\n";
+        if (paragraphs.contains("\n\n" + addition + "\n\n")) {
+            return WriteBodyResult::UNCHANGED;
+        }
+        result = raw;
+        result += AStringView(raw).ends_with("\n\n") ? "" : raw.endsWith('\n') ? "\n" : "\n\n";
+    } else {
+        if (current.note.trim() == addition) {
+            return WriteBodyResult::UNCHANGED;
+        }
+        auto rawBody = AStringView(raw).bytes();
+        if (auto fm = util::findFrontmatter(rawBody)) {
+            rawBody = fm->body;
+        }
+        const auto first = rawBody.find_first_not_of(" \t\n\r");
+        const bool hasHeading = first != std::string_view::npos && rawBody[first] == '#';
+        auto beforeNote = rawBody.data() - raw.data();
+        if (hasHeading) {
+            const auto headingEnd = rawBody.find('\n', first);
+            beforeNote += headingEnd == std::string_view::npos ? rawBody.size() : headingEnd + 1;
+        }
+        result = AString(AStringView(raw).substr(0, beforeNote));
+        if (!result.empty() && !result.endsWith('\n')) {
+            result += '\n';
+        }
+        if (!hasHeading) {
+            result += "# {}\n"_format(current.title);
+        }
+    }
+    util::publishFile(path, result + addition + "\n");
+    if (mOnSaved) {
+        mOnSaved();
+    }
+    return WriteBodyResult::WRITTEN;
+}
+
 bool Pages::isPagePiece(AStringView piece) {
     auto lines = piece.split('\n');
     if (lines.empty()) {
         return false;
     }
-    if (auto kv = headerKeyValue(lines.first())) {
+    if (auto kv = pageHeader(lines.first())) {
         return kv->first == "page";
     }
     return false;
@@ -225,7 +293,7 @@ AOptional<Pages::Page> Pages::fromPiece(AStringView piece) {
     }
 
     // `Page: <title>` is required on the very first line
-    auto first = headerKeyValue(lines.first());
+    auto first = pageHeader(lines.first());
     if (!first || first->first != "page") {
         return std::nullopt;
     }
@@ -310,6 +378,7 @@ AString Pages::serialize(const Page& page) {
 Pages::Page Pages::parseFile(AString fileStem, AStringView text) {
     Page page;
     page.fileName = std::move(fileStem);
+    page.revision = "{:016x}"_format(EmbeddingStore::fingerprint(text));
     std::string_view body = text;
 
     if (auto fm = util::findFrontmatter(text)) {

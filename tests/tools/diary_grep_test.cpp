@@ -1,11 +1,11 @@
 //
-// Tests for the entry_grep tool: case-insensitive substring search over every note of the vault (entries, digests,
+// Tests for the diary_grep tool: case-insensitive substring search over every note of the vault (entries, digests,
 // pages), ranked by inbound links. A hit is a heading `## [[name]]` and the passage that answers the query, with
 // the words of the query in bold.
 //
 
 #include "tools/entry_common.h"
-#include "tools/entry_grep.h"
+#include "tools/diary_grep.h"
 #include <PageView.h>
 
 #include "../OpenAIMock.h"
@@ -114,12 +114,12 @@ void saveTimelineFixture(Diary& diary, const APath& diaryDir) {
 }
 }   // namespace
 
-TEST(EntryGrepTest, ToolMetadata) {
+TEST(DiaryGrepTest, ToolMetadata) {
     auto openAI = _new<OpenAIMock>();
-    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
-    auto tool = tools::entryGrep(diary);
+    Diary diary({.diaryDir = makeDiaryDir("diary_grep_diary"), .openAI = openAI});
+    auto tool = tools::diaryGrep(diary);
 
-    EXPECT_EQ(tool.name, "entry_grep");
+    EXPECT_EQ(tool.name, "diary_grep");
     EXPECT_FALSE(tool.description.empty());
     EXPECT_TRUE(tool.parameters.required.contains("pattern"));
     EXPECT_TRUE(tool.parameters.required.contains("all_of"));
@@ -141,9 +141,9 @@ TEST(EntryGrepTest, ToolMetadata) {
     EXPECT_NE(tool.parameters.properties.at("any_of").items, nullptr);
 }
 
-TEST(EntryGrepTest, CaseInsensitiveLatinAndCyrillic) {
+TEST(DiaryGrepTest, CaseInsensitiveLatinAndCyrillic) {
     auto openAI = _new<OpenAIMock>();
-    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+    Diary diary({.diaryDir = makeDiaryDir("diary_grep_diary"), .openAI = openAI});
 
     saveEntry(diary, "1000", "Мы пошли в парк. Парк был пуст.\nВечером вернулись в парк.");
     saveEntry(diary, "2000", "The park was quiet.\nA PARK sign nearby.");
@@ -152,7 +152,7 @@ TEST(EntryGrepTest, CaseInsensitiveLatinAndCyrillic) {
     // grep never consults the embedding model.
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryGrep(diary);
+    auto tool = tools::diaryGrep(diary);
     OpenAITools tools {};
 
     // Cyrillic pattern in upper case folds onto парк/Парк/парк; every occurrence in the passage is bold.
@@ -179,9 +179,9 @@ TEST(EntryGrepTest, CaseInsensitiveLatinAndCyrillic) {
 
 // Relevance over authority: a short note that is about the terms stands above a long one that mentions them once,
 // with no links at all involved.
-TEST(EntryGrepTest, ShortNoteAboutTheTermsAboveLongMention) {
+TEST(DiaryGrepTest, ShortNoteAboutTheTermsAboveLongMention) {
     auto openAI = _new<OpenAIMock>();
-    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+    Diary diary({.diaryDir = makeDiaryDir("diary_grep_diary"), .openAI = openAI});
 
     saveEntry(diary, "1000", "Парк рядом.");
     saveEntry(diary, "1100", AString("Дорога вела мимо домов и магазинов, мимо чужих окон, и где-то в конце ") +
@@ -190,7 +190,7 @@ TEST(EntryGrepTest, ShortNoteAboutTheTermsAboveLongMention) {
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryGrep(diary);
+    auto tool = tools::diaryGrep(diary);
     OpenAITools tools {};
 
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"pattern", "парк"} })));
@@ -202,9 +202,9 @@ TEST(EntryGrepTest, ShortNoteAboutTheTermsAboveLongMention) {
 }
 
 // A query word in the note's own name lifts the hit.
-TEST(EntryGrepTest, TermInNameLiftsTheHit) {
+TEST(DiaryGrepTest, TermInNameLiftsTheHit) {
     auto openAI = _new<OpenAIMock>();
-    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+    Diary diary({.diaryDir = makeDiaryDir("diary_grep_diary"), .openAI = openAI});
 
     saveEntry(diary, "Парк у дома", "Текст про парк вчера.");
     saveEntry(diary, "1100", "Текст про парк завтра.");
@@ -212,7 +212,7 @@ TEST(EntryGrepTest, TermInNameLiftsTheHit) {
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryGrep(diary);
+    auto tool = tools::diaryGrep(diary);
     OpenAITools tools {};
 
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"pattern", "парк"} })));
@@ -223,9 +223,9 @@ TEST(EntryGrepTest, TermInNameLiftsTheHit) {
 }
 
 // The words standing together on one line lift the hit above a note where they stand apart.
-TEST(EntryGrepTest, TermsOnOneLineAboveApart) {
+TEST(DiaryGrepTest, TermsOnOneLineAboveApart) {
     auto openAI = _new<OpenAIMock>();
-    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+    Diary diary({.diaryDir = makeDiaryDir("diary_grep_diary"), .openAI = openAI});
 
     saveEntry(diary, "1000", "Парк и Белка встретились.");
     saveEntry(diary, "1100", "Парк шумел.\nБелка пришла.");
@@ -233,7 +233,7 @@ TEST(EntryGrepTest, TermsOnOneLineAboveApart) {
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryGrep(diary);
+    auto tool = tools::diaryGrep(diary);
     OpenAITools tools {};
 
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
@@ -256,14 +256,14 @@ TEST(EntryGrepTest, TermsOnOneLineAboveApart) {
 
 // The cap at 0 (the default) counts every mentioning line: of two notes equal in length, occurrences, links
 // and name hits, the one that spreads the term over more lines outranks the one that packs it into fewer.
-TEST(EntryGrepTest, CoLinesBonusCountsEveryLineAtCapZero) {
+TEST(DiaryGrepTest, CoLinesBonusCountsEveryLineAtCapZero) {
     auto openAI = _new<OpenAIMock>();
-    Diary diary({ .diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI });
+    Diary diary({ .diaryDir = makeDiaryDir("diary_grep_diary"), .openAI = openAI });
     saveColinesFixture(diary);
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryGrep(diary);
+    auto tool = tools::diaryGrep(diary);
     OpenAITools tools {};
 
     ColinesCapGuard cap(0);
@@ -276,14 +276,14 @@ TEST(EntryGrepTest, CoLinesBonusCountsEveryLineAtCapZero) {
 }
 
 // A negative cap is treated as zero: every line counts, the order is today's.
-TEST(EntryGrepTest, NegativeCapIsTreatedAsZero) {
+TEST(DiaryGrepTest, NegativeCapIsTreatedAsZero) {
     auto openAI = _new<OpenAIMock>();
-    Diary diary({ .diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI });
+    Diary diary({ .diaryDir = makeDiaryDir("diary_grep_diary"), .openAI = openAI });
     saveColinesFixture(diary);
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryGrep(diary);
+    auto tool = tools::diaryGrep(diary);
     OpenAITools tools {};
 
     ColinesCapGuard cap(-3);
@@ -297,14 +297,14 @@ TEST(EntryGrepTest, NegativeCapIsTreatedAsZero) {
 // With the cap at 2 both notes saturate on the same bonus and their BM25 parts are equal (same length, same
 // occurrence count), so the scores tie and the order falls to the tie-breaks: links are equal, the larger
 // name (the newer note) goes first.
-TEST(EntryGrepTest, CoLinesBonusSaturatesAtCap) {
+TEST(DiaryGrepTest, CoLinesBonusSaturatesAtCap) {
     auto openAI = _new<OpenAIMock>();
-    Diary diary({ .diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI });
+    Diary diary({ .diaryDir = makeDiaryDir("diary_grep_diary"), .openAI = openAI });
     saveColinesFixture(diary);
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryGrep(diary);
+    auto tool = tools::diaryGrep(diary);
     OpenAITools tools {};
 
     ColinesCapGuard cap(2);
@@ -317,9 +317,9 @@ TEST(EntryGrepTest, CoLinesBonusSaturatesAtCap) {
 }
 
 // Authority helps only inside equal relevance: a note with far more links but plainly lower relevance stays below.
-TEST(EntryGrepTest, MoreLinksButLowerRelevanceStaysBelow) {
+TEST(DiaryGrepTest, MoreLinksButLowerRelevanceStaysBelow) {
     auto openAI = _new<OpenAIMock>();
-    auto diaryDir = makeDiaryDir("entry_grep_diary");
+    auto diaryDir = makeDiaryDir("diary_grep_diary");
     Diary diary({.diaryDir = diaryDir, .openAI = openAI});
 
     saveEntry(diary, "1000", "Белка в парке. Белка спит.");
@@ -330,7 +330,7 @@ TEST(EntryGrepTest, MoreLinksButLowerRelevanceStaysBelow) {
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryGrep(diary);
+    auto tool = tools::diaryGrep(diary);
     OpenAITools tools {};
 
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
@@ -346,9 +346,9 @@ TEST(EntryGrepTest, MoreLinksButLowerRelevanceStaysBelow) {
 }
 
 // Among equal relevance the inbound links decide.
-TEST(EntryGrepTest, LinksBreakATie) {
+TEST(DiaryGrepTest, LinksBreakATie) {
     auto openAI = _new<OpenAIMock>();
-    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+    Diary diary({.diaryDir = makeDiaryDir("diary_grep_diary"), .openAI = openAI});
 
     saveEntry(diary, "1000", "Парк рядом.");
     saveEntry(diary, "2000", "Парк рядом.");
@@ -356,7 +356,7 @@ TEST(EntryGrepTest, LinksBreakATie) {
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryGrep(diary);
+    auto tool = tools::diaryGrep(diary);
     OpenAITools tools {};
 
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"pattern", "парк"} })));
@@ -366,15 +366,15 @@ TEST(EntryGrepTest, LinksBreakATie) {
     EXPECT_LT(result.find("## [[1000]]"), result.find("## [[2000]]")) << "result = " << result;
 }
 
-TEST(EntryGrepTest, FoldsYo) {
+TEST(DiaryGrepTest, FoldsYo) {
     auto openAI = _new<OpenAIMock>();
-    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+    Diary diary({.diaryDir = makeDiaryDir("diary_grep_diary"), .openAI = openAI});
 
     saveEntry(diary, "4000", "Три ёлки у подъезда.");
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryGrep(diary);
+    auto tool = tools::diaryGrep(diary);
     OpenAITools tools {};
 
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"pattern", "ЁЛКИ"} })));
@@ -384,9 +384,9 @@ TEST(EntryGrepTest, FoldsYo) {
     EXPECT_TRUE(result.contains("Три **ёлки** у подъезда.")) << "result = " << result;
 }
 
-TEST(EntryGrepTest, ClampsMaxResults) {
+TEST(DiaryGrepTest, ClampsMaxResults) {
     auto openAI = _new<OpenAIMock>();
-    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+    Diary diary({.diaryDir = makeDiaryDir("diary_grep_diary"), .openAI = openAI});
 
     saveEntry(diary, "1000", "Мы пошли в парк. Парк был пуст.");
     saveEntry(diary, "2000", "The park was quiet.");
@@ -394,7 +394,7 @@ TEST(EntryGrepTest, ClampsMaxResults) {
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryGrep(diary);
+    auto tool = tools::diaryGrep(diary);
     OpenAITools tools {};
 
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
@@ -409,15 +409,15 @@ TEST(EntryGrepTest, ClampsMaxResults) {
 }
 
 // A long line is cut to a window around the term, ending in "…", the term in bold.
-TEST(EntryGrepTest, LongLineCutAroundTheTerm) {
+TEST(DiaryGrepTest, LongLineCutAroundTheTerm) {
     auto openAI = _new<OpenAIMock>();
-    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+    Diary diary({.diaryDir = makeDiaryDir("diary_grep_diary"), .openAI = openAI});
 
     saveEntry(diary, "5000", AString(300, 'a') + " needle " + AString(300, 'b'));
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryGrep(diary);
+    auto tool = tools::diaryGrep(diary);
     OpenAITools tools {};
 
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"pattern", "needle"} })));
@@ -429,15 +429,15 @@ TEST(EntryGrepTest, LongLineCutAroundTheTerm) {
     EXPECT_FALSE(result.contains(AString(300, 'a'))) << "result = " << result;
 }
 
-TEST(EntryGrepTest, RejectsShortPattern) {
+TEST(DiaryGrepTest, RejectsShortPattern) {
     auto openAI = _new<OpenAIMock>();
-    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+    Diary diary({.diaryDir = makeDiaryDir("diary_grep_diary"), .openAI = openAI});
 
     saveEntry(diary, "1000", "Мы пошли в парк.");
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryGrep(diary);
+    auto tool = tools::diaryGrep(diary);
     OpenAITools tools {};
 
     // neither pattern nor all_of / any_of given.
@@ -450,9 +450,9 @@ TEST(EntryGrepTest, RejectsShortPattern) {
     }
 }
 
-TEST(EntryGrepTest, AllOfRequiresEveryTerm) {
+TEST(DiaryGrepTest, AllOfRequiresEveryTerm) {
     auto openAI = _new<OpenAIMock>();
-    auto diaryDir = makeDiaryDir("entry_grep_diary");
+    auto diaryDir = makeDiaryDir("diary_grep_diary");
     Diary diary({.diaryDir = diaryDir, .openAI = openAI});
 
     saveEntry(diary, "1000", "Белка кормит хорька в парке.");
@@ -463,7 +463,7 @@ TEST(EntryGrepTest, AllOfRequiresEveryTerm) {
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryGrep(diary);
+    auto tool = tools::diaryGrep(diary);
     OpenAITools tools {};
 
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
@@ -485,9 +485,9 @@ TEST(EntryGrepTest, AllOfRequiresEveryTerm) {
 
 // One search over every kind of note: an entry, a digest and a page are found alike; each hit is a heading with
 // the name the open tool takes and nothing else, plus the passage; the footer names the tool per name shape.
-TEST(EntryGrepTest, FindsEntriesDigestsAndPages) {
+TEST(DiaryGrepTest, FindsEntriesDigestsAndPages) {
     auto openAI = _new<OpenAIMock>();
-    auto diaryDir = makeDiaryDir("entry_grep_diary");
+    auto diaryDir = makeDiaryDir("diary_grep_diary");
     Diary diary({.diaryDir = diaryDir, .openAI = openAI});
 
     saveEntry(diary, "1000", "Белка утром вышла в парк.");
@@ -496,7 +496,7 @@ TEST(EntryGrepTest, FindsEntriesDigestsAndPages) {
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryGrep(diary);
+    auto tool = tools::diaryGrep(diary);
     OpenAITools tools {};
 
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"pattern", "белка"} })));
@@ -520,9 +520,9 @@ TEST(EntryGrepTest, FindsEntriesDigestsAndPages) {
     EXPECT_TRUE(result.contains("open the name in [[]] with #diary_read\n</diary_grep>")) << "result = " << result;
 }
 
-TEST(EntryGrepTest, PageWithMoreInboundLinksRanksAbove) {
+TEST(DiaryGrepTest, PageWithMoreInboundLinksRanksAbove) {
     auto openAI = _new<OpenAIMock>();
-    auto diaryDir = makeDiaryDir("entry_grep_diary");
+    auto diaryDir = makeDiaryDir("diary_grep_diary");
     Diary diary({.diaryDir = diaryDir, .openAI = openAI});
 
     diary.pages().save(Pages::Page { .title = "Белка", .note = "Белка в парке." });
@@ -533,7 +533,7 @@ TEST(EntryGrepTest, PageWithMoreInboundLinksRanksAbove) {
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryGrep(diary);
+    auto tool = tools::diaryGrep(diary);
     OpenAITools tools {};
 
     // only the pages mention the park; the linking entries are not hits themselves
@@ -550,9 +550,9 @@ TEST(EntryGrepTest, PageWithMoreInboundLinksRanksAbove) {
 // Relevance beats authority: the entry that carries the term twice stands above the digest that cites it, even
 // though the digest holds the extra links of its sources. (Was DigestRanksAboveTheEntryItCites: links alone no
 // longer order the hits.)
-TEST(EntryGrepTest, RelevanceBeatsLinks) {
+TEST(DiaryGrepTest, RelevanceBeatsLinks) {
     auto openAI = _new<OpenAIMock>();
-    auto diaryDir = makeDiaryDir("entry_grep_diary");
+    auto diaryDir = makeDiaryDir("diary_grep_diary");
     Diary diary({.diaryDir = diaryDir, .openAI = openAI});
 
     saveEntry(diary, "1700000001", "Белка кормит хорька. Белка спит в парке.");
@@ -563,7 +563,7 @@ TEST(EntryGrepTest, RelevanceBeatsLinks) {
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryGrep(diary);
+    auto tool = tools::diaryGrep(diary);
     OpenAITools tools {};
 
     const AJson args = AJson::Object { {"pattern", "белка"} };
@@ -578,9 +578,9 @@ TEST(EntryGrepTest, RelevanceBeatsLinks) {
     EXPECT_FALSE(result.contains("1700000002")) << "result = " << result;
 }
 
-TEST(EntryGrepTest, DigestWithMoreSourcesRanksAbove) {
+TEST(DiaryGrepTest, DigestWithMoreSourcesRanksAbove) {
     auto openAI = _new<OpenAIMock>();
-    auto diaryDir = makeDiaryDir("entry_grep_diary");
+    auto diaryDir = makeDiaryDir("diary_grep_diary");
     Diary diary({.diaryDir = diaryDir, .openAI = openAI});
 
     for (const auto* id : { "1700000001", "1700000002", "1700000003", "1700000004" }) {
@@ -594,7 +594,7 @@ TEST(EntryGrepTest, DigestWithMoreSourcesRanksAbove) {
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryGrep(diary);
+    auto tool = tools::diaryGrep(diary);
     OpenAITools tools {};
 
     const AJson args = AJson::Object { {"pattern", "белка"} };
@@ -608,11 +608,11 @@ TEST(EntryGrepTest, DigestWithMoreSourcesRanksAbove) {
     EXPECT_TRUE(result.contains("notes_matched=\"2\"")) << "result = " << result;
 }
 
-TEST(EntryGrepTest, AnyOfRanksByMatchedTerms) {
+TEST(DiaryGrepTest, AnyOfRanksByMatchedTerms) {
     // any_of: a note matches when it contains at least one term; a note that matched more of them (and so carries
     // a higher relevance) stands above one that matched fewer; only the terms the note carries are bolded.
     auto openAI = _new<OpenAIMock>();
-    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+    Diary diary({.diaryDir = makeDiaryDir("diary_grep_diary"), .openAI = openAI});
 
     saveEntry(diary, "1000", "Были в парке и в gym на следующей улице.");
     saveEntry(diary, "2000", "Были в Парке.");
@@ -620,7 +620,7 @@ TEST(EntryGrepTest, AnyOfRanksByMatchedTerms) {
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryGrep(diary);
+    auto tool = tools::diaryGrep(diary);
     OpenAITools tools {};
 
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
@@ -638,16 +638,16 @@ TEST(EntryGrepTest, AnyOfRanksByMatchedTerms) {
     EXPECT_LT(result.find("## [[1000]]"), result.find("## [[2000]]")) << "result = " << result;
 }
 
-TEST(EntryGrepTest, AnyOfTieBreaksNewestFirst) {
+TEST(DiaryGrepTest, AnyOfTieBreaksNewestFirst) {
     auto openAI = _new<OpenAIMock>();
-    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+    Diary diary({.diaryDir = makeDiaryDir("diary_grep_diary"), .openAI = openAI});
 
     saveEntry(diary, "1000", "Про реку вечером.");
     saveEntry(diary, "2000", "Про реку утром.");
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryGrep(diary);
+    auto tool = tools::diaryGrep(diary);
     OpenAITools tools {};
 
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
@@ -661,9 +661,9 @@ TEST(EntryGrepTest, AnyOfTieBreaksNewestFirst) {
     EXPECT_LT(result.find("## [[2000]]"), result.find("## [[1000]]")) << "result = " << result;
 }
 
-TEST(EntryGrepTest, AnyOfCombinedWithPattern) {
+TEST(DiaryGrepTest, AnyOfCombinedWithPattern) {
     auto openAI = _new<OpenAIMock>();
-    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+    Diary diary({.diaryDir = makeDiaryDir("diary_grep_diary"), .openAI = openAI});
 
     saveEntry(diary, "1000", "Были в парке у реки.");
     saveEntry(diary, "2000", "Были в парке.");
@@ -671,7 +671,7 @@ TEST(EntryGrepTest, AnyOfCombinedWithPattern) {
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryGrep(diary);
+    auto tool = tools::diaryGrep(diary);
     OpenAITools tools {};
 
     // pattern must match as well, so only entry 1000 passes.
@@ -687,15 +687,15 @@ TEST(EntryGrepTest, AnyOfCombinedWithPattern) {
     EXPECT_FALSE(result.contains("id=3000")) << "result = " << result;
 }
 
-TEST(EntryGrepTest, EmptyAnyOfFallsBackToSinglePattern) {
+TEST(DiaryGrepTest, EmptyAnyOfFallsBackToSinglePattern) {
     auto openAI = _new<OpenAIMock>();
-    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+    Diary diary({.diaryDir = makeDiaryDir("diary_grep_diary"), .openAI = openAI});
 
     saveEntry(diary, "1000", "Мы пошли в парк. Парк был пуст.\nВечером вернулись в парк.");
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryGrep(diary);
+    auto tool = tools::diaryGrep(diary);
     OpenAITools tools {};
 
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
@@ -711,15 +711,15 @@ TEST(EntryGrepTest, EmptyAnyOfFallsBackToSinglePattern) {
     EXPECT_TRUE(result.contains("Мы пошли в **парк**. **Парк** был пуст.")) << "result = " << result;
 }
 
-TEST(EntryGrepTest, RejectsShortAnyOfTerm) {
+TEST(DiaryGrepTest, RejectsShortAnyOfTerm) {
     auto openAI = _new<OpenAIMock>();
-    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+    Diary diary({.diaryDir = makeDiaryDir("diary_grep_diary"), .openAI = openAI});
 
     saveEntry(diary, "1000", "Мы пошли в парк.");
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryGrep(diary);
+    auto tool = tools::diaryGrep(diary);
     OpenAITools tools {};
 
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
@@ -730,15 +730,15 @@ TEST(EntryGrepTest, RejectsShortAnyOfTerm) {
     EXPECT_TRUE(result.contains("too short")) << "result = " << result;
 }
 
-TEST(EntryGrepTest, RejectsShortAllOfTerm) {
+TEST(DiaryGrepTest, RejectsShortAllOfTerm) {
     auto openAI = _new<OpenAIMock>();
-    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+    Diary diary({.diaryDir = makeDiaryDir("diary_grep_diary"), .openAI = openAI});
 
     saveEntry(diary, "1000", "Мы пошли в парк.");
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryGrep(diary);
+    auto tool = tools::diaryGrep(diary);
     OpenAITools tools {};
 
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
@@ -754,9 +754,9 @@ TEST(EntryGrepTest, RejectsShortAllOfTerm) {
 // and starts after the line's beginning, hiding the common term's start.
 // Two terms of one query stand far apart on the same line: the passage shows a window around each of them, the
 // fragments joined with ` … ` - a window anchored on the rarer term alone would hide the other one.
-TEST(EntryGrepTest, LongLineTwoTermsFarApartPrintedBoth) {
+TEST(DiaryGrepTest, LongLineTwoTermsFarApartPrintedBoth) {
     auto openAI = _new<OpenAIMock>();
-    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+    Diary diary({.diaryDir = makeDiaryDir("diary_grep_diary"), .openAI = openAI});
 
     AString filler;
     for (int i = 0; i < 62; ++i) {
@@ -767,7 +767,7 @@ TEST(EntryGrepTest, LongLineTwoTermsFarApartPrintedBoth) {
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryGrep(diary);
+    auto tool = tools::diaryGrep(diary);
     OpenAITools tools {};
 
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
@@ -784,9 +784,9 @@ TEST(EntryGrepTest, LongLineTwoTermsFarApartPrintedBoth) {
 
 // A line with more matched terms than the fragment budget allows: at most three fragments, the rarest first -
 // the fourth term stays out of the passage.
-TEST(EntryGrepTest, FragmentBudgetCapsAtThreePerLine) {
+TEST(DiaryGrepTest, FragmentBudgetCapsAtThreePerLine) {
     auto openAI = _new<OpenAIMock>();
-    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+    Diary diary({.diaryDir = makeDiaryDir("diary_grep_diary"), .openAI = openAI});
 
     AString filler;
     for (int i = 0; i < 62; ++i) {
@@ -798,7 +798,7 @@ TEST(EntryGrepTest, FragmentBudgetCapsAtThreePerLine) {
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryGrep(diary);
+    auto tool = tools::diaryGrep(diary);
     OpenAITools tools {};
 
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
@@ -822,15 +822,15 @@ TEST(EntryGrepTest, FragmentBudgetCapsAtThreePerLine) {
 
 // A query word is usually a stem: an alphabetic term that begins a longer word is bolded as a prefix, the way
 // a search engine highlights the matched part of a word form.
-TEST(EntryGrepTest, AlphabeticTermBoldedAsAPrefixOfALongerWord) {
+TEST(DiaryGrepTest, AlphabeticTermBoldedAsAPrefixOfALongerWord) {
     auto openAI = _new<OpenAIMock>();
-    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+    Diary diary({.diaryDir = makeDiaryDir("diary_grep_diary"), .openAI = openAI});
 
     saveEntry(diary, "1000", "Клуб любителей хоббиманов. У каждого хобби есть своя полка.");
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryGrep(diary);
+    auto tool = tools::diaryGrep(diary);
     OpenAITools tools {};
 
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
@@ -845,15 +845,15 @@ TEST(EntryGrepTest, AlphabeticTermBoldedAsAPrefixOfALongerWord) {
 
 // A match that begins inside a word (a suffix or an infix) is never bolded, whatever the term consists of; the
 // note is still a hit and the word stays visible. The alphabetic prefix next to it gets its emphasis.
-TEST(EntryGrepTest, SuffixMatchIsAHitButNeverBolded) {
+TEST(DiaryGrepTest, SuffixMatchIsAHitButNeverBolded) {
     auto openAI = _new<OpenAIMock>();
-    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+    Diary diary({.diaryDir = makeDiaryDir("diary_grep_diary"), .openAI = openAI});
 
     saveEntry(diary, "1000", "Парковка охраняется. Белка живёт тут.");
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryGrep(diary);
+    auto tool = tools::diaryGrep(diary);
     OpenAITools tools {};
 
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
@@ -871,15 +871,15 @@ TEST(EntryGrepTest, SuffixMatchIsAHitButNeverBolded) {
 
 // A line that is bold as a whole in the source already starts and ends with `**`: bolding inside would nest the
 // emphasis, so the passage is printed as is.
-TEST(EntryGrepTest, WholeLineBoldPassageIsNotBoldedAgain) {
+TEST(DiaryGrepTest, WholeLineBoldPassageIsNotBoldedAgain) {
     auto openAI = _new<OpenAIMock>();
-    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+    Diary diary({.diaryDir = makeDiaryDir("diary_grep_diary"), .openAI = openAI});
 
     saveEntry(diary, "1000", "**Мефодий — ответы [[Лиса]], Прохор**");
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryGrep(diary);
+    auto tool = tools::diaryGrep(diary);
     OpenAITools tools {};
 
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
@@ -894,15 +894,15 @@ TEST(EntryGrepTest, WholeLineBoldPassageIsNotBoldedAgain) {
 }
 
 // The terms stand on different lines: both lines are printed, one under another, the line with more terms first.
-TEST(EntryGrepTest, TwoLinesApartPrintedBoth) {
+TEST(DiaryGrepTest, TwoLinesApartPrintedBoth) {
     auto openAI = _new<OpenAIMock>();
-    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+    Diary diary({.diaryDir = makeDiaryDir("diary_grep_diary"), .openAI = openAI});
 
     saveEntry(diary, "1000", "Парк и хорёк у дома.\nБелка на скамейке.");
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryGrep(diary);
+    auto tool = tools::diaryGrep(diary);
     OpenAITools tools {};
 
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
@@ -915,16 +915,16 @@ TEST(EntryGrepTest, TwoLinesApartPrintedBoth) {
 }
 
 // The terms need three lines: three lines are printed, no more, rarest uncovered term first after the head line.
-TEST(EntryGrepTest, ThreeLinesCoverThreeTerms) {
+TEST(DiaryGrepTest, ThreeLinesCoverThreeTerms) {
     auto openAI = _new<OpenAIMock>();
-    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+    Diary diary({.diaryDir = makeDiaryDir("diary_grep_diary"), .openAI = openAI});
 
     saveEntry(diary, "1000", "Парк у дома.\nБелка на скамейке.\nХорёк у подъезда.");
     saveEntry(diary, "1100", "Хорёк спит.");
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryGrep(diary);
+    auto tool = tools::diaryGrep(diary);
     OpenAITools tools {};
 
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
@@ -938,9 +938,9 @@ TEST(EntryGrepTest, ThreeLinesCoverThreeTerms) {
 }
 
 // A line whose only matched term is the common one is windowed on that term, never on the line's beginning.
-TEST(EntryGrepTest, CommonTermOnlyLineWindowedOnIt) {
+TEST(DiaryGrepTest, CommonTermOnlyLineWindowedOnIt) {
     auto openAI = _new<OpenAIMock>();
-    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+    Diary diary({.diaryDir = makeDiaryDir("diary_grep_diary"), .openAI = openAI});
 
     AString filler;
     for (int i = 0; i < 40; ++i) {
@@ -951,7 +951,7 @@ TEST(EntryGrepTest, CommonTermOnlyLineWindowedOnIt) {
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryGrep(diary);
+    auto tool = tools::diaryGrep(diary);
     OpenAITools tools {};
 
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
@@ -967,9 +967,9 @@ TEST(EntryGrepTest, CommonTermOnlyLineWindowedOnIt) {
 }
 
 // A term near the line's end: the window shifts back to keep it, and there is nothing to cut after it.
-TEST(EntryGrepTest, TermNearLineEndKept) {
+TEST(DiaryGrepTest, TermNearLineEndKept) {
     auto openAI = _new<OpenAIMock>();
-    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+    Diary diary({.diaryDir = makeDiaryDir("diary_grep_diary"), .openAI = openAI});
 
     AString filler;
     for (int i = 0; i < 90; ++i) {
@@ -979,7 +979,7 @@ TEST(EntryGrepTest, TermNearLineEndKept) {
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryGrep(diary);
+    auto tool = tools::diaryGrep(diary);
     OpenAITools tools {};
 
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
@@ -994,15 +994,15 @@ TEST(EntryGrepTest, TermNearLineEndKept) {
 }
 
 // A short line is printed whole, without ellipsis.
-TEST(EntryGrepTest, ShortLinePrintedWhole) {
+TEST(DiaryGrepTest, ShortLinePrintedWhole) {
     auto openAI = _new<OpenAIMock>();
-    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+    Diary diary({.diaryDir = makeDiaryDir("diary_grep_diary"), .openAI = openAI});
 
     saveEntry(diary, "1000", "Парк рядом.");
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryGrep(diary);
+    auto tool = tools::diaryGrep(diary);
     OpenAITools tools {};
 
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"pattern", "парк"} })));
@@ -1011,15 +1011,15 @@ TEST(EntryGrepTest, ShortLinePrintedWhole) {
     EXPECT_FALSE(result.contains("…")) << "result = " << result;
 }
 
-TEST(EntryGrepTest, EmptyResultMessage) {
+TEST(DiaryGrepTest, EmptyResultMessage) {
     auto openAI = _new<OpenAIMock>();
-    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+    Diary diary({.diaryDir = makeDiaryDir("diary_grep_diary"), .openAI = openAI});
 
     saveEntry(diary, "1000", "Мы пошли в парк.");
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryGrep(diary);
+    auto tool = tools::diaryGrep(diary);
     OpenAITools tools {};
 
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"pattern", "музей"} })));
@@ -1033,9 +1033,9 @@ TEST(EntryGrepTest, EmptyResultMessage) {
 // case-insensitive) is the first hit even when its text matches nothing. Two words never fire.
 // =====================================================================
 
-TEST(EntryGrepTest, NavigationalPageFirstByTitle) {
+TEST(DiaryGrepTest, NavigationalPageFirstByTitle) {
     auto openAI = _new<OpenAIMock>();
-    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+    Diary diary({.diaryDir = makeDiaryDir("diary_grep_diary"), .openAI = openAI});
 
     AString filler;
     for (int i = 0; i < 40; ++i) {
@@ -1046,7 +1046,7 @@ TEST(EntryGrepTest, NavigationalPageFirstByTitle) {
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryGrep(diary);
+    auto tool = tools::diaryGrep(diary);
     OpenAITools tools {};
 
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
@@ -1063,9 +1063,9 @@ TEST(EntryGrepTest, NavigationalPageFirstByTitle) {
     EXPECT_TRUE(result.contains("notes_matched=\"2\"")) << "result = " << result;
 }
 
-TEST(EntryGrepTest, NavigationalPageFirstByAliasAndCompact) {
+TEST(DiaryGrepTest, NavigationalPageFirstByAliasAndCompact) {
     auto openAI = _new<OpenAIMock>();
-    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+    Diary diary({.diaryDir = makeDiaryDir("diary_grep_diary"), .openAI = openAI});
 
     diary.pages().save(Pages::Page { .title = "Лиса Хитрюга",
                                      .aliases = AStringVector { "FoxRunner" },
@@ -1075,7 +1075,7 @@ TEST(EntryGrepTest, NavigationalPageFirstByAliasAndCompact) {
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryGrep(diary);
+    auto tool = tools::diaryGrep(diary);
     OpenAITools tools {};
 
     // by alias: the page's text carries no foxrunner, the entry does - the page still comes first
@@ -1103,9 +1103,9 @@ TEST(EntryGrepTest, NavigationalPageFirstByAliasAndCompact) {
     EXPECT_FALSE(compact.contains("## [[1000]]")) << "result = " << compact;
 }
 
-TEST(EntryGrepTest, NavigationalDoesNotFireForTwoTerms) {
+TEST(DiaryGrepTest, NavigationalDoesNotFireForTwoTerms) {
     auto openAI = _new<OpenAIMock>();
-    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+    Diary diary({.diaryDir = makeDiaryDir("diary_grep_diary"), .openAI = openAI});
 
     AString filler;
     for (int i = 0; i < 40; ++i) {
@@ -1118,7 +1118,7 @@ TEST(EntryGrepTest, NavigationalDoesNotFireForTwoTerms) {
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryGrep(diary);
+    auto tool = tools::diaryGrep(diary);
     OpenAITools tools {};
 
     for (const auto& mode : AJson::Array {
@@ -1135,15 +1135,15 @@ TEST(EntryGrepTest, NavigationalDoesNotFireForTwoTerms) {
     }
 }
 
-TEST(EntryGrepTest, NavigationalPatternLiteralVsRegex) {
+TEST(DiaryGrepTest, NavigationalPatternLiteralVsRegex) {
     auto openAI = _new<OpenAIMock>();
-    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+    Diary diary({.diaryDir = makeDiaryDir("diary_grep_diary"), .openAI = openAI});
 
     diary.pages().save(Pages::Page { .title = "Белка", .note = "Соседка сверху." });
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryGrep(diary);
+    auto tool = tools::diaryGrep(diary);
     OpenAITools tools {};
 
     // a literal single-term pattern fires: the page is a candidate through its own title
@@ -1161,9 +1161,9 @@ TEST(EntryGrepTest, NavigationalPatternLiteralVsRegex) {
 // The navigational hit's passage is the page's first line, byte for byte. The line is longer than the small-string
 // limit on purpose: a view into the split's temporary vector would surface as foreign bytes at the start of the
 // passage (the freed buffer's heap bookkeeping) instead of the text.
-TEST(EntryGrepTest, NavigationalPassageIsExactFirstLine) {
+TEST(DiaryGrepTest, NavigationalPassageIsExactFirstLine) {
     auto openAI = _new<OpenAIMock>();
-    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+    Diary diary({.diaryDir = makeDiaryDir("diary_grep_diary"), .openAI = openAI});
 
     const AString firstLine = "Лиса улыбнулась, достала блокнот и спросила, где живёт Белка.";
     diary.pages().save(Pages::Page { .title = "Лиса",
@@ -1172,7 +1172,7 @@ TEST(EntryGrepTest, NavigationalPassageIsExactFirstLine) {
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryGrep(diary);
+    auto tool = tools::diaryGrep(diary);
     OpenAITools tools {};
 
     // the alias names the page while its text carries none of the terms: the navigational branch shows the first
@@ -1190,9 +1190,9 @@ TEST(EntryGrepTest, NavigationalPassageIsExactFirstLine) {
 
 // D1: a run of separators in a term (a space, -, _, .) matches a space, a hyphen, an underscore, a dot or
 // nothing in the note: the way the question spells a name is not the way the notes spell it.
-TEST(EntryGrepTest, SeparatorRunInTermMatchesAnySeparator) {
+TEST(DiaryGrepTest, SeparatorRunInTermMatchesAnySeparator) {
     auto openAI = _new<OpenAIMock>();
-    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+    Diary diary({.diaryDir = makeDiaryDir("diary_grep_diary"), .openAI = openAI});
 
     saveEntry(diary, "1000", "Встреча с Лиса Хитрюга состоялась.");
     saveEntry(diary, "1100", "Чат лиса_хитрюга шумел.");
@@ -1202,7 +1202,7 @@ TEST(EntryGrepTest, SeparatorRunInTermMatchesAnySeparator) {
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryGrep(diary);
+    auto tool = tools::diaryGrep(diary);
     OpenAITools tools {};
 
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
@@ -1223,9 +1223,9 @@ TEST(EntryGrepTest, SeparatorRunInTermMatchesAnySeparator) {
 
 // The expansion is bounded: of a term's separator runs only the first two are flexible, the rest stay as
 // written - a three-run term does not turn into every possible spelling.
-TEST(EntryGrepTest, SeparatorExpansionCappedAtTwoRuns) {
+TEST(DiaryGrepTest, SeparatorExpansionCappedAtTwoRuns) {
     auto openAI = _new<OpenAIMock>();
-    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+    Diary diary({.diaryDir = makeDiaryDir("diary_grep_diary"), .openAI = openAI});
 
     saveEntry(diary, "1000", "Смена 2026 07 08-09 прошла.");
     saveEntry(diary, "1100", "Смена 2026-07-08-09 прошла.");
@@ -1233,7 +1233,7 @@ TEST(EntryGrepTest, SeparatorExpansionCappedAtTwoRuns) {
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryGrep(diary);
+    auto tool = tools::diaryGrep(diary);
     OpenAITools tools {};
 
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
@@ -1250,9 +1250,9 @@ TEST(EntryGrepTest, SeparatorExpansionCappedAtTwoRuns) {
 
 // D2: among the lines that carry the terms a content line wins over the title line - the note's own name (a
 // digest's `# title` line included) hides the line that states the fact.
-TEST(EntryGrepTest, ContentLineWinsOverTitleLine) {
+TEST(DiaryGrepTest, ContentLineWinsOverTitleLine) {
     auto openAI = _new<OpenAIMock>();
-    auto diaryDir = makeDiaryDir("entry_grep_diary");
+    auto diaryDir = makeDiaryDir("diary_grep_diary");
     Diary diary({.diaryDir = diaryDir, .openAI = openAI});
 
     saveEntry(diary, "2026-04-24 00-56-47 Мефодий и Прохор",
@@ -1261,7 +1261,7 @@ TEST(EntryGrepTest, ContentLineWinsOverTitleLine) {
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryGrep(diary);
+    auto tool = tools::diaryGrep(diary);
     OpenAITools tools {};
 
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
@@ -1280,9 +1280,9 @@ TEST(EntryGrepTest, ContentLineWinsOverTitleLine) {
 }
 
 // D3: the navigational page that is not a candidate shows its first line that is not the bare title.
-TEST(EntryGrepTest, NavigationalPageShowsItsFirstContentLine) {
+TEST(DiaryGrepTest, NavigationalPageShowsItsFirstContentLine) {
     auto openAI = _new<OpenAIMock>();
-    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+    Diary diary({.diaryDir = makeDiaryDir("diary_grep_diary"), .openAI = openAI});
 
     diary.pages().save(Pages::Page { .title = "Лара Ильина",
                                      .aliases = AStringVector { "Лисичка" },
@@ -1290,7 +1290,7 @@ TEST(EntryGrepTest, NavigationalPageShowsItsFirstContentLine) {
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryGrep(diary);
+    auto tool = tools::diaryGrep(diary);
     OpenAITools tools {};
 
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
@@ -1306,9 +1306,9 @@ TEST(EntryGrepTest, NavigationalPageShowsItsFirstContentLine) {
 
 // D4: the compact form of a name strips every character that is not a letter or a digit, so a handle typed
 // without the @ names its page; two pages that collide resolve by the vault's order, as any duplicate.
-TEST(EntryGrepTest, AliasWithLeadingAtNavigatesWithoutTheAt) {
+TEST(DiaryGrepTest, AliasWithLeadingAtNavigatesWithoutTheAt) {
     auto openAI = _new<OpenAIMock>();
-    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+    Diary diary({.diaryDir = makeDiaryDir("diary_grep_diary"), .openAI = openAI});
 
     diary.pages().save(Pages::Page { .title = "Лара Ильина",
                                      .aliases = AStringVector { "@lara77" },
@@ -1317,7 +1317,7 @@ TEST(EntryGrepTest, AliasWithLeadingAtNavigatesWithoutTheAt) {
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryGrep(diary);
+    auto tool = tools::diaryGrep(diary);
     OpenAITools tools {};
 
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
@@ -1332,9 +1332,9 @@ TEST(EntryGrepTest, AliasWithLeadingAtNavigatesWithoutTheAt) {
 
 // D4, the collision check: two pages whose compact forms are equal keep the deterministic vault order - the
 // first named page is the navigational one, exactly one page is inserted.
-TEST(EntryGrepTest, CompactCollisionResolvesByVaultOrder) {
+TEST(DiaryGrepTest, CompactCollisionResolvesByVaultOrder) {
     auto openAI = _new<OpenAIMock>();
-    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+    Diary diary({.diaryDir = makeDiaryDir("diary_grep_diary"), .openAI = openAI});
 
     diary.pages().save(Pages::Page { .title = "Мефодий", .note = "Настоящий дядя Мефодий." });
     diary.pages().save(Pages::Page { .title = "Прохор",
@@ -1343,7 +1343,7 @@ TEST(EntryGrepTest, CompactCollisionResolvesByVaultOrder) {
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryGrep(diary);
+    auto tool = tools::diaryGrep(diary);
     OpenAITools tools {};
 
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
@@ -1363,9 +1363,9 @@ TEST(EntryGrepTest, CompactCollisionResolvesByVaultOrder) {
 
 // D5: notes_matched and shown count the same population - the navigational page that is not a content match
 // counts in both.
-TEST(EntryGrepTest, NavigationalPageCountedInMatchedAndShown) {
+TEST(DiaryGrepTest, NavigationalPageCountedInMatchedAndShown) {
     auto openAI = _new<OpenAIMock>();
-    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+    Diary diary({.diaryDir = makeDiaryDir("diary_grep_diary"), .openAI = openAI});
 
     diary.pages().save(Pages::Page { .title = "Лара Ильина",
                                      .aliases = AStringVector { "Лисичка" },
@@ -1373,7 +1373,7 @@ TEST(EntryGrepTest, NavigationalPageCountedInMatchedAndShown) {
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryGrep(diary);
+    auto tool = tools::diaryGrep(diary);
     OpenAITools tools {};
 
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
@@ -1388,15 +1388,15 @@ TEST(EntryGrepTest, NavigationalPageCountedInMatchedAndShown) {
 
 // D6: the no-hit message spells the terms the way the header of a result does, so the model sees they were
 // separate terms, not one phrase.
-TEST(EntryGrepTest, NoHitMessageListsTheTermsLikeTheHeader) {
+TEST(DiaryGrepTest, NoHitMessageListsTheTermsLikeTheHeader) {
     auto openAI = _new<OpenAIMock>();
-    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+    Diary diary({.diaryDir = makeDiaryDir("diary_grep_diary"), .openAI = openAI});
 
     saveEntry(diary, "1000", "Мы пошли в парк.");
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryGrep(diary);
+    auto tool = tools::diaryGrep(diary);
     OpenAITools tools {};
 
     auto anyOf = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
@@ -1419,16 +1419,16 @@ TEST(EntryGrepTest, NoHitMessageListsTheTermsLikeTheHeader) {
 
 // The snippet is the line the hit was ranked by: the first line that satisfies the query on its own (carries all
 // the all_of terms); when no line does, the line with the most distinct terms.
-TEST(EntryGrepTest, SnippetByCoLineElseMostTerms) {
+TEST(DiaryGrepTest, SnippetByCoLineElseMostTerms) {
     auto openAI = _new<OpenAIMock>();
-    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+    Diary diary({.diaryDir = makeDiaryDir("diary_grep_diary"), .openAI = openAI});
 
     saveEntry(diary, "1000", "Мы гуляли в парке до темноты.\nА Белка сидела в том же парке и ждала хозяина.");
     saveEntry(diary, "2000", "Про парк заметка.\nА ещё про белку.");
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryGrep(diary);
+    auto tool = tools::diaryGrep(diary);
     OpenAITools tools {};
 
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
@@ -1445,15 +1445,15 @@ TEST(EntryGrepTest, SnippetByCoLineElseMostTerms) {
 }
 
 // A term that stands inside `[[target]]` bolds the whole link: the model opens what it sees.
-TEST(EntryGrepTest, LinkWrappedTermBoldedWhole) {
+TEST(DiaryGrepTest, LinkWrappedTermBoldedWhole) {
     auto openAI = _new<OpenAIMock>();
-    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+    Diary diary({.diaryDir = makeDiaryDir("diary_grep_diary"), .openAI = openAI});
 
     saveEntry(diary, "1000", "Соседка рассказала мне про [[Лиса]].");
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryGrep(diary);
+    auto tool = tools::diaryGrep(diary);
     OpenAITools tools {};
 
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"pattern", "лиса"} })));
@@ -1464,15 +1464,15 @@ TEST(EntryGrepTest, LinkWrappedTermBoldedWhole) {
 
 // A term inside the visible alias of `[[target|alias]]` bolds the alias only; a term that stands in the target
 // bolds the whole link, whatever the alias shows.
-TEST(EntryGrepTest, AliasLinkBoldedAlias) {
+TEST(DiaryGrepTest, AliasLinkBoldedAlias) {
     auto openAI = _new<OpenAIMock>();
-    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+    Diary diary({.diaryDir = makeDiaryDir("diary_grep_diary"), .openAI = openAI});
 
     saveEntry(diary, "1000", "Пришёл [[Лиса|лисичка]] с тортом. Ушёл [[Лиса|лисичка]] без торта.");
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryGrep(diary);
+    auto tool = tools::diaryGrep(diary);
     OpenAITools tools {};
 
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"pattern", "лисичка"} })));
@@ -1488,15 +1488,15 @@ TEST(EntryGrepTest, AliasLinkBoldedAlias) {
 
 // A term that carries a digit (a handle, as the demo showed) is bolded only as a whole word: inside the longer
 // handle the match keeps the word whole, and the note is still a hit.
-TEST(EntryGrepTest, ATermWithADigitBoldedOnlyAsAWholeWord) {
+TEST(DiaryGrepTest, ATermWithADigitBoldedOnlyAsAWholeWord) {
     auto openAI = _new<OpenAIMock>();
-    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+    Diary diary({.diaryDir = makeDiaryDir("diary_grep_diary"), .openAI = openAI});
 
     saveEntry(diary, "1000", "Писал мне @Мефодий77Прохоров всю ночь.");
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryGrep(diary);
+    auto tool = tools::diaryGrep(diary);
     OpenAITools tools {};
 
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"pattern", "мефодий77"} })));
@@ -1506,15 +1506,15 @@ TEST(EntryGrepTest, ATermWithADigitBoldedOnlyAsAWholeWord) {
 }
 
 // Every occurrence of the term is bolded, not only the first one.
-TEST(EntryGrepTest, SeveralOccurrencesBolded) {
+TEST(DiaryGrepTest, SeveralOccurrencesBolded) {
     auto openAI = _new<OpenAIMock>();
-    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+    Diary diary({.diaryDir = makeDiaryDir("diary_grep_diary"), .openAI = openAI});
 
     saveEntry(diary, "1000", "Парк открыт. В парке пусто.");
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryGrep(diary);
+    auto tool = tools::diaryGrep(diary);
     OpenAITools tools {};
 
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object { {"pattern", "парк"} })));
@@ -1524,9 +1524,9 @@ TEST(EntryGrepTest, SeveralOccurrencesBolded) {
 
 // A long line in a multi-term query: the rarest term anchors the first fragment, and the common term the cut
 // left behind takes a fragment of its own - every term the line carries stays visible.
-TEST(EntryGrepTest, LongLineCutAroundRarestTerm) {
+TEST(DiaryGrepTest, LongLineCutAroundRarestTerm) {
     auto openAI = _new<OpenAIMock>();
-    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+    Diary diary({.diaryDir = makeDiaryDir("diary_grep_diary"), .openAI = openAI});
 
     AString filler;
     for (int i = 0; i < 40; ++i) {
@@ -1537,7 +1537,7 @@ TEST(EntryGrepTest, LongLineCutAroundRarestTerm) {
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryGrep(diary);
+    auto tool = tools::diaryGrep(diary);
     OpenAITools tools {};
 
     // "парк" is required and carried by both matched notes; "белк" by one, "хорёк" by the other: the rarest term
@@ -1562,16 +1562,16 @@ TEST(EntryGrepTest, LongLineCutAroundRarestTerm) {
 
 // The snippet survives markup: a matching line may be a [[link]] line, and the query's terms may stand
 // together inside one [[target|alias]].
-TEST(EntryGrepTest, SnippetWithLinksAndTermsInsideOneAliasLink) {
+TEST(DiaryGrepTest, SnippetWithLinksAndTermsInsideOneAliasLink) {
     auto openAI = _new<OpenAIMock>();
-    Diary diary({.diaryDir = makeDiaryDir("entry_grep_snippet_links_diary"), .openAI = openAI});
+    Diary diary({.diaryDir = makeDiaryDir("diary_grep_snippet_links_diary"), .openAI = openAI});
 
     saveEntry(diary, "3000", "Лиса пришла вечером.\nСоседка [[Лиса|рыжая соседка с фотографиями]] болтала без умолку.");
     saveEntry(diary, "3001", "Белка ждала у подъезда.\n[[Лиса]] позвала Белку гулять в парк.");
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryGrep(diary);
+    auto tool = tools::diaryGrep(diary);
     OpenAITools tools {};
 
     // both terms stand inside the alias of one link: the line matches and the alias is bolded whole
@@ -1599,11 +1599,11 @@ TEST(EntryGrepTest, SnippetWithLinksAndTermsInsideOneAliasLink) {
 }
 
 // The combination of the two branches: a page built by the harness (page_view::build — the builder the entity
-// pass and the refresh write with) is a note with many links, and entry_grep ranks it by them, above the digest
+// pass and the refresh write with) is a note with many links, and diary_grep ranks it by them, above the digest
 // it was drawn from and the entries its See also cites. Fictional cast.
-TEST(EntryGrepTest, HarnessBuiltPageRanksByInboundLinks) {
+TEST(DiaryGrepTest, HarnessBuiltPageRanksByInboundLinks) {
     auto openAI = _new<OpenAIMock>();
-    auto diaryDir = makeDiaryDir("entry_grep_harness_page_diary");
+    auto diaryDir = makeDiaryDir("diary_grep_harness_page_diary");
     Diary diary({.diaryDir = diaryDir, .openAI = openAI});
 
     saveEntry(diary, "1739000000", "Лиса принесла фотографии парка и показывала их всем.");
@@ -1631,12 +1631,12 @@ TEST(EntryGrepTest, HarnessBuiltPageRanksByInboundLinks) {
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
     OpenAITools tools {};
-    auto tool = tools::entryGrep(diary);
+    auto tool = tools::diaryGrep(diary);
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
                                                                     {"pattern", AJson()},
                                                                     {"all_of", AJson::Array { "лиса", "парк" }},
                                                                     {"any_of", AJson()},
-                                                                    {"max_results", AJson()},
+                                                                    {"max_results", 10},
                                                                   })));
 
     // the page (3 inbound: three entries link it) stands above the digest (2: its source credit plus the
@@ -1671,15 +1671,15 @@ TEST(EntryGrepTest, HarnessBuiltPageRanksByInboundLinks) {
 
 // The index over the fixture: five dated entries on four days (the legacy id note first), the digest and the
 // page left out, max_results ignored, every line a full openable name, no card headings, no footer.
-TEST(EntryGrepTest, TitlesByDayListsEntriesOldestFirstGroupedByDay) {
+TEST(DiaryGrepTest, TitlesByDayListsEntriesOldestFirstGroupedByDay) {
     auto openAI = _new<OpenAIMock>();
-    auto diaryDir = makeDiaryDir("entry_grep_diary");
+    auto diaryDir = makeDiaryDir("diary_grep_diary");
     Diary diary({.diaryDir = diaryDir, .openAI = openAI});
     saveTimelineFixture(diary, diaryDir);
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryGrep(diary);
+    auto tool = tools::diaryGrep(diary);
     OpenAITools tools {};
 
     // max_results = 1 must be ignored in this mode: all five entries are listed
@@ -1720,7 +1720,7 @@ TEST(EntryGrepTest, TitlesByDayListsEntriesOldestFirstGroupedByDay) {
 
 // The cap through the render function: five entries, cap 3 - two days shown (the second cut mid-day, its header
 // counts the lines listed) and a closing line naming the rest.
-TEST(EntryGrepTest, TimelineRenderCapLeavesAClosingLine) {
+TEST(DiaryGrepTest, TimelineRenderCapLeavesAClosingLine) {
     const AVector<entry_tools::TimelineEntry> entries = {
         { .day = "2026-03-01", .name = "2026-03-01 08-00-00 Белка и первая полка" },
         { .day = "2026-03-01", .name = "2026-03-01 21-30-00 Белка и вторая полка" },
@@ -1738,7 +1738,7 @@ TEST(EntryGrepTest, TimelineRenderCapLeavesAClosingLine) {
 }
 
 // The day header counts in plain English: one day with a single entry alone renders the singular.
-TEST(EntryGrepTest, TimelineDayHeaderSingularWithASingleEntry) {
+TEST(DiaryGrepTest, TimelineDayHeaderSingularWithASingleEntry) {
     const AVector<entry_tools::TimelineEntry> entries = {
         { .day = "2026-03-07", .name = "2026-03-07 10-00-00 Белка и седьмая полка" },
     };
@@ -1749,15 +1749,15 @@ TEST(EntryGrepTest, TimelineDayHeaderSingularWithASingleEntry) {
 }
 
 // titles_by_day=false and titles_by_day=null keep the card output byte-identical to the plain call.
-TEST(EntryGrepTest, TitlesByDayFalseOrNullKeepsTheCardsByteIdentical) {
+TEST(DiaryGrepTest, TitlesByDayFalseOrNullKeepsTheCardsByteIdentical) {
     auto openAI = _new<OpenAIMock>();
-    auto diaryDir = makeDiaryDir("entry_grep_diary");
+    auto diaryDir = makeDiaryDir("diary_grep_diary");
     Diary diary({.diaryDir = diaryDir, .openAI = openAI});
     saveTimelineFixture(diary, diaryDir);
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryGrep(diary);
+    auto tool = tools::diaryGrep(diary);
     OpenAITools tools {};
 
     const AJson plainArgs = AJson::Object { {"pattern", "полк"} };
@@ -1778,15 +1778,15 @@ TEST(EntryGrepTest, TitlesByDayFalseOrNullKeepsTheCardsByteIdentical) {
 
 // misc.grep_truncation_hint: off by default (nothing added); on, the line appears exactly when the card list is
 // truncated and stays away when everything is shown.
-TEST(EntryGrepTest, TruncationHintFollowsTheKnob) {
+TEST(DiaryGrepTest, TruncationHintFollowsTheKnob) {
     auto openAI = _new<OpenAIMock>();
-    Diary diary({.diaryDir = makeDiaryDir("entry_grep_diary"), .openAI = openAI});
+    Diary diary({.diaryDir = makeDiaryDir("diary_grep_diary"), .openAI = openAI});
     saveEntry(diary, "1000", "Белка на полке.");
     saveEntry(diary, "1100", "Белка спит.");
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::entryGrep(diary);
+    auto tool = tools::diaryGrep(diary);
     OpenAITools tools {};
 
     const AJson truncatedArgs = AJson::Object { {"pattern", "белк"}, {"max_results", 1} };
@@ -1905,14 +1905,14 @@ namespace {
 
     // Knob off: with a context that already holds an earlier read, the cards are byte-identical to the no-context
     // output - the baseline.
-    TEST(EntryGrepTest, DedupKnobOffKeepsCardsByteIdentical) {
+    TEST(DiaryGrepTest, DedupKnobOffKeepsCardsByteIdentical) {
         auto openAI = _new<OpenAIMock>();
-        auto diaryDir = makeDiaryDir("entry_grep_diary");
+        auto diaryDir = makeDiaryDir("diary_grep_diary");
         Diary diary({.diaryDir = diaryDir, .openAI = openAI});
         saveDedupFixture(diary, diaryDir);
         EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-        auto tool = tools::entryGrep(diary);
+        auto tool = tools::diaryGrep(diary);
         OpenAITools tools {};
 
         const AJson args = AJson::Object { {"pattern", "полк"} };
@@ -1926,14 +1926,14 @@ namespace {
 
     // Knob on: the hits whose notes are already in the context collapse to the heading and the reference line, the
     // other hit stays a full card.
-    TEST(EntryGrepTest, DedupOnCollapsesCardsOfOpenedNotes) {
+    TEST(DiaryGrepTest, DedupOnCollapsesCardsOfOpenedNotes) {
         auto openAI = _new<OpenAIMock>();
-        auto diaryDir = makeDiaryDir("entry_grep_diary");
+        auto diaryDir = makeDiaryDir("diary_grep_diary");
         Diary diary({.diaryDir = diaryDir, .openAI = openAI});
         saveDedupFixture(diary, diaryDir);
         EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-        auto tool = tools::entryGrep(diary);
+        auto tool = tools::diaryGrep(diary);
         OpenAITools tools {};
 
         ToolsDedupGuard on(true);
@@ -1956,14 +1956,14 @@ namespace {
 
     // The dated index is unaffected: with the knob on, titles_by_day=true over a context that holds the reads
     // answers exactly what it answers without the context.
-    TEST(EntryGrepTest, DedupLeavesTheDatedIndexUnchanged) {
+    TEST(DiaryGrepTest, DedupLeavesTheDatedIndexUnchanged) {
         auto openAI = _new<OpenAIMock>();
-        auto diaryDir = makeDiaryDir("entry_grep_diary");
+        auto diaryDir = makeDiaryDir("diary_grep_diary");
         Diary diary({.diaryDir = diaryDir, .openAI = openAI});
         saveDedupFixture(diary, diaryDir);
         EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-        auto tool = tools::entryGrep(diary);
+        auto tool = tools::diaryGrep(diary);
         OpenAITools tools {};
 
         const AJson args = AJson::Object { {"pattern", "полк"}, {"max_results", 1}, {"titles_by_day", true} };
@@ -1979,3 +1979,39 @@ namespace {
     }
 
 }   // namespace
+
+TEST(DiaryGrepTest, ListsNewestMatchingNamesWithoutExcerpts) {
+    auto openAI = _new<OpenAIMock>();
+    Diary diary({ .diaryDir = makeDiaryDir("diary_grep_newest"), .openAI = openAI });
+    saveEntry(diary, "1738000001", "Old project\nA unique project detail");
+    saveEntry(diary, "1738000002", "New project\nAnother project detail");
+    diary.pages().save(Pages::Page { .title = "Project", .note = "Page content" });
+    auto tool = tools::diaryGrep(diary);
+    OpenAITools tools {};
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
+        {"pattern", "project"}, {"max_results", 1}, {"include_content", false}, {"newest_first", true},
+    })));
+    EXPECT_TRUE(result.contains("[[1738000002]]")) << result;
+    EXPECT_FALSE(result.contains("[[1738000001]]")) << result;
+    EXPECT_FALSE(result.contains("Another project detail")) << result;
+    EXPECT_TRUE(result.contains("shown=\"1\"")) << result;
+}
+
+TEST(DiaryGrepTest, ListsExactHistoricalMatchesWithinDateRange) {
+    auto openAI = _new<OpenAIMock>();
+    Diary diary({ .diaryDir = makeDiaryDir("diary_grep_date_range"), .openAI = openAI });
+    saveEntry(diary, "1796256000", "Project conflict");
+    saveEntry(diary, "1796860800", "Project conflict later");
+    saveEntry(diary, "1797984000", "Project conflict recent");
+    diary.pages().save(Pages::Page { .title = "Project", .note = "Project conflict" });
+    auto tool = tools::diaryGrep(diary);
+    OpenAITools tools {};
+    auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {
+        {"pattern", "project"}, {"from_date", "2026-12-03"}, {"to_date", "2026-12-10"},
+        {"include_content", false}, {"newest_first", true},
+    })));
+    EXPECT_TRUE(result.contains("[[1796256000]]")) << result;
+    EXPECT_TRUE(result.contains("[[1796860800]]")) << result;
+    EXPECT_FALSE(result.contains("[[1797984000]]")) << result;
+    EXPECT_FALSE(result.contains("[[Project]]")) << result;
+}

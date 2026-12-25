@@ -5,5 +5,5 @@
 #include <OpenAITools.h>
 
 namespace tools {
-OpenAITools::Tool digestOverview(Diary& diary);
+OpenAITools::Tool diaryOverview(Diary& diary);
 }

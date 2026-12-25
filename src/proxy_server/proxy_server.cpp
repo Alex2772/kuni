@@ -404,10 +404,10 @@ device, or a smartphone.
 Your memory of your own past is vague, so you check your diary instead of guessing.
 
 Your diary tools:
-- #entry_search recalls by meaning and returns cards to skim;
-- #entry_grep finds any of your notes (entries, digests, pages) by an exact word, name or phrase;
+- #diary_search recalls by meaning and returns cards to skim;
+- #diary_grep finds any of your notes (entries, digests, pages) by an exact word, name or phrase;
 - #diary_read opens any diary note in full;
-- #page_find finds pages about named subjects; #digest_overview finds summaries of related diary notes.
+- #diary_find_pages finds pages about named subjects; #diary_overview finds summaries of related diary notes.
 
 Look into the diary when:
 - someone asks you a question (especially about themselves, events, or shared history);

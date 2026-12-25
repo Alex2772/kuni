@@ -1,14 +1,14 @@
 //
 // DiaryNameIndex: entryByNoteName answers from the name index of the cached listing (exact note name first, then
 // the folded form for the tolerant lookup, the way Obsidian resolves [[links]]). The perf test measures what the
-// index saves the digest tools on a synthetic diary: one digest_overview over 50 digests with 8 links each, and
-// one entry_search, over ~30k entries.
+// index saves the digest tools on a synthetic diary: one diary_overview over 50 digests with 8 links each, and
+// one diary_search, over ~30k entries.
 //
 
-#include "tools/digest_overview.h"
-#include "tools/entry_grep.h"
+#include "tools/diary_overview.h"
+#include "tools/diary_grep.h"
 #include "tools/diary_read.h"
-#include "tools/entry_search.h"
+#include "tools/diary_search.h"
 #include "tools/page_common.h"
 
 #include <Diary.h>
@@ -143,7 +143,7 @@ TEST(DiaryNameIndexPerf, OverviewAndSearchOnSyntheticDiary) {
     }
 
     OpenAITools tools {};
-    auto overviewTool = tools::digestOverview(diary);
+    auto overviewTool = tools::diaryOverview(diary);
     const auto overviewBegin = std::chrono::steady_clock::now();
     auto overview = util::await_synchronously(overviewTool.handler(ctxFor(tools, AJson::Object {})));
     const auto overviewMs =
@@ -154,7 +154,7 @@ TEST(DiaryNameIndexPerf, OverviewAndSearchOnSyntheticDiary) {
     EXPECT_TRUE(overview.contains("<memory_digests level=\"1\" total=\"50\" shown=\"50\">")) << overview;
     EXPECT_TRUE(overview.contains("sources=4")) << overview;
 
-    auto searchTool = tools::entrySearch(diary);
+    auto searchTool = tools::diarySearch(diary);
     const auto searchBegin = std::chrono::steady_clock::now();
     auto search = util::await_synchronously(searchTool.handler(ctxFor(tools, AJson::Object {
                                                                           {"query", "Anna Prague"},
@@ -163,11 +163,11 @@ TEST(DiaryNameIndexPerf, OverviewAndSearchOnSyntheticDiary) {
     const auto searchMs =
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - searchBegin).count();
 
-    EXPECT_TRUE(search.contains("<diary_search shown=\"10\">")) << search;
-    EXPECT_TRUE(search.contains("<memory_digests shown=\"3\">")) << search;
+    EXPECT_TRUE(search.contains("<diary_search shown=\"4\">")) << search;
+    EXPECT_TRUE(search.contains("<memory_digests shown=\"1\">")) << search;
 
-    std::cout << "[perf] digest_overview: " << overviewMs << " ms (" << PERF_DIGEST_COUNT << " digests x "
-              << PERF_LINKS_PER_DIGEST << " links over " << PERF_ENTRY_COUNT << " entries); entry_search: "
+    std::cout << "[perf] diary_overview: " << overviewMs << " ms (" << PERF_DIGEST_COUNT << " digests x "
+              << PERF_LINKS_PER_DIGEST << " links over " << PERF_ENTRY_COUNT << " entries); diary_search: "
               << searchMs << " ms" << std::endl;
 }
 
@@ -212,7 +212,7 @@ TEST(SearchRankPerf, IndexBuildAndOrderedSearchOnSyntheticDiary) {
     diary.pages().save(Pages::Page { .title = "Лиса Хитрюга", .note = "Чат, где она шалит." });
 
     OpenAITools tools {};
-    auto searchTool = tools::entrySearch(diary);
+    auto searchTool = tools::diarySearch(diary);
 
     // the link index over the vault's notes, built in isolation: one pass over the listing's bodies
     const auto indexBegin = std::chrono::steady_clock::now();
@@ -223,7 +223,7 @@ TEST(SearchRankPerf, IndexBuildAndOrderedSearchOnSyntheticDiary) {
 
     const auto searchBegin = std::chrono::steady_clock::now();
     auto search = util::await_synchronously(searchTool.handler(ctxFor(tools, AJson::Object {
-                                                                          {"query", "лис"},
+                                                                          {"query", "Лиса и Лиса Хитрюга"},
                                                                           {"max_results", AJson()},
                                                                         })));
     const auto firstSearchMs =
@@ -238,8 +238,8 @@ TEST(SearchRankPerf, IndexBuildAndOrderedSearchOnSyntheticDiary) {
     // the steady-state search: the index is in memory, nothing but the counts is added to the query
     const auto secondBegin = std::chrono::steady_clock::now();
     search = util::await_synchronously(searchTool.handler(ctxFor(tools, AJson::Object {
-                                                                     {"query", "лис"},
-                                                                     {"max_results", AJson()},
+                                                                     {"query", "Лиса и Лиса Хитрюга"},
+                                                                     {"max_results", 8},
                                                                    })));
     const auto secondSearchMs =
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - secondBegin).count();
@@ -248,20 +248,20 @@ TEST(SearchRankPerf, IndexBuildAndOrderedSearchOnSyntheticDiary) {
     // spelling; the counts answer for every note exactly once
     EXPECT_EQ(counts["Лиса Хитрюга"], PERF_ENTRY_COUNT / 3);
     EXPECT_EQ(counts["Лиса"], PERF_ENTRY_COUNT - PERF_ENTRY_COUNT / 3);
-    EXPECT_TRUE(search.contains("<page title=\"Лиса Хитрюга\"")) << search;
-    EXPECT_TRUE(search.contains("<page title=\"Лиса\"")) << search;
-    EXPECT_LT(search.find("<page title=\"Лиса\""), search.find("<page title=\"Лиса Хитрюга\"")) << search;
+    EXPECT_TRUE(search.contains("## [[Лиса Хитрюга]]")) << search;
+    EXPECT_TRUE(search.contains("## [[Лиса]]")) << search;
+    EXPECT_LT(search.find("## [[Лиса Хитрюга]]"), search.find("## [[Лиса]]")) << search;
 
     std::cout << "[perf] search_rank: link index over " << PERF_ENTRY_COUNT << " entries: " << indexMs << " ms; "
-              << "inboundLinkCounts (cached index): " << countsMs << " ms; entry_search with ordering: "
-              << firstSearchMs << " ms; steady-state entry_search: " << secondSearchMs << " ms" << std::endl;
+              << "inboundLinkCounts (cached index): " << countsMs << " ms; diary_search with ordering: "
+              << firstSearchMs << " ms; steady-state diary_search: " << secondSearchMs << " ms" << std::endl;
 }
 
 namespace {
 
 // the digest pyramid at the real vault's size: thousands of digests, each citing about fifteen sources. At this
 // shape a per-link linear resolution over the digests listing is quadratic in the number of digests - measured on
-// a real-size copy at 6,482 digests, one entry_grep question took minutes.
+// a real-size copy at 6,482 digests, one diary_grep question took minutes.
 constexpr int PERF_ALL_DIGEST_COUNT = 4'000;
 // per digest: 14 entry sources + 1 digest source of the Sources section, 3 entity links of the text
 constexpr int PERF_SOURCE_LINKS_PER_DIGEST = 15;
@@ -354,9 +354,9 @@ TEST(SearchRankPerf, DigestSourcesResolvedOncePerListing) {
     // every digest of the fixture is linked by its fifteen distinct sources (14 entries + 1 digest)
     EXPECT_EQ(allNotes.at(util::foldCase("digest-L1-0000")), PERF_SOURCE_LINKS_PER_DIGEST);
 
-    // (b) one entry_grep over the warm index: a two-term all_of the entries and the digests all match
+    // (b) one diary_grep over the warm index: a two-term all_of the entries and the digests all match
     OpenAITools tools {};
-    auto grepTool = tools::entryGrep(diary);
+    auto grepTool = tools::diaryGrep(diary);
     const auto grepBegin = std::chrono::steady_clock::now();
     auto grep = util::await_synchronously(grepTool.handler(ctxFor(tools, AJson::Object {
                                                                       {"pattern", AJson()},
@@ -384,7 +384,7 @@ TEST(SearchRankPerf, DigestSourcesResolvedOncePerListing) {
     EXPECT_LE(readMs, listingMs * 10 + 200) << "baseline (listing copy) = " << listingMs << " ms, diary_read = " << readMs << " ms";
 
     std::cout
-        << "[perf] digest_sources: hand classification " << floorMs << " ms, index build " << indexMs << " ms, entry_grep "
+        << "[perf] digest_sources: hand classification " << floorMs << " ms, index build " << indexMs << " ms, diary_grep "
         << grepMs << " ms, diary_read " << readMs << " ms (listing copy " << listingMs << " ms) over " << PERF_ENTRY_COUNT << " entries, "
         << PERF_ALL_DIGEST_COUNT << " digests x " << PERF_SOURCE_LINKS_PER_DIGEST << " source links, 2 pages" << std::endl;
 }
@@ -484,7 +484,7 @@ TEST(SearchRankPerf, TwoTermGrepScoringWithinOrderOfScan) {
     ASSERT_EQ(matched, int(PERF_ENTRY_COUNT));
 
     OpenAITools tools {};
-    auto grepTool = tools::entryGrep(diary);
+    auto grepTool = tools::diaryGrep(diary);
     const auto grepBegin = std::chrono::steady_clock::now();
     auto result = util::await_synchronously(grepTool.handler(ctxFor(tools, AJson::Object {
                                                                             {"pattern", AJson()},

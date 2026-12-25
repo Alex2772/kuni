@@ -3,19 +3,21 @@
 // context already holds. With the knob off (the default) every output is byte-identical to the ungated one;
 // with it on, an identical repeat of a marked call is answered by a stub (rule 1, here through
 // OpenAITools::handleToolCalls), the readers' stubs live in the per-tool suites (rule 2) and the card
-// compression in entry_grep/entry_search (rule 3).
+// compression in diary_grep/diary_search (rule 3).
 //
 
 #include "tools/proxy_tool_set.h"
-#include "tools/entry_grep.h"
+#include "tools/diary_grep.h"
 #include "tools/diary_read.h"
-#include "tools/entry_search.h"
+#include "tools/diary_search.h"
+#include "tools/diary_search_excerpt.h"
 
 #include "../OpenAIMock.h"
 #include "../common.h"
 #include "AUI/Json/Conversion.h"
 #include "config.h"
 #include "util/await_synchronously.h"
+#include "util/context_dedup.h"
 
 #include <AUI/IO/AFileOutputStream.h>
 #include <AUI/Thread/AAsyncHolder.h>
@@ -124,8 +126,8 @@ TEST(ToolsDedupTest, KnobOffOutputsAreByteIdentical) {
     saveDedupFixture(diary);
 
     auto read = tools::diaryRead(diary);
-    auto grep = tools::entryGrep(diary);
-    auto search = tools::entrySearch(diary);
+    auto grep = tools::diaryGrep(diary);
+    auto search = tools::diarySearch(diary);
     OpenAITools tools {};
 
     // the searches and the read answer from the diary, the embeddings are mocked
@@ -165,23 +167,23 @@ TEST(ToolsDedupTest, SameCallInContextIsStubbedAndDifferentArgsRun) {
     Diary diary({.diaryDir = diaryDir, .openAI = openAI});
     saveDedupFixture(diary);
 
-    OpenAITools tools { tools::entryGrep(diary) };
+    OpenAITools tools { tools::diaryGrep(diary) };
 
     // grep never consults the embedding model
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
     const auto context = contextWith(
-        callIn("call_1", "entry_grep", R"({"pattern": "полк", "max_results": null})"),
+        callIn("call_1", "diary_grep", R"({"pattern": "полк", "max_results": null})"),
         "<diary_grep pattern=\"полк\" notes_matched=\"2\" shown=\"2\">\n## [[1000]]\n\n**Полка** для специй у окна.\n\n</diary_grep>");
 
     ToolsDedupGuard on(true);
 
     // the same call again: the stub, and the search does not run (no diary_grep tags in the answer)
     const auto repeated = util::await_synchronously(
-        tools.handleToolCalls({ callIn("call_2", "entry_grep", R"({"pattern": "полк", "max_results": null})") },
+        tools.handleToolCalls({ callIn("call_2", "diary_grep", R"({"pattern": "полк", "max_results": null})") },
                               nullptr, context));
     EXPECT_EQ(repeated.size(), 1);
-    EXPECT_TRUE(repeated.first().content.contains("#entry_grep")) << "result = " << repeated.first().content;
+    EXPECT_TRUE(repeated.first().content.contains("#diary_grep")) << "result = " << repeated.first().content;
     EXPECT_TRUE(repeated.first().content.contains("already called with the same arguments"))
         << "result = " << repeated.first().content;
     EXPECT_TRUE(repeated.first().content.contains("not repeated")) << "result = " << repeated.first().content;
@@ -189,9 +191,26 @@ TEST(ToolsDedupTest, SameCallInContextIsStubbedAndDifferentArgsRun) {
 
     // other arguments: the search runs
     const auto other = util::await_synchronously(
-        tools.handleToolCalls({ callIn("call_3", "entry_grep", R"({"pattern": "хорёк", "max_results": null})") },
+        tools.handleToolCalls({ callIn("call_3", "diary_grep", R"({"pattern": "хорёк", "max_results": null})") },
                               nullptr, context));
     EXPECT_TRUE(other.first().content.contains("<diary_grep")) << "result = " << other.first().content;
+}
+
+TEST(ToolsDedupTest, SleepAllowsReadingANewRevisionUnderTheSameNoteId) {
+    const auto args = R"({"note":"digest-L2-0001"})";
+    auto session = contextWith(callIn("old-read", "diary_read", args),
+        "<digest id=\"digest-L2-0001\">\nThe digest awaits rebuild.\n</digest>");
+    EXPECT_TRUE(context_dedup::sameCallInContext(session, "diary_read", AJson::fromString(args)));
+    EXPECT_TRUE(context_dedup::openedNotes(session).contains("digest-l2-0001"));
+
+    const auto wake = contextWith(callIn("night", "sleep", "{}"),
+        AString("Success.\n") + context_dedup::DIARY_VIEWS_REFRESHED);
+    for (const auto& message : wake) {
+        session << message;
+    }
+
+    EXPECT_FALSE(context_dedup::sameCallInContext(session, "diary_read", AJson::fromString(args)));
+    EXPECT_TRUE(context_dedup::openedNotes(session).empty());
 }
 
 TEST(ToolsDedupTest, TwoIdenticalCallsInOneBatchSecondIsAStub) {
@@ -202,14 +221,14 @@ TEST(ToolsDedupTest, TwoIdenticalCallsInOneBatchSecondIsAStub) {
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    OpenAITools tools { tools::entryGrep(diary) };
+    OpenAITools tools { tools::diaryGrep(diary) };
 
     const auto argsJson = R"({"pattern": "полк", "max_results": null})";
 
     {
         ToolsDedupGuard on(true);
         const auto results = util::await_synchronously(tools.handleToolCalls(
-            { callIn("call_1", "entry_grep", argsJson), callIn("call_2", "entry_grep", argsJson) }));
+            { callIn("call_1", "diary_grep", argsJson), callIn("call_2", "diary_grep", argsJson) }));
         ASSERT_EQ(results.size(), 2);
         // the first runs, the second is the stub - no second listing
         EXPECT_TRUE(results[0].content.contains("<diary_grep")) << "result = " << results[0].content;
@@ -220,7 +239,7 @@ TEST(ToolsDedupTest, TwoIdenticalCallsInOneBatchSecondIsAStub) {
         // knob off: both run
         ToolsDedupGuard off(false);
         const auto results = util::await_synchronously(tools.handleToolCalls(
-            { callIn("call_1", "entry_grep", argsJson), callIn("call_2", "entry_grep", argsJson) }));
+            { callIn("call_1", "diary_grep", argsJson), callIn("call_2", "diary_grep", argsJson) }));
         ASSERT_EQ(results.size(), 2);
         EXPECT_TRUE(results[0].content.contains("<diary_grep")) << "result = " << results[0].content;
         EXPECT_TRUE(results[1].content.contains("<diary_grep")) << "result = " << results[1].content;
@@ -240,7 +259,7 @@ TEST(ToolsDedupTest, ContextFromMessagesWithForeignFieldsStillDedups) {
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    OpenAITools tools { tools::entryGrep(diary) };
+    OpenAITools tools { tools::diaryGrep(diary) };
 
     // a client request as an IDE sends it: multimodal content parts, unknown keys, an index field
     static constexpr auto MESSAGES = R"([
@@ -248,7 +267,7 @@ TEST(ToolsDedupTest, ContextFromMessagesWithForeignFieldsStillDedups) {
         {"role": "user", "content": [{"type": "text", "text": "что на полке?"}], "metadata": {"request_id": 42}},
         {"role": "assistant", "content": "", "name": "kuni_proxy",
          "tool_calls": [{"id": "call_9", "type": "function", "index": 0,
-                         "function": {"name": "entry_grep", "arguments": "{\"pattern\": \"полк\", \"max_results\": null}"}}]},
+                         "function": {"name": "diary_grep", "arguments": "{\"pattern\": \"полк\", \"max_results\": null}"}}]},
         {"role": "tool", "tool_call_id": "call_9",
          "content": "<diary_grep pattern=\"полк\" notes_matched=\"2\" shown=\"2\">\n## [[1000]]\n\n**Полка** для специй у окна.\n\n</diary_grep>"}
     ])";
@@ -256,7 +275,7 @@ TEST(ToolsDedupTest, ContextFromMessagesWithForeignFieldsStillDedups) {
 
     ToolsDedupGuard on(true);
     const auto repeated = util::await_synchronously(
-        tools.handleToolCalls({ callIn("call_10", "entry_grep", R"({"pattern": "полк", "max_results": null})") },
+        tools.handleToolCalls({ callIn("call_10", "diary_grep", R"({"pattern": "полк", "max_results": null})") },
                               nullptr, context));
     EXPECT_TRUE(repeated.first().content.contains("not repeated")) << "result = " << repeated.first().content;
     EXPECT_FALSE(repeated.first().content.contains("<diary_grep")) << "result = " << repeated.first().content;
@@ -272,10 +291,10 @@ TEST(ToolsDedupTest, FlagIsSetOnReadersAndSearchesOnly) {
 
     auto tools = tools::proxyToolSet(diary, std::nullopt);
 
-    for (const char* name : { "diary_read", "entry_grep", "entry_search" }) {
+    for (const char* name : { "diary_read", "diary_grep", "diary_search" }) {
         EXPECT_TRUE(tools.handlers().at(name).dedupWhenRepeated) << name << " must carry the dedup flag";
     }
-    for (const char* name : { "page_find", "digest_overview" }) {
+    for (const char* name : { "diary_find_pages", "diary_overview" }) {
         EXPECT_FALSE(tools.handlers().at(name).dedupWhenRepeated) << name << " must not carry the dedup flag";
     }
 
@@ -299,4 +318,16 @@ TEST(ToolsDedupTest, FlagIsSetOnReadersAndSearchesOnly) {
         EXPECT_TRUE(readJson.contains(key)) << "diary_read lost the " << key << " field";
     }
     EXPECT_FALSE(readJson.contains("dedupWhenRepeated"));
+}
+
+TEST(ToolsDedupTest, SearchExcerptDedupPreservesDifferentPassages) {
+    IOpenAIChat::Session context;
+    context << IOpenAIChat::Message {
+      .role = IOpenAIChat::Message::Role::TOOL,
+      .content = "<diary_search shown=\"1\">\n## [[Project note]]\n\nid=123 relatedness=1.0\nThe **project** was released.\n\n</diary_search>",
+    };
+    const auto excerpts = entry_tools::skimmedExcerpts(context);
+    EXPECT_TRUE(entry_tools::alreadySkimmed(excerpts, "Project note", "The project was **released**."));
+    EXPECT_FALSE(entry_tools::alreadySkimmed(excerpts, "Project note", "The project received reviews."));
+    EXPECT_FALSE(entry_tools::alreadySkimmed(excerpts, "Another note", "The project was released."));
 }

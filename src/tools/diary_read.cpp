@@ -122,7 +122,8 @@ AString readEntry(
     // Opening a raw entry counts as reading; skimming cards and opening derivative notes do not.
     entry.incrementUsageCount();
     diary.save(entry);
-    return "<diary_entry id=\"{}\">\n{}\n</diary_entry>"_format(entry.id, entry.freeformBody) + citingDigestsLine(diary, entry, allDigests);
+    return "<diary_entry id=\"{}\">\n{}\n</diary_entry>"_format(entry.id, diary.entryTextForModel(entry)) +
+           citingDigestsLine(diary, entry, allDigests);
 }
 
 AString readPage(Diary& diary, const Pages::Page& page, AStringView name, const IOpenAIChat::Session& context) {
@@ -153,7 +154,7 @@ AString readDigest(
         }
     }
     AString out = "<digest id=\"{}\" level=\"{}\" title=\"{}\">\n{}\n</digest>\n"_format(
-        digest.id, digest.level, digest.title, digest.text);
+        digest.id, digest.level, diary.digestTitleForModel(digest), diary.digestTextForModel(digest));
     // one classification path (Digests::classifySources): the entry, digest and missing sources in the
     // order of the links; the lines open with the link as written, the rest keeps what the tool calls
     // need (the id for #diary_read)
@@ -165,10 +166,12 @@ AString readDigest(
             case Digests::Source::Kind::ENTRY:
                 sourcesBlock += "\n- [[{}]] - {} (open with #diary_read)"_format(source.noteName, entrySourceLine(source));
                 break;
-            case Digests::Source::Kind::DIGEST:
+            case Digests::Source::Kind::DIGEST: {
+                const bool pending = diary.memoryUpdates().pendingNoteNames.contains(source.noteName);
                 sourcesBlock += "\n- [[{}]] - digest id={} level={} | {} (open with #diary_read)"_format(
-                    source.noteName, source.id, source.level, source.title);
+                    source.noteName, source.id, source.level, pending ? AString("Awaiting rebuild") : source.title);
                 break;
+            }
             case Digests::Source::Kind::MISSING:
                 sourcesBlock += "\n- missing [[{}]]"_format(source.noteName);
                 break;
@@ -248,9 +251,9 @@ AString missingPage(AStringView name, const AVector<Pages::Page>& pages) {
         hints << page.title;
     }
     if (hints.empty()) {
-        return "Note \"{}\" not found. Use #entry_search or #entry_grep to find a note."_format(name);
+        return "Note \"{}\" not found. Use #diary_search or #diary_grep to find a note."_format(name);
     }
-    return "Note \"{}\" not found. Your pages: {}. Use #entry_search or #entry_grep to find a note."_format(
+    return "Note \"{}\" not found. Your pages: {}. Use #diary_search or #diary_grep to find a note."_format(
         name, hints.join(", "));
 }
 

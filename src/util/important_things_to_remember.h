@@ -61,7 +61,7 @@ AFuture<AString> importantThingsToRemember(AppBase& app, IOpenAIChat& openAI, IO
             .systemPrompt = app.getSystemPrompt(),
             .config = config().llm,
         }, context)).choices.at(0).message.content;
-        if (content.contains("tool_calls") || content.contains("#entry_search") || content.contains("#diary_read")) {
+        if (content.contains("tool_calls") || content.contains("#diary_search") || content.contains("#diary_read")) {
             // deepseek bug - attempts to use DSML to make a tool call.
             if (!shitCheckTriggered) {
                 shitCheckTriggered = true;

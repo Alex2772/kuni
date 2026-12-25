@@ -105,6 +105,8 @@ public:
     void wakeUpIfSleeping();
 
 protected:
+    virtual memory_update::SourceChannel memoryUpdateSource(const IOpenAIChat::Session&) const { return {}; }
+
     AAsyncHolder mAsync;
 
     // Set by llmuiOpenTelegramChat; read by updateTools to populate ToolCallEvent.

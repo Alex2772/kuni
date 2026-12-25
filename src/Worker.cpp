@@ -145,7 +145,7 @@ AFuture<> Worker::handleNotification(std::shared_ptr<bool> alive, NotificationMa
         // supplies the header line and the page references in the notification; the pages are loaded here by
         // the core injector and the message is composed with the exact separators the Telegram path glued the
         // open-chat text with before. This text is persistent context: it is not a one-turn card - no
-        // stripCards, no cooldown, no dedup against the context.
+        // stripCards or cooldown. An unchanged page already in the context is not repeated.
         if (notification.header || !notification.pageReferences.empty()) {
             const auto maxChars = std::size_t(std::max(0, config().pageInjectionMaxChars));
             AString composed;
@@ -153,7 +153,8 @@ AFuture<> Worker::handleNotification(std::shared_ptr<bool> alive, NotificationMa
                 composed += *notification.header;
             }
             if (!notification.pageReferences.empty()) {
-                auto pages = page_injection::injectPages(mApp.diary().pages(), notification.pageReferences, maxChars);
+                auto pages = page_injection::injectPages(mApp.diary().pages(), notification.pageReferences, maxChars,
+                    config().toolsDedup ? mTemporaryContext : kEmptyTemporaryContext);
                 if (!pages.empty()) {
                     if (!composed.empty()) {
                         composed += "\n";

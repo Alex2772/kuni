@@ -195,6 +195,7 @@ struct State {
  * «Лиса», «лиса» and «  Лиса  » are one name, «Пётр Смирнов» and «Пётр» are two — containment is not a match.
  */
 AString foldSpelling(AStringView spelling);
+[[nodiscard]] AString bodyFingerprint(AStringView note);
 
 /**
  * @brief Reads the state file; a missing or unreadable file is a fresh state (the cache is rebuildable).
@@ -313,7 +314,7 @@ struct PassResult {
 AFuture<PassResult> runPass(PassOptions options, Diary& diary);
 
 /**
- * @brief The tail of the next dump: the pending list rendered through `prompts/page_lists.md`, or an empty tail
+ * @brief The tail of the next dump: the pending list rendered through `prompts/page_lists_append.md`, or an empty tail
  *       when nothing waits.
  * @details
  * Takes the list out of the state (it stops being pending) and journals `pages.list_delivered` — the handover, not

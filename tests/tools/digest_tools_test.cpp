@@ -1,9 +1,9 @@
 //
-// Tests for the digest tools: #digest_overview (the table of contents) and #diary_read (a digest with its
+// Tests for the digest tools: #diary_overview (the table of contents) and #diary_read (a digest with its
 // resolved sources and entity links).
 //
 
-#include "tools/digest_overview.h"
+#include "tools/diary_overview.h"
 #include "tools/diary_read.h"
 
 #include <Diary.h>
@@ -74,15 +74,15 @@ int countOccurrences(AStringView haystack, AStringView needle) {
 }   // namespace
 
 // =====================================================================
-// digest_overview
+// diary_overview
 // =====================================================================
 
-TEST(DigestOverviewTest, ToolMetadata) {
+TEST(DiaryOverviewTest, ToolMetadata) {
     auto openAI = _new<OpenAIMock>();
-    Diary diary({.diaryDir = makeDiaryDir("digest_overview_diary"), .openAI = openAI});
-    auto tool = tools::digestOverview(diary);
+    Diary diary({.diaryDir = makeDiaryDir("diary_overview_diary"), .openAI = openAI});
+    auto tool = tools::diaryOverview(diary);
 
-    EXPECT_EQ(tool.name, "digest_overview");
+    EXPECT_EQ(tool.name, "diary_overview");
     EXPECT_FALSE(tool.description.empty());
     // no parameters: strict mode holds vacuously, there is nothing outside `required`
     EXPECT_TRUE(tool.parameters.properties.empty());
@@ -90,9 +90,9 @@ TEST(DigestOverviewTest, ToolMetadata) {
     EXPECT_TRUE(tool.strict);
 }
 
-TEST(DigestOverviewTest, ShowsOnlyTheHighestLevel) {
+TEST(DiaryOverviewTest, ShowsOnlyTheHighestLevel) {
     auto openAI = _new<OpenAIMock>();
-    auto diaryDir = makeDiaryDir("digest_overview_diary");
+    auto diaryDir = makeDiaryDir("diary_overview_diary");
     Diary diary({.diaryDir = diaryDir, .openAI = openAI});
 
     writeDigest(diaryDir, "digest-L1-0001 Week one",
@@ -105,7 +105,7 @@ TEST(DigestOverviewTest, ShowsOnlyTheHighestLevel) {
     // the overview reads files, it never embeds anything
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::digestOverview(diary);
+    auto tool = tools::diaryOverview(diary);
     OpenAITools tools {};
 
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {})));
@@ -119,9 +119,9 @@ TEST(DigestOverviewTest, ShowsOnlyTheHighestLevel) {
     EXPECT_FALSE(result.contains("digest-L1-0001")) << "result = " << result;
 }
 
-TEST(DigestOverviewTest, EntityLinksDoNotCountIntoSources) {
+TEST(DiaryOverviewTest, EntityLinksDoNotCountIntoSources) {
     auto openAI = _new<OpenAIMock>();
-    auto diaryDir = makeDiaryDir("digest_overview_diary");
+    auto diaryDir = makeDiaryDir("diary_overview_diary");
     Diary diary({.diaryDir = diaryDir, .openAI = openAI});
 
     saveEntry(diary, "1776310404", "Anna moved to Prague and started a new job at the zoo.");
@@ -140,7 +140,7 @@ TEST(DigestOverviewTest, EntityLinksDoNotCountIntoSources) {
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::digestOverview(diary);
+    auto tool = tools::diaryOverview(diary);
     OpenAITools tools {};
 
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {})));
@@ -149,9 +149,9 @@ TEST(DigestOverviewTest, EntityLinksDoNotCountIntoSources) {
     EXPECT_FALSE(result.contains("sources=7")) << "result = " << result;
 }
 
-TEST(DigestOverviewTest, CapsAtFiftyLines) {
+TEST(DiaryOverviewTest, CapsAtFiftyLines) {
     auto openAI = _new<OpenAIMock>();
-    auto diaryDir = makeDiaryDir("digest_overview_cap_diary");
+    auto diaryDir = makeDiaryDir("diary_overview_cap_diary");
     Diary diary({.diaryDir = diaryDir, .openAI = openAI});
 
     for (int i = 1; i <= 55; ++i) {
@@ -161,7 +161,7 @@ TEST(DigestOverviewTest, CapsAtFiftyLines) {
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::digestOverview(diary);
+    auto tool = tools::diaryOverview(diary);
     OpenAITools tools {};
 
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {})));
@@ -171,13 +171,13 @@ TEST(DigestOverviewTest, CapsAtFiftyLines) {
     EXPECT_TRUE(result.contains("5 more digests of level 1 are not shown")) << "result = " << result;
 }
 
-TEST(DigestOverviewTest, NoDigestsMessage) {
+TEST(DiaryOverviewTest, NoDigestsMessage) {
     auto openAI = _new<OpenAIMock>();
-    Diary diary({.diaryDir = makeDiaryDir("digest_overview_empty_diary"), .openAI = openAI});
+    Diary diary({.diaryDir = makeDiaryDir("diary_overview_empty_diary"), .openAI = openAI});
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
 
-    auto tool = tools::digestOverview(diary);
+    auto tool = tools::diaryOverview(diary);
     OpenAITools tools {};
 
     auto result = util::await_synchronously(tool.handler(ctxFor(tools, AJson::Object {})));

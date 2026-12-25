@@ -68,7 +68,7 @@ double lexicalOverlap(const ASet<AString>& queryTokens, const ASet<AString>& ent
 
 /**
  * @brief The ranking order of a query's results: the relatedness key quantised to three decimals (the listing
- *        prints two), then the entry_grep order for everything that prints equal - the note with the larger
+ *        prints two), then the diary_grep order for everything that prints equal - the note with the larger
  *        name (entries are named by their timestamp, so that is the newer note) first - deterministically,
  *        instead of whichever way the directory happened to be read.
  * @details
@@ -329,7 +329,35 @@ Diary::Diary(Init init)
              // a page write changes the links of the vault (the pages' notes are part of the all-notes link
              // index): the index built before the write answers for the pages as they were then. The lambda
              // dereferences the index on the first save, long after the construction has finished.
-             .onSaved = [this] { invalidateLinkIndex(); } })
+             .onSaved = [this] { invalidateLinkIndex(); },
+             .noteForModel = [this](const Pages::Page& page) {
+                 const auto& index = memoryUpdates();
+                 auto note = page.note;
+                 if (!index.pendingNoteNames.empty()) {
+                     auto lines = note.split('\n');
+                     lines.erase(std::remove_if(lines.begin(), lines.end(), [&](const AString& line) {
+                         const auto at = line.rfind(" ([[");
+                         return at != AString::NPOS && line.endsWith("]])") &&
+                                index.pendingNoteNames.contains(AString(line.substr(at + 4, line.size() - at - 7)));
+                     }), lines.end());
+                     note = lines.join("\n");
+                 }
+                 if (const auto id = page.id()) {
+                     AVector<memory_update::Update> replacements;
+                     for (const auto& update : updatesForSubject(*id)) {
+                         if (!update.supplements) {
+                             replacements << update;
+                         }
+                     }
+                     if (!replacements.empty()) {
+                         note = memory_update::apply(note, replacements);
+                     }
+                     if (auto it = index.pages.find(*id); it != index.pages.end()) {
+                         note = memory_updates::render(it->second) + "\n" + note;
+                     }
+                 }
+                 return note;
+             } })
   , mDigests({ .diaryDir = mInit.diaryDir }) {
     ALOG_TRACE(LOG_TAG) << "Diary::Diary: " << mInit.diaryDir;
     mInit.diaryDir.makeDirs();
@@ -375,6 +403,66 @@ Diary::NameIndex Diary::buildNameIndex(const std::list<EntryEx>& listing) {
         index.byFoldedName.emplace(foldedNoteName(name), &entry);
     }
     return index;
+}
+
+Diary::SubjectUpdates Diary::buildSubjectUpdates(const std::list<EntryEx>& listing) {
+    AVector<std::pair<std::int64_t, memory_update::Update>> dated;
+    for (const auto& entry : listing) {
+        for (const auto& property : entry.extraFrontmatter) {
+            auto correction = memory_update::fromProperty(property);
+            if (correction && entry.users.size() == 1 && entry.users.front() == correction->pageId) {
+                dated.emplace_back(entry.id.toLong().valueOr(0), std::move(*correction));
+            }
+        }
+    }
+    std::stable_sort(dated.begin(), dated.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    SubjectUpdates result;
+    for (auto& [date, correction] : dated) {
+        result[correction.pageId] << std::move(correction);
+    }
+    return result;
+}
+
+const AVector<memory_update::Update>& Diary::updatesForSubject(std::int64_t pageId) const {
+    static const AVector<memory_update::Update> empty;
+    const auto& index = *mSubjectUpdates;
+    const auto found = index.find(pageId);
+    return found == index.end() ? empty : found->second;
+}
+
+AString Diary::digestTextForModel(const Digests::Digest& digest) const {
+    const auto& updates = memoryUpdates().digests;
+    const auto it = updates.find(digest.id);
+    if (it == updates.end()) {
+        return digest.text;
+    }
+    const auto cited = memory_updates::render(it->second);
+    if (memory_updates::pending(digest, it->second)) {
+        return "Digest {} awaits rebuild.\n{}"_format(digest.id, cited);
+    }
+    return cited.empty() ? digest.text : cited + "\n" + digest.text;
+}
+
+AString Diary::digestTitleForModel(const Digests::Digest& digest) const {
+    const auto& updates = memoryUpdates().digests;
+    const auto it = updates.find(digest.id);
+    return it != updates.end() && memory_updates::pending(digest, it->second)
+             ? AString("Awaiting rebuild") : digest.title;
+}
+
+AString Diary::entryTextForModel(const EntryEx& entry) const {
+    const auto& direct = memoryUpdates().direct;
+    const auto it = direct.find(entry.id);
+    if (it == direct.end()) {
+        return entry.freeformBody;
+    }
+    AVector<memory_update::Update> replacements;
+    for (const auto& record : it->second) {
+        if (!record.update.supplements) {
+            replacements << record.update;
+        }
+    }
+    return memory_updates::render(it->second) + "\n" + memory_update::apply(entry.freeformBody, replacements);
 }
 
 std::list<Diary::EntryEx> Diary::parseAndRead() {
@@ -842,6 +930,13 @@ std::list<Diary::EntryEx> Diary::parse(AVector<Entry> diary) {
 void Diary::unload(std::list<EntryEx>::const_iterator it) {
     ALOG_TRACE(LOG_TAG) << "Diary::unload: " << it->id;
     save(*it);
+    // Unloading for plagiarism checks only removes the cached entry. Its verified corrections still apply.
+    if (std::any_of(it->extraFrontmatter.begin(), it->extraFrontmatter.end(), [](const AString& property) {
+            return memory_update::fromProperty(property).hasValue();
+        })) {
+        (void)*mSubjectUpdates;
+        (void)*mMemoryUpdates;
+    }
     // the indexes hold pointers into, and answer for, the cached listing: the erasure invalidates them
     mNameIndex.reset();
     mNoteLinkCounts.reset();

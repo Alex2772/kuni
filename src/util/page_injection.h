@@ -4,6 +4,7 @@
 #include <AUI/Common/AString.h>
 #include <AUI/Common/AVector.h>
 #include <Pages.h>
+#include "IOpenAIChat.h"
 
 #include <cstdint>
 #include <variant>
@@ -72,7 +73,7 @@ struct OpenChatInjection {
  * @return the pages and the spoofing warnings, as they are appended to the message; empty when there is
  *         nothing to inject.
  */
-[[nodiscard]] AString
-injectPages(const Pages& pages, const AVector<PageReference>& pageReferences, std::size_t maxChars);
+[[nodiscard]] AString injectPages(
+    const Pages& pages, const AVector<PageReference>& pageReferences, std::size_t maxChars, const IOpenAIChat::Session& context = {});
 
 }   // namespace page_injection

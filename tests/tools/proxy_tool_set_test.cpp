@@ -1,5 +1,5 @@
 //
-// Tests for the proxy tool set (proxy_tool_set): one of each diary reader plus ask, and `sleep` only when the
+// Tests for the proxy tool set (proxy_tool_set): one of each diary reader, and `sleep` only when the
 // caller passes it - the Telegram-on factory passes none (a proxy client or a prompt injection through one must
 // not put the live account to sleep), the proxy-only instance passes it wired to its own diary.
 //
@@ -37,7 +37,7 @@ void expectReadersPresent(const OpenAITools& tools) {
     for (const char* oldReader : { "entry_read", "page_read", "digest_read", "ask" }) {
         EXPECT_FALSE(tools.handlers().contains(oldReader));
     }
-    for (const char* name : { "entry_search", "diary_read", "entry_grep", "page_find", "digest_overview" }) {
+    for (const char* name : { "diary_search", "diary_read", "diary_grep", "diary_find_pages", "diary_overview" }) {
         EXPECT_TRUE(tools.handlers().contains(name)) << name << " is missing from the proxy tool set";
     }
 }
@@ -52,6 +52,7 @@ TEST(ProxyToolSetTest, TelegramOnSetHasNoSleep) {
 
     EXPECT_FALSE(tools.handlers().contains("sleep"));
     expectReadersPresent(tools);
+    EXPECT_EQ(tools.handlers().size(), 5u);
 }
 
 TEST(ProxyToolSetTest, StandaloneSetContainsSleep) {
@@ -62,4 +63,5 @@ TEST(ProxyToolSetTest, StandaloneSetContainsSleep) {
 
     EXPECT_TRUE(tools.handlers().contains("sleep"));
     expectReadersPresent(tools);
+    EXPECT_EQ(tools.handlers().size(), 6u);
 }

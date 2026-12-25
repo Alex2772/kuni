@@ -9,6 +9,7 @@
 #include <prompts.h>
 #include "tools/page_common.h"
 #include "util/diary_piece.h"
+#include "util/page_edits.h"
 #include "util/visible_text.h"
 
 namespace util {
@@ -109,29 +110,13 @@ inline int countEntryLinks(Diary& diary, AStringView note) {
             break;
         }
         auto target = bytes.substr(pos + 2, end - pos - 2);
-        if (const auto bar = target.find('|'); bar != std::string_view::npos) {
-            target = target.substr(0, bar);
-        }
-        if (diary.entryByNoteName(util::trimAscii(target))) {
+        target = util::trimAscii(target.substr(0, target.find('|')));
+        if (diary.entryByNoteName(target)) {
             ++count;
         }
         pos = end;
     }
     return count;
-}
-
-/**
- * @brief True when a page with that title or id already exists (the save would replace it, not create).
- */
-inline bool pageExists(Diary& diary, const Pages::Page& page) {
-    for (const auto& existing : diary.pages().list()) {
-        const bool sameTitle = existing.title == page.title;
-        const bool sameId = page.id() && existing.id() == *page.id();
-        if (sameTitle || sameId) {
-            return true;
-        }
-    }
-    return false;
 }
 
 // Alex2772 (14 Dec 2026): the tail is owned by the frame, not borrowed. A coroutine's reference parameter is not
@@ -141,7 +126,9 @@ inline bool pageExists(Diary& diary, const Pages::Page& page) {
 // read, and GCC's frame layout happened to keep the dead temporary intact, so the garbage read stayed invisible
 // until AddressSanitizer on a Clang 22 build reported it.
 inline AFuture<AVector<Diary::EntryEx>>
-diarySaveEntries(Diary& diary, AString llmSummartization, ASet<std::int64_t> contextIds, page_lifecycle::DumpTail tail = {}) {
+diarySaveEntries(Diary& diary, AString llmSummartization, ASet<std::int64_t> contextIds,
+                 page_lifecycle::DumpTail tail = {}, memory_update::SourceChannel updateSource = {},
+                 ASet<AString> pageRevisionsRead = {}) {
     auto id = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
 
     // the dump events sit outside every maintenance run: an empty session, trigger "dump"
@@ -152,11 +139,25 @@ diarySaveEntries(Diary& diary, AString llmSummartization, ASet<std::int64_t> con
     int piecesRejected = 0;
     AStringVector writtenPageTitles;
 
-    // stupid AI sometimes messes up with separators
-    llmSummartization.replaceAll("- --", "---");
-    llmSummartization.replaceAll("-- -", "---");
-    auto split = llmSummartization.split("---");
+    // Only separator lines split the dump; a verbatim quote can contain dashes.
+    const auto dump = AStringView(llmSummartization);
+    AVector<AStringView> split;
+    std::size_t begin = 0;
+    for (std::size_t line = 0; line < dump.size();) {
+        const auto end = dump.find('\n', line);
+        const auto separator = dump.substr(line, end == AStringView::NPOS ? end : end - line).trim();
+        if (separator == "---" || separator == "- --" || separator == "-- -") {
+            split << dump.substr(begin, line - begin);
+            begin = end == AStringView::NPOS ? dump.size() : end + 1;
+        }
+        line = end == AStringView::NPOS ? dump.size() : end + 1;
+    }
+    split << dump.substr(begin);
     AVector<Diary::EntryEx> result;
+    AVector<memory_update::Update> savedCorrections;
+    ASet<AString> correctedPageFiles;
+    ASet<std::int64_t> correctedPageIds;
+    AVector<SanitizedDiaryPiece> remainingPieces;
 
     for (const auto& take : split) {
         auto sanitized = sanitizeDiaryPiece(take);
@@ -166,53 +167,127 @@ diarySaveEntries(Diary& diary, AString llmSummartization, ASet<std::int64_t> con
                 << " tool-call markup token(s) from the piece";
         }
 
+        if (!memory_update::isPiece(sanitized.text)) {
+            remainingPieces << std::move(sanitized);
+            continue;
+        }
+
+        // The channel checks the author and quote. The vault checks the target before appending the update.
+        auto correction = memory_update::fromPiece(sanitized.text);
+        const auto page = correction ? diary.pages().byId(correction->pageId) : std::nullopt;
+        if (!correction || !page || !updateSource.verify) {
+            ++piecesRejected;
+            continue;
+        }
+        // Some models copy the page heading as the target. Its id has already selected the only eligible page.
+        if (correction->target.startsWith("Page:") &&
+            AStringView(correction->target).substr(5).trim() == page->title) {
+            correction->target.clear();
+        }
+        const auto preservePage = [&] {
+            correctedPageIds << correction->pageId;
+            correctedPageFiles << page->fileName;
+        };
+        if (!correction->target.empty() && !Digests::isAllDigits(correction->target)) {
+            if (auto digest = Digests::findIn(diary.digests().list(), correction->target)) {
+                correction->target = digest->id;
+            }
+        }
+        if (diary.updatesForSubject(correction->pageId).contains(*correction)) {
+            preservePage();
+            continue;
+        }
+        if (savedCorrections.contains(*correction)) {
+            continue;
+        }
+        const auto target = memory_updates::resolveTarget(diary, *correction);
+        if (!target) {
+            ++piecesRejected;
+            continue;
+        }
+        correction->target = target->id;
+        correction->sourceEntries = target->sourceEntries;
+        bool verified = false;
+        try {
+            verified = co_await updateSource.verify(*correction);
+        } catch (const AException& e) {
+            ALogger::warn("diarySaveEntries") << "Memory update source verification failed: " << e.getMessage();
+        }
+        if (!verified) {
+            ++piecesRejected;
+            continue;
+        }
+        // A retry or a second dump in the same second must append even when the page title is the same.
+        const auto& existingEntries = diary.list();
+        while (std::any_of(existingEntries.begin(), existingEntries.end(), [id](const Diary::EntryEx& existing) {
+            return existing.id.toLong() == id;
+        })) {
+            ++id;
+        }
+        Diary::EntryEx entry {
+          .id = "{}"_format(id++),
+          .extraFrontmatter = { memory_update::property(*correction) },
+          .users = { correction->pageId },
+          .freeformBody = "# Memory update for [[{}]]\n\n> {}"_format(
+              page->title, memory_update::quotedText(*correction)),
+        };
+        entry.fileName = Diary::fileNameFor(entry.id, entry.freeformBody);
+        diary.save(entry);
+        ALogger::info("diarySaveEntries") << "Saved memory update " << entry.id << " for page id " << correction->pageId;
+        preservePage();
+        savedCorrections << std::move(*correction);
+        result << std::move(entry);
+    }
+
+    for (auto& sanitized : remainingPieces) {
         // Alex2772 (10 Dec 2026): the model writes any name it remembers for the same person ([[Лиса]], [[лисичка]],
         // [[Лиса Смирнова]]); the [[links]] of a saved piece are normalized against the existing pages in code,
         // not in the prompt — the same rules for entries and pages (see page_tools::normalizeLinks)
-        sanitized.text = page_tools::normalizeLinks(diary, sanitized.text);
-
-        // Alex2772 (10 Dec 2026): pages are written only here, in the mandatory dump response — never by a tool.
-        // A page is her working note, not a diary entry: it is neither embedded nor plagiarism-checked, and a page
-        // with the same title or id replaces the old one.
+        // Page drafts are handled here. Even a rejected draft must stay out of the raw diary.
         if (Pages::isPagePiece(sanitized.text)) {
-            auto page = Pages::fromPiece(sanitized.text);
+            auto page = Pages::fromPiece(page_tools::normalizeLinks(diary, sanitized.text));
             if (!page) {
-                ALogger::info("diarySaveEntries") << "a page piece was rejected and is not stored";
                 ++piecesRejected;
                 continue;
             }
-            // Alex2772 (12 Dec 2026): a name belongs to one page - the first page to claim it keeps it. The
-            // model's aliases that fold onto another page's title or alias are dropped: two pages answering to
-            // the same name is how one page ends up swallowing another's person.
-            AOptional<AStringVector> droppedAliases;
-            auto dropped = page_tools::dropCollidingAliases(*page, diary.pages().list());
-            if (!dropped.empty()) {
-                ALogger::info("diarySaveEntries")
-                    << "page \"" << page->title << "\": dropped alias(es) [" << dropped.join(", ")
-                    << "]: the name is claimed by another page";
-                droppedAliases = std::move(dropped);
+            // The verified entry owns this change when a correction and a draft share the dump.
+            if ((page->id() && correctedPageIds.contains(*page->id())) ||
+                correctedPageFiles.contains(Diary::sanitizeFileName(page->title))) {
+                ++piecesRejected;
+                continue;
             }
-            const bool created = !pageExists(diary, *page);
-            // the note links every occurrence of an existing page's title too (aliases behind
-            // misc.linkify_page_aliases); the page does not link itself, and the header lines (Page:, ID:, Aliases:)
-            // are parsed away by fromPiece and stay as they are
-            page->note = page_tools::linkifyPageOwnNote(page->note, diary.pages().list(), *page,
-                                                        config().linkifyPageAliases);
-            diary.pages().save(*page);
-            if (created) {
+            const auto title = page->title;
+            page_edits::Result edit;
+            try {
+                edit = page_edits::apply(diary, std::move(*page), pageRevisionsRead);
+            } catch (const AException& e) {
+                ALogger::warn("diarySaveEntries") << "Page write failed: " << e.getMessage();
+                edit.reason = "write-failed";
+            }
+            if (!edit.reason.empty()) {
+                ++piecesRejected;
+                maintenance_log::log(session, "page.write_rejected",
+                    { .reason = std::move(edit.reason), .title = title, .mode = std::move(edit.mode) });
+                continue;
+            }
+            if (!edit.changed) {
+                continue;
+            }
+            if (edit.created) {
                 ++pagesCreated;
             } else {
                 ++pagesUpdated;
             }
-            writtenPageTitles << page->title;
-            maintenance_log::log(session, "page.written", { .title = page->title,
-                                                            .created = created,
-                                                            .entriesLinked = countEntryLinks(diary, page->note),
-                                                            .droppedAliases = std::move(droppedAliases) });
+            writtenPageTitles << edit.page->title;
+            maintenance_log::log(session, "page.written", { .title = edit.page->title,
+                                                            .created = edit.created,
+                                                            .entriesLinked = countEntryLinks(diary, edit.page->note),
+                                                            .droppedAliases = std::move(edit.droppedAliases),
+                                                            .mode = std::move(edit.mode) });
             continue;
         }
 
-        auto usersLine = extractUsersLine(sanitized.text, contextIds);
+        auto usersLine = extractUsersLine(page_tools::normalizeLinks(diary, sanitized.text), contextIds);
         if (usersLine.body.length() < 20) {
             ++piecesRejected;
             continue;   // random shit
@@ -305,11 +380,17 @@ inline AFuture<AVector<Diary::EntryEx>> diarySaveEntries(
     IOpenAIChat::Session context,
     IOpenAIChat::Params chatParams,
     ASet<std::int64_t> contextIds,
-    page_lifecycle::DumpTail tail = {}) {
+    page_lifecycle::DumpTail tail = {},
+    memory_update::SourceChannel updateSource = {}) {
     AString prompt = prompts().diarySave;
     if (!tail.prompt.empty()) {
         prompt += "\n\n" + tail.prompt;
     }
+    if (updateSource.verify) {
+        prompt += "\n\n" + prompts().memoryUpdates + "\n\n" + updateSource.instructions;
+    }
+    prompt += "\n\n" + prompts().pageWrites;
+    auto pageRevisionsRead = page_edits::readRevisions(context);
     context << IOpenAIChat::Message {
         .role = IOpenAIChat::Message::Role::USER,
         .content = std::move(prompt),
@@ -325,8 +406,8 @@ naxyi:
         };
         goto naxyi;
     }
-    context << botAnswer.choices.at(0).message;
-    co_return co_await diarySaveEntries(diary, botAnswer.choices.at(0).message.content, std::move(contextIds), std::move(tail));
+    co_return co_await diarySaveEntries(diary, botAnswer.choices.at(0).message.content, std::move(contextIds),
+                                        std::move(tail), std::move(updateSource), std::move(pageRevisionsRead));
 }
 
 /**

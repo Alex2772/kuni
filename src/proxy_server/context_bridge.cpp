@@ -71,7 +71,7 @@ AFuture<AVector<AString>> proxy_server::ContextBridge::collectAndSaveSessionsNot
         session["stream"] = false;
         session["messages"].asArray() << aui::to_json(IOpenAIChat::Message {
             .role = IOpenAIChat::Message::Role::USER,
-            .content = prompts().diarySave,
+            .content = prompts().diarySave + "\n\n" + prompts().pageWrites,
         });
         session.asObject().removeIf([](const auto& pair) {
             return pair.first == "tools";

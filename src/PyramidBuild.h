@@ -172,6 +172,9 @@ struct BuildResult {
      */
     int failedFormat = 0;
 
+    /** Existing digests still waiting to incorporate diary updates. */
+    int pendingUpdates = 0;
+
     /**
      * @brief Digests whose note already existed in the output folder and was kept, not rebuilt.
      */

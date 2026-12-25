@@ -285,8 +285,16 @@ public:
         co_return co_await sleep_consolidation::consolidateDiary(diary(), openAI(), session);
     }
 
-
 protected:
+    memory_update::SourceChannel memoryUpdateSource(const IOpenAIChat::Session& context) const override {
+        return {
+          .verify = [telegram = mTelegram, &context](const memory_update::Update& correction) {
+              return llmui::verifyMemoryUpdate(*telegram, context, correction);
+          },
+          .instructions = prompts().telegramUpdateSource,
+        };
+    }
+
     AString onCleanContext() const override {
         AString result = AppBase::onCleanContext();
         // Alex2772 (9 Jul 2026):

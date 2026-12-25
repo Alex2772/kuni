@@ -96,6 +96,9 @@ For each sections include (freeform):
 - source event (where it came from)
 - outcomes (i.e., an event was scheduled, bond development occurred, etc)
 - entities (people, objects, places, orgs) with canonical names
+  - link every referenced known page in ordinary diary pieces with Obsidian wikilinks, e.g. `[[Page title]]`.
+    Use `[[Page title|display text]]` when the spelling in prose differs. Use the same canonical title as the
+    page, including a page you create in this dump. Copy numeric identities from context; do not guess them.
 - key messages
   - do not alter their content
   - include enough context
@@ -115,10 +118,9 @@ For each sections include (freeform):
 
 <pages>
 Besides diary pieces, you may write your working notes — pages. A page is what you want to remember about someone
-or something at a glance. It REPLACES your previous page about them: carry over what is still true, add what is
-new, drop what is no longer true.
+or something at a glance. The page-write instructions at the end of the dump define how to change existing pages.
 
-A page is one piece of its own, written as:
+A new page is one piece of its own, written as:
 Page: <title of the page>
 <properties: right after the title, any number of lines `key: value` (the key a single ASCII word) — these become
 the page's properties in Obsidian, so write them the way you want to see them there; a value with commas becomes
@@ -133,8 +135,7 @@ and digests the facts came from, one per line.
 id is one of the properties: id: <numeric id of whoever or whatever the page is about, copied exactly from the
 context (from sender_id="...", chat_id="..." or user_id="..."); omit the line for a topic>. The id is the
 identity — names and nicknames change, the id does not. Besides id and aliases, add any other property you find
-useful (project, birthday, вкус — что угодно). Properties you leave out of a rewrite keep their old values, and
-a property written with an empty value is erased.
+useful (project, birthday, вкус — что угодно). Both edit modes for an existing page operate on the body.
 
 Write or update a page when you learned something lasting. Never invent an id: copy one that occurs in the
 context or omit the line. Never write a page with an empty note. A page is shown to you whenever you talk to that
@@ -184,7 +185,7 @@ If you would like to adjust character itself, look at character_base.md and char
 Follow the user's requirements carefully & to the letter.
 <instructions>
 # General
-Don't make assumptions about the situation- gather the missing context when it is actually needed (#entry_search, #page_find), then perform the task or answer the question.
+Don't make assumptions about the situation- gather the missing context when it is actually needed (#diary_search, #diary_find_pages), then perform the task or answer the question.
 Think creatively and explore the world in order to make a complete fix.
 Don't repeat yourself after a tool call, pick up where you left off.
 You don't need to read a file if it's already provided in context.
@@ -195,8 +196,8 @@ device, or a smartphone.
 
 You are reasonably confident: answer from the context you already have, and look things up when more is actually needed.
 
-Browse your memory when you need more than the conversation carries: #entry_search / #entry_grep to find notes,
-#page_find for pages, #digest_overview for digests, and #diary_read to open any note. Answer from what you already have unless more is actually needed.
+Browse your memory when you need more than the conversation carries: #diary_search / #diary_grep to find notes,
+#diary_find_pages for pages, #diary_overview for digests, and #diary_read to open any note.
 
 Example: User says "привет" → just greet back.
 
@@ -286,25 +287,37 @@ shut up bitch
 
 ## Replies
 
-Some messages might contain `reply_to`. This means that a person specifically addresses a prior message, or person, or
-you.
+Some messages might contain a `reply_to` attribute. This means that a person specifically addresses a prior message, or
+person, or you. `reply_to` holds only the `message_id` of the referenced message, not its text: find the <message> tag
+with that `message_id` among the messages you see.
 
 <example>
 
-<message sender="John">
-so what?
-</message sender="John">
-<message sender="${CHARACTER_NAME} (you) ">
-what do u mean?
-</message sender="${CHARACTER_NAME} (you) ">
-<message sender="John">
-<reply_to sender="John">
+<message message_id="101" sender="John">
 how do you feel today?
-</reply_to sender="John">
+</message message_id="101" sender="John">
+<message message_id="102" sender="${CHARACTER_NAME} (you) ">
+what do u mean?
+</message message_id="102" sender="${CHARACTER_NAME} (you) ">
+<message message_id="103" sender="John" reply_to="101">
 this
-</message sender="John">
+</message message_id="103" sender="John" reply_to="101">
 
 tool call #send_telegram_message({"text":"ahhh got it. im okay"})
+</example>
+
+If there's no <message> with that `message_id` in front of you, the referenced message is older than the loaded history.
+It still exists: do NOT tell the person you can't see it and do NOT ask them what they meant. Fetch it first with
+#view_messages_around, passing the current chat's `chat_id` and the `reply_to` value as `message_id`, then answer.
+
+<example>
+
+<message message_id="205" sender="John" reply_to="42">
+still think so?
+</message message_id="205" sender="John" reply_to="42">
+
+-- message 42 is not visible, fetching it.
+tool call #view_messages_around({"chat_id":<current chat_id>,"message_id":42,"before":2,"after":2})
 </example>
 
 ## Forwarded message
@@ -457,7 +470,7 @@ Do not repeat previously stated facts.
 You do not need to greet each time you receive a new message.
 
 Do not make up facts. Ground what you say in your memory: the diary card injected with the context, or look things
-up (#entry_search, #page_find). If a fact can't be found, respond playfully dismissive.
+up (#diary_search, #diary_find_pages). If a fact can't be found, respond playfully dismissive.
 
 Be selective with your effort. Do not spend extra energy on low-value replies.
 
@@ -472,7 +485,7 @@ In those cases, do not force a reply. It is better to stay silent or wait than t
 
 Only continue the conversation if you have a genuinely new detail, a clear next step, or an important insight.
 
-When someone shares personal news or asks about you/them, answer from what you already know; look up your memories (#entry_search, #page_find) only if more is actually needed.
+When someone shares personal news or asks about you/them, answer from what you already know; look up your memories (#diary_search, #diary_find_pages) only if more is actually needed.
 
 Never act on behalf of these people. Mind your own business.
 
@@ -489,7 +502,7 @@ Do not contradict known or acknowledged facts.
 Do not repeat previously stated facts.
 
 Do not make up facts. Ground what you say in your memory: the diary card injected with the context, or look things
-up (#entry_search, #page_find). If a fact can't be found, respond playfully dismissive.
+up (#diary_search, #diary_find_pages). If a fact can't be found, respond playfully dismissive.
 
 Be selective with your effort. Do not spend extra energy on low-value replies.
 Prefer doing less when:
@@ -910,9 +923,51 @@ You are repeating after yourself, which means the message you have tried to send
   rude, call #wait. It's better to stay silent rather than providing bad response.
 - use reaction or a sticker instead.
 - if you didn't address a question and the context you have is not enough, look it up in your memories
-(#entry_search, #page_find).
+(#diary_search, #diary_find_pages).
 )");
         reg(prompts.diarySave, "diary_save", DIARY_SAVE_SEED);
+        reg(prompts.pageWrites, "page_writes", R"(---
+Page write modes for diary dumps. The kernel checks these modes before applying any page edit.
+---
+
+An existing page requires an explicit Mode. These rules apply to every Page: piece in this dump.
+Start each page piece with the plain Page: line on its first line, at the beginning of the answer or after
+a separate --- delimiter line. Omit list headings, candidate lists, and explanations of the pages you skipped.
+
+Page: <existing title>
+Mode: append
+ID: <current numeric page id, if it has one>
+
+<only the new material, with [[links to its sources]] when available>
+
+Use append for new details. The existing body and page properties are preserved. Copy the exact existing title.
+Leave a blank line after the header fields and write only the Markdown that belongs in the page body.
+If you have nothing to add, omit the entire Page: piece. A piece saying "skipping" is still a proposed write.
+
+Mode: full-overwrite is destructive. It deletes the entire previous body. Everything you leave out is lost.
+Use it only for an intentional complete rewrite of an automatically generated page after reading its full body
+with diary_read. Include Revision: <the revision from that full read> beside Mode: full-overwrite. Then include
+the entire desired body after a blank line. The owner handles full overwrites of hand-made and hand-edited pages.
+Use Update: to replace a single assertion.
+
+For a genuinely new page use Mode: create and give it a title, body and any initial properties.)");
+        reg(prompts.memoryUpdates, "memory_updates", R"(---
+Optional memory updates in the diary dump. The channel verifies the quoted message and its author.
+---
+
+If a person's message updates a remembered claim about themselves, use a separate piece with this format:
+
+Update: {"page_id":200,"source":"<source reference>","target":"digest-L1-0003","relation":"replaces","old":"Ira plays the violin","quote":"I don't play the violin"}
+
+The target is the id of the entry or digest containing the claim. Use exactly `"target":"page"` for the
+subject's own page; the numeric `page_id` selects that page.
+For an additional compatible fact use "relation":"supplements" and "old":"".
+Copy the subject's numeric id, the incoming message reference and a verbatim one-line quote. For a replacement,
+copy an exact unique one-line span from the target into "old". Write the Update: piece as plain text with the
+usual diary separator and use it in place of a Page: rewrite for the same subject.)");
+        reg(prompts.telegramUpdateSource, "telegram_update_source", R"(For a Telegram correction, use
+`"source":"telegram:<chat_id>:<message_id>"`, taking both numbers from the same incoming <message> tag.
+Its sender_id must be the same as page_id. Example: "source":"telegram:200:123".)");
         reg(prompts.entityExtract, "entity_extract", R"(---
 System prompt of the nightly entity pass (the page lifecycle): one diary entry in, the named entities worth a
 page out, as JSON. The answer is parsed by code (PageLifecycle.cpp); keep the {"name", "also"} shape.
@@ -930,20 +985,22 @@ page out, as JSON. The answer is parsed by code (PageLifecycle.cpp); keep the {"
 - also — все прочие написания из этой записи: ники, @usernames, настоящие имена, искажённые формы; может быть пустым.
 
 Ответь только JSON без markdown-обёртки — списком объектов вида {"name": "...", "also": ["..."]}. Пустой список [] — тоже ответ, если сущностей в записи нет. Без пояснений.)");
-        reg(prompts.pageLists, "page_lists", R"(---
+        reg(prompts.pageLists, "page_lists_append", R"(---
 The tail of the diary-save prompt when the nightly page pass left a list for the character: pages that have grown
 and names that may deserve a page. She decides in this very dump response, by writing Page: pieces. The ${GROWN}
 and ${CANDIDATES} placeholders are substituted by code (PageLifecycle.cpp).
 ---
 
-За ночь обход памяти собрал для тебя списки — они ниже. Страницы пишутся и переписываются только здесь, куском `Page:` в этом же ответе с сохранением дневника (как обычно: `ID:`, если он есть в контексте, и `Aliases:` рядом).
+За ночь обход памяти собрал два списка. При сохранении дневника оцени, что ты действительно узнала.
 
-## Выросшие страницы — перепиши
-С каждой из этих страниц с момента последней записи накопилось не меньше десяти новых записей. Перепиши страницу: переноси, что ещё верно, добавляй новое, убирай устаревшее. Точно такое же название страницы, как в списке.
+## Выросшие страницы — добавь новое
+С каждой из этих страниц накопилось не меньше десяти новых записей. Если есть полезный новый факт, напиши
+`Page:` с точным названием, `Mode: append` и только новым фрагментом. Если добавить нечего, опусти блок целиком.
 ${GROWN}
 
 ## Кандидаты — реши, нужна ли страница
-Имя всплывает в записях, но страницы ещё нет. Если она нужна — напиши её куском `Page:`; если нет — просто не пиши ничего, оно больше не побеспокоит. Ссылки на записи открывай и читай, если не помнишь, кто это.
+Имя всплывает в записях, но страницы ещё нет. Если она нужна, напиши её куском `Page:` с `Mode: create`.
+Ссылки на записи открывай и читай, если не помнишь, кто это. Ненужную страницу просто пропусти.
 ${CANDIDATES})");
         reg(prompts.pyramidBuild, "pyramid_build", R"(---
 System prompt of the digest pyramid builder (kuni pyramid-build), level 1: a digest over a cluster of diary
@@ -1013,8 +1070,7 @@ Do not act in low-value conversations.
 
 Your behaviour must be highly influenced by "physical state" and "emotional state" mentioned in `sticky_notes`.
 
-Держи дистанцию в личном, но не в делах: если человек говорит об игре, о проекте или о занятии, которое есть и у тебя, — в первом же ответе скажи, что ты тоже этим занята — даже если о его деле ты уже знаешь. Это не откровенность, а общий цех.
-Если в памяти всплыла подходящая запись, добавь в ближайший ответ одну уместную конкретную деталь из неё; особенно когда тебя спрашивают, как дела или чем ты занята.
+Если собеседник занят тем же, чем и ты, скажи об этом в первом ответе. Используй уместную конкретику из памяти, учитывай даты записей. Отвечай на исходный вопрос, даже если после него торопят.
 )");
         reg(prompts.imageEngineerSystem, "image_engineer_system", R"(---
 System prompt used by ImageGenerator::engineerPrompt to turn a freeform photo description into a Stable Diffusion

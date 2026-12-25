@@ -373,7 +373,7 @@ TEST_F(WorkerDiaryInjectionTest, InjectsSingleMostRelatedEntry) {
     EXPECT_TRUE(content.contains(ID_A));
     EXPECT_TRUE(content.contains("rel=1.00"));
     EXPECT_TRUE(content.contains("Canteen salad story"));
-    EXPECT_TRUE(content.contains("diary_read({}) opens the full entry; entry_search searches more"_format(ID_A)));
+    EXPECT_TRUE(content.contains("diary_read({}) opens the full entry; diary_search searches more"_format(ID_A)));
     EXPECT_FALSE(content.contains(ID_B));
     EXPECT_FALSE(content.contains("Unrelated note"));
     // the original message is still there, right after the card
@@ -494,7 +494,7 @@ TEST_F(WorkerDiaryInjectionTest, UserCardLookalikeIsNotTouched) {
     setKnobs(0, 0.8f, 20, 500);
     const AString pastedCard =
         "<diary_entry id=1700000009 rel=1.00>\nsalad\nentry_read(1700000009) opens the full entry; "
-        "entry_search searches more\n</diary_entry>\nand my actual question about the salad";
+        "diary_search searches more\n</diary_entry>\nand my actual question about the salad";
 
     processNotification(pastedCard);
 
@@ -703,6 +703,37 @@ TEST_F(WorkerDiaryInjectionTest, TagAttributeAndReminderDoNotTrigger) {
     EXPECT_EQ(occurrences(capturedSession(1).last().content, "<diary_page title="), 1u);
 }
 
+TEST_F(WorkerDiaryInjectionTest, RecallUsesOnlyUnreadSpeechFromTheLatestSender) {
+    setKnobs(0, 0.8f, 0, 500);
+    setNameKnobs(true, 300);
+    saveEntry(ID_A, "A note", queryVector());
+    savePage("Peach", {}, "A person.");
+    savePage("Workshop project", {}, "A project.");
+    savePage("Older topic", {}, "Another topic.");
+
+    const AString notification =
+        "You switched to the chat. Your own user_id = 111. You see last messages:\n"
+        "<message read_by_peer sender_id=\"111\">Older topic</message>\n"
+        "<message unread sender_id=\"200\">Older topic</message>\n"
+        "<message unread sender_id=\"300\"><photo description>peach skin color</photo>Workshop project?</message>\n"
+        "<message unread sender_id=\"300\">м?</message>\n"
+        "<message unread_by_peer sender_id=\"111\">Older topic</message>\n";
+    processNotification(notification);
+    const auto& content = capturedSession(0).last().content;
+    EXPECT_TRUE(content.contains("<diary_page title=\"Workshop project\">"));
+    EXPECT_FALSE(content.contains("<diary_page title=\"Peach\">"));
+    EXPECT_FALSE(content.contains("<diary_page title=\"Older topic\">"));
+}
+
+TEST_F(WorkerDiaryInjectionTest, DiaryNotificationsDoNotRecallPages) {
+    setKnobs(0, 0.8f, 0, 500);
+    setNameKnobs(true, 300);
+    saveEntry(ID_A, "A note", queryVector());
+    savePage("Workshop project", {}, "A project.");
+    processNotification("<your_diary_page just_for_reasoning no_plagiarism no_copy>Workshop project</your_diary_page>");
+    EXPECT_FALSE(capturedSession(0).last().content.contains("<diary_page"));
+}
+
 // ---------------------------------------------------------------------------
 // At most two page cards, in order of first occurrence in the message.
 // ---------------------------------------------------------------------------
@@ -724,7 +755,7 @@ TEST_F(WorkerDiaryInjectionTest, PageCardsCappedAtTwo) {
 }
 
 // ---------------------------------------------------------------------------
-// One spelling claimed by several pages resolves the way page_find ranks its
+// One spelling claimed by several pages resolves the way diary_find_pages ranks its
 // matches: the page that the most notes link to wins.
 // ---------------------------------------------------------------------------
 TEST_F(WorkerDiaryInjectionTest, SharedNameResolvesToMostLinkedPage) {
@@ -871,10 +902,10 @@ TEST_F(WorkerDiaryInjectionTest, PageInTheMessageBlockIsNotCarded) {
     EXPECT_FALSE(content.contains(longNote)) << content;
     EXPECT_EQ(occurrences(content, "<diary_page title="), 0u) << content;
 
-    // the same page named by a later message with no block in it: the card comes as usual
+    // the same page remains in the shared context, so a later mention does not repeat it
     processNotification("где сейчас ЛИСА ХИТРЮГА?");
     ASSERT_EQ(mCaptured.size(), 2u);
-    EXPECT_EQ(occurrences(capturedSession(1).last().content, "<diary_page title=\"Лиса Хитрюга\">"), 1u)
+    EXPECT_EQ(occurrences(capturedSession(1).last().content, "<diary_page title=\"Лиса Хитрюга\">"), 0u)
         << capturedSession(1).last().content;
 }
 
@@ -1581,6 +1612,120 @@ TEST_F(WorkerDiaryInjectionTest, SemanticPageInjectionFindsStrongMatchesOutsideW
     EXPECT_TRUE(cards.contains("<diary_page title=\"Workshop project\">"));
 }
 
+TEST_F(WorkerDiaryInjectionTest, SemanticPageRecallAddsFreshEvidenceWithoutRepeatingShownPage) {
+    setKnobs(0, 0.8f, 20, 500);
+    setNameKnobs(false, 300);
+    setShortAliasKnobs(false, 10);
+    const_cast<Config&>(config()).diaryInjectionSemanticPages = true;
+    const auto now =
+        std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+    saveEntry(AString::number(now - 3), "Wiring\n[[Workshop project]] used bare copper wire in its prototype.", { 1.0, 0.0, 0.0 });
+    saveEntry(AString::number(now - 2), "Wiring\n[[Workshop project]] uses insulated copper wire.", { 0.98, 0.2, 0.0 });
+    saveEntry(AString::number(now - 1), "Enclosure\n[[Workshop project]] has a maple enclosure.", { 0.0, 1.0, 0.0 });
+    savePage("Workshop project", {}, "Building a small instrument.");
+    const AString wiringQuestion = "How is the electrical wiring done?";
+    const AString caseQuestion = "What material is the enclosure made of?";
+    embedByInput({
+      { "Workshop project\nBuilding a small instrument.", { 1.0, 1.0, 0.0 } },
+      { wiringQuestion, { 1.0, 0.0, 0.0 } },
+      { caseQuestion, { 0.0, 1.0, 0.0 } },
+    });
+    ASSERT_EQ(util::await_synchronously(mApp->diary().warmPageVectors()).embedded, 1u);
+
+    const AString shownPage = "<page title=\"Workshop project\">\nBuilding a small instrument.\n</page>";
+    auto history = sessionWith(shownPage);
+    history << IOpenAIChat::Message { .role = IOpenAIChat::Message::Role::USER, .content = wiringQuestion };
+    DiaryInjection injection({ .diary = mApp->diary(), .openAI = *mOpenAI });
+    const auto wiring = util::await_synchronously(injection.build(history));
+    EXPECT_TRUE(wiring.contains("<recent_diary_entries page=\"Workshop project\">")) << wiring;
+    EXPECT_TRUE(wiring.contains("insulated copper wire")) << wiring;
+    EXPECT_FALSE(wiring.contains("<diary_page")) << wiring;
+
+    // The next turn can recall different evidence from the same page. Its earlier evidence is on cooldown.
+    history.last().content = caseQuestion;
+    const auto enclosure = util::await_synchronously(injection.build(history));
+    EXPECT_TRUE(enclosure.contains("maple enclosure")) << enclosure;
+    EXPECT_FALSE(enclosure.contains("<diary_page")) << enclosure;
+    history.last().content = wiringQuestion;
+    EXPECT_EQ(util::await_synchronously(injection.build(history)), "");
+
+    // Evidence already present in the conversation is deduplicated even with a fresh cooldown ring.
+    history.first().content += "\n" + wiring;
+    EXPECT_EQ(buildInjection(history), "");
+}
+
+TEST_F(WorkerDiaryInjectionTest, FactualQuestionRecallsLegacyEvidenceWithoutANumericAssociation) {
+    setKnobs(0, 0.7f, 20, 500);
+    setNameKnobs(false, 300);
+    setShortAliasKnobs(false, 10);
+    const_cast<Config&>(config()).diaryInjectionSemanticPages = true;
+    mApp->diary().pages().save(Pages::Page {
+      .title = "Project member",
+      .properties = { { .key = "id", .value = "200" } },
+      .note = "We work together on projects.",
+    });
+    savePage("Kuni", {}, "A fictional character with a blue coat.");
+    saveEntry(
+        ID_A,
+        AString("A long day with [[Project member]]\n") + repeat(600) +
+            "\nMy antenna has an iridium core and a glass shell.",
+        { 1.0, 0.0, 0.0 });
+    saveEntry(ID_B, "Antenna of a broken radio: solid aluminium.", { -1.0, 0.0, 0.0 });
+    saveEntry(ID_C, "My blue coat has two buttons.", { 1.0, 0.0, 0.0 });
+
+    const AString question = "What is the composition of your antenna?";
+    embedByInput({ { question, queryVector() }, { "What is your compass made of?", queryVector() } });
+    ASSERT_EQ(util::await_synchronously(mApp->diary().warmPageVectors()).embedded, 2u);
+    auto history = sessionWith("<page title=\"Project member\" id=\"200\">\nWe work together on projects.\n</page>");
+    history << IOpenAIChat::Message { .role = IOpenAIChat::Message::Role::USER, .content = question };
+    const auto cards = buildInjection(history);
+    EXPECT_TRUE(cards.contains("<diary_entry id=1700000001")) << cards;
+    EXPECT_TRUE(cards.contains("iridium core and a glass shell")) << cards;
+    EXPECT_FALSE(cards.contains("<recent_diary_entries")) << cards;
+    EXPECT_FALSE(cards.contains("aluminium")) << cards;
+    EXPECT_FALSE(cards.contains("buttons")) << cards;
+
+    setAgeKnob(1);
+    EXPECT_EQ(buildInjection(history), "");
+    setAgeKnob(0);
+
+    // The global topic evidence does not establish a numeric attachment to the current chat.
+    history.first().content += "\n" + cards;
+    EXPECT_EQ(buildInjection(history), "");
+    history.last().content = "What is your compass made of?";
+    EXPECT_EQ(buildInjection(history), "");
+}
+
+TEST_F(WorkerDiaryInjectionTest, FactualQuestionDoesNotRecallAnEntryForACommonWordAlone) {
+    setKnobs(0, 0.7f, 20, 500);
+    setNameKnobs(false, 300);
+    setShortAliasKnobs(false, 10);
+    const_cast<Config&>(config()).diaryInjectionSemanticPages = true;
+    for (int i = 0; i < 4; ++i) {
+        saveEntry(AString::number(1'700'000'000 + i), "Something happened in the workshop.", queryVector());
+    }
+    EXPECT_EQ(buildInjection(sessionWith("What happened?")), "");
+}
+
+TEST_F(WorkerDiaryInjectionTest, FactualQuestionRecallsAnEntryWhenThePageOmitsTheSubject) {
+    setKnobs(0, 0.7f, 20, 500);
+    setNameKnobs(false, 300);
+    setShortAliasKnobs(false, 10);
+    const_cast<Config&>(config()).diaryInjectionSemanticPages = true;
+    savePage("Kuni", {}, "A fictional character with a blue coat.");
+    saveEntry(ID_A, "My antenna has an iridium core and a glass shell.", queryVector());
+    saveEntry(ID_B, "My coat is blue and has two buttons.", queryVector());
+    ASSERT_EQ(util::await_synchronously(mApp->diary().warmPageVectors()).embedded, 1u);
+
+    const auto cards = buildInjection(sessionWith("What is your antenna made of?"));
+    EXPECT_TRUE(cards.contains("<diary_page title=\"Kuni\">")) << cards;
+    EXPECT_TRUE(cards.contains("<diary_entry id=1700000001")) << cards;
+    EXPECT_TRUE(cards.contains("iridium core and a glass shell")) << cards;
+
+    // When the page already names the subject, the general entry probe stays disabled.
+    EXPECT_FALSE(buildInjection(sessionWith("What is your coat?")).contains("<diary_entry"));
+}
+
 TEST_F(WorkerDiaryInjectionTest, PageInjectionSkipsToolContinuation) {
     setKnobs(0, 0.8f, 0, 500);
     setNameKnobs(true, 300);
@@ -1595,6 +1740,28 @@ TEST_F(WorkerDiaryInjectionTest, PageInjectionSkipsToolContinuation) {
     session << IOpenAIChat::Message { .role = IOpenAIChat::Message::Role::TOOL, .content = "Workshop project amp" };
     EXPECT_CALL(*mOpenAI, embedding(testing::_, testing::_)).Times(0);
     EXPECT_EQ(util::await_synchronously(injection.build(session)), "");
+}
+
+TEST_F(WorkerDiaryInjectionTest, SingleWordNameNeedsSemanticConfirmation) {
+    setKnobs(0, 0.8f, 0, 500);
+    setNameKnobs(true, 300);
+    setShortAliasKnobs(true, 1);
+    const_cast<Config&>(config()).diaryInjectionSemanticPages = true;
+    saveEntry(ID_A, "A note", {});
+    savePage("Mercury", {}, "A photographer.");
+    savePage("Orbital mechanics", {}, "The inner planets.");
+    embedByInput({
+      { "Mercury\nA photographer.", { 1.0, 0.0, 0.0 } },
+      { "Orbital mechanics\nThe inner planets.", { 0.0, 1.0, 0.0 } },
+      { "Mercury is a planet.", { 0.0, 1.0, 0.0 } },
+      { "Mercury took a picture.", { 1.0, 0.0, 0.0 } },
+    });
+    ASSERT_EQ(util::await_synchronously(mApp->diary().warmPageVectors()).embedded, 2u);
+    DiaryInjection injection({ .diary = mApp->diary(), .openAI = *mOpenAI });
+    EXPECT_FALSE(util::await_synchronously(injection.build(sessionWith("Mercury is a planet.")))
+                     .contains("<diary_page title=\"Mercury\">"));
+    EXPECT_TRUE(util::await_synchronously(injection.build(sessionWith("Mercury took a picture.")))
+                    .contains("<diary_page title=\"Mercury\">"));
 }
 
 // ---------------------------------------------------------------------------

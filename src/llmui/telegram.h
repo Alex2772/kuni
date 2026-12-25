@@ -4,8 +4,13 @@
 #include <Pages.h>
 #include <telegram/ITelegramClient.h>
 #include <util/page_injection.h>
+#include <util/memory_update.h>
 
 namespace llmui {
+[[nodiscard]]
+AFuture<bool> verifyMemoryUpdate(
+    ITelegramClient& telegram, const IOpenAIChat::Session& context, const memory_update::Update& correction);
+
 [[nodiscard]]
 AFuture<AString> extractSenderName(ITelegramClient& telegram, td::td_api::MessageSender& sender);
 

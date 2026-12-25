@@ -390,7 +390,7 @@ AFuture<double> Digests::relatednessOf(Diary& diary, AString id, AString embeddi
 AOptional<Digests::Digest> Digests::parseFile(AString fileStem, AStringView text) {
     // Alex2772 (10 Dec 2026): a digest cites its sources as [[wikilinks]] under "## Sources", not as ids in a
     // frontmatter: the diary is read as an Obsidian vault, and the model should meet links in one form everywhere.
-    // A frontmatter added by hand in Obsidian is skipped: only the body is interpreted, nothing is read from it.
+    // The frontmatter can carry the diary updates incorporated by this revision.
     // the digest id is the file stem up to the first space; the title falls back to the rest of the stem. Both are
     // copied out before the stem is moved into the digest: a moved-from stem dangles the view for short
     // (small-buffer) names.
@@ -412,6 +412,16 @@ AOptional<Digests::Digest> Digests::parseFile(AString fileStem, AStringView text
     AStringView sourcesSection;
     const auto body = [&]() -> AStringView {
         if (auto fm = util::findFrontmatter(text)) {
+            for (auto line : AStringView(fm->lines).split('\n')) {
+                constexpr AStringView KEY = "memory_updates:";
+                if (line.startsWith(KEY)) {
+                    for (auto id : AStringView(util::unquote(util::trimAscii(line.substr(KEY.size())))).split(' ')) {
+                        if (isAllDigits(id)) {
+                            digest.appliedUpdates << AString(id);
+                        }
+                    }
+                }
+            }
             return AStringView(fm->body);
         }
         return text;
