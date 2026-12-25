@@ -380,7 +380,13 @@ AFuture<> Worker::handleNotification(std::shared_ptr<bool> alive, NotificationMa
                     << "Reasoning recall replay page=" << result.match->fileName
                     << " verified_by=" << (result.match->matchedEvidence ? "evidence" : "cue");
             } catch (const AException& e) {
-                mLogger.warn(LOG_TAG) << "Reasoning recall skipped: " << e;
+                const auto message = e.getMessage();
+                const auto timeout = message.find("timed out after ");
+                if (timeout != AString::NPOS) {
+                    mLogger.warn(LOG_TAG) << "Reasoning recall skipped: " << message.substr(timeout);
+                } else {
+                    mLogger.warn(LOG_TAG) << "Reasoning recall skipped: " << e;
+                }
                 break;
             }
         }
