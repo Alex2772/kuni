@@ -2301,6 +2301,33 @@ TEST_F(WorkerDiaryInjectionTest, FactualQuestionRecallsAnEntryWhenThePageOmitsTh
     EXPECT_FALSE(buildInjection(sessionWith("What is your coat?")).contains("<diary_entry"));
 }
 
+TEST_F(WorkerDiaryInjectionTest, NamedDetailQuestionFollowsPageSourcesEvenWhenTheOverviewMentionsTheTopic) {
+    setKnobs(0, 0.7f, 20, 500);
+    setNameKnobs(true, 400);
+    setShortAliasKnobs(false, 10);
+    const_cast<Config&>(config()).diaryInjectionSemanticPages = true;
+    saveEntry(ID_A, "Лиса Соседка сделала оправу окуляра телескопа из бронзы.", queryVector());
+    saveEntry(ID_B, "Белка Детали сделала оправу окуляра телескопа из стекла.", queryVector());
+    saveEntry(ID_C, "Лиса Соседка обсуждала ремонт старого телескопа в мастерской.", queryVector());
+    const auto digests = mApp->diary().directory() / "digests";
+    digests.makeDirs();
+    AFileOutputStream(digests / "digest-L1-0099 Телескоп.md")
+        << "# Телескоп\nЛиса Соседка собрала телескоп.\n\n## Sources\n- [[1700000001]]\n"
+           "- [[1700000002]]\n";
+    savePage("Лиса Соседка", {}, "Лиса Соседка сделала оправу окуляра телескопа.\n\n"
+                              "## See also\n- [[digest-L1-0099]]");
+    const AString question = "Какой материал Лиса Соседка использовала для оправы окуляра телескопа?";
+    const auto cards = buildInjection(sessionWith(question));
+    EXPECT_TRUE(cards.contains("<diary_page title=\"Лиса Соседка\"")) << cards;
+    EXPECT_TRUE(cards.contains("Лиса Соседка сделала оправу окуляра телескопа из бронзы.")) << cards;
+    EXPECT_TRUE(cards.contains("diary_read(1700000001)")) << cards;
+    EXPECT_FALSE(cards.contains("стекла")) << cards;
+
+    auto history = sessionWith(cards);
+    history << IOpenAIChat::Message { .role = IOpenAIChat::Message::Role::USER, .content = question };
+    EXPECT_FALSE(buildInjection(history).contains("diary_read(1700000001)"));
+}
+
 TEST_F(WorkerDiaryInjectionTest, PageInjectionSkipsToolContinuation) {
     setKnobs(0, 0.8f, 0, 500);
     setNameKnobs(true, 300);

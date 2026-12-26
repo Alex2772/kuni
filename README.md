@@ -200,6 +200,11 @@ writes a page. Third, only `pages/` is ever rewritten: the digests are read-only
 builder, the nightly refresh or the commands creates, renames or edits a digest note, and the unit links use the
 digest's note name as it lies on disk.
 
+For a question that clearly names a page, recall also looks for the detail in the original entries linked
+through that page's digests. It matches the question's topical terms against attributable passages.
+One relevant excerpt can accompany the page preview even when the preview already mentions the topic.
+The branch uses the existing memory budget and makes no additional model call.
+
 Every night the entity pass reads the entries it has not seen yet (one diary-endpoint request per entry) and the
 model lists the named entities worth a page; code compares them with the existing pages by folded spelling —
 case- and whitespace-folded, never merged by similarity or containment («Пётр Смирнов» and «Пётр» stay two names):

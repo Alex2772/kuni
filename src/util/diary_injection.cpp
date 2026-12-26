@@ -7,10 +7,14 @@
 
 #include <AUI/Util/Assert.h>
 #include <algorithm>
+#include <cmath>
+#include <functional>
+#include <limits>
 
 #include <range/v3/all.hpp>
 
 #include "config.h"
+#include "PageEvidence.h"
 #include "PageLifecycle.h"
 #include "tools/page_common.h"
 #include "tools/search_passage.h"
@@ -553,10 +557,12 @@ AString evidenceLine(const Diary& diary, const Diary::EntryEx& entry) {
 bool entryEvidenceShown(const Diary& diary, const Diary::EntryEx& entry, const IOpenAIChat::Session& context) {
     const auto line = evidenceLine(diary, entry);
     const auto entryTag = "<diary_entry id={} "_format(entry.id);
+    const auto bareEntryTag = "<diary_entry id={}>"_format(entry.id);
     return ranges::any_of(context, [&](const IOpenAIChat::Message& message) {
         return message.role != IOpenAIChat::Message::Role::SYSTEM_PROMPT &&
                (message.content.contains(line) || (!entry.freeformBody.empty() && message.content.contains(entry.freeformBody)) ||
-                (message.content.contains(entryTag) && message.content.contains("</diary_entry>")));
+                ((message.content.contains(entryTag) || message.content.contains(bareEntryTag)) &&
+                 message.content.contains("</diary_entry>")));
     });
 }
 
@@ -725,6 +731,176 @@ AOptional<NamedQuestionPassage> namedQuestionPassage(
         start = next;
     }
     return {};
+}
+
+constexpr std::size_t MAX_DETAIL_DIGESTS = 64;
+constexpr std::size_t MAX_DETAIL_ENTRIES = 128;
+
+AVector<page_view::Source> linkedDetailSources(Diary& diary,
+                                               const Pages::Page& page,
+                                               const IOpenAIChat::Session& context,
+                                               const ADeque<AString>& onCooldown) {
+    AVector<page_view::Source> result;
+    const auto& stale = diary.memoryUpdates().entryAnchors;
+    const auto now = std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    ASet<AString> seenEntries;
+    const auto addEntry = [&](AStringView name) {
+        const auto entry = diary.entryByNoteName(name);
+        if (!entry || result.size() >= MAX_DETAIL_ENTRIES || !seenEntries.insert(entry->id).second ||
+            stale.contains(entry->id) || page_tools::isMemoryUpdate(*entry) ||
+            entryTooOld(*entry, now, static_cast<std::int64_t>(config().diaryInjectionMaxAgeDays)) ||
+            entry->freeformBody.contains("｜") || onCooldown.indexOf(entry->id).hasValue() ||
+            entryEvidenceShown(diary, *entry, context)) {
+            return;
+        }
+        result << page_view::Source { .note = entry->fileStemOrId(), .text = entry->freeformBody };
+    };
+
+    const auto links = Diary::foldedLinkTargets(page.note);
+    if (links.empty()) {
+        return result;
+    }
+    const auto digests = diary.digests().list();
+    AMap<AString, std::size_t> digestByName;
+    for (std::size_t i = 0; i < digests.size(); ++i) {
+        digestByName.try_emplace(context_dedup::noteNameKey(digests[i].id), i);
+        digestByName.try_emplace(context_dedup::noteNameKey(digests[i].fileName), i);
+    }
+    AVector<std::size_t> queue;
+    ASet<std::size_t> seenDigests;
+    const auto addDigest = [&](AStringView name, int belowLevel) {
+        const auto it = digestByName.find(context_dedup::noteNameKey(name));
+        if (it != digestByName.end() && digests[it->second].level < belowLevel &&
+            queue.size() < MAX_DETAIL_DIGESTS && seenDigests.insert(it->second).second) {
+            queue << it->second;
+        }
+    };
+    for (const auto& link : links) {
+        const auto reference = context_dedup::parseNoteReference(link);
+        if (reference.kind == context_dedup::NoteKind::PAGE) {
+            continue;
+        }
+        if (reference.kind != context_dedup::NoteKind::DIGEST) {
+            addEntry(reference.name);
+        }
+        if (reference.kind != context_dedup::NoteKind::ENTRY) {
+            addDigest(reference.name, std::numeric_limits<int>::max());
+        }
+    }
+    for (std::size_t cursor = 0; cursor < queue.size() && result.size() < MAX_DETAIL_ENTRIES; ++cursor) {
+        const auto& digest = digests[queue[cursor]];
+        for (const auto& source : Digests::classifySources(diary, digests, digest)) {
+            if (source.kind == Digests::Source::Kind::ENTRY) {
+                addEntry(source.noteName);
+            } else if (source.kind == Digests::Source::Kind::DIGEST) {
+                addDigest(source.id, digest.level);
+            }
+        }
+    }
+    return result;
+}
+
+/** Search where a positively named page cites its evidence, even when the overview mentions the topic. */
+AOptional<RecentEvidence> linkedQuestionEvidence(Diary& diary,
+                                                 const AVector<Pages::Page>& pages,
+                                                 AStringView message,
+                                                 AStringView cards,
+                                                 const ADeque<AString>& thisTurn,
+                                                 const IOpenAIChat::Session& context,
+                                                 const ADeque<AString>& onCooldown) {
+    const auto questionEnd = message.rfind('?');
+    const auto budget = config().diaryInjectionMaxChars;
+    if (questionEnd == AStringView::NPOS || budget == 0) {
+        return {};
+    }
+    const auto query = util::foldCase(message.substr(0, questionEnd));
+    const auto isNamed = [&](const Pages::Page& page) {
+        const auto name = util::foldCase(page.title);
+        return !name.empty() && findWholeWord(query.bytes(), name.bytes()) != std::string_view::npos;
+    };
+    const auto page = std::ranges::find_if(pages, isNamed);
+    if (page == pages.end() || std::ranges::count_if(pages, isNamed) != 1) {
+        return {};
+    }
+    const auto title = util::foldCase(page->title);
+    const bool bareSingleWord = !title.contains(' ') && !thisTurn.indexOf(pageCooldownKey(*page)).hasValue() &&
+        !query.contains("\"{}\""_format(title)) && !query.contains("«{}»"_format(title));
+
+    auto subjectWords = util::tokenize(title);
+    for (const auto& alias : page->aliases) {
+        const auto words = util::tokenize(alias);
+        subjectWords.insert(words.begin(), words.end());
+    }
+    auto topics = search_passage::queryTerms(questionCore(query), config().searchInflection);
+    std::erase_if(topics, [&](const auto& term) {
+        return util::STOP_WORDS.contains(term.term) || subjectWords.contains(term.term) ||
+               (entry_tools::codepointLength(term.term) < 3 && !Digests::isAllDigits(term.term));
+    });
+    if (topics.empty()) {
+        return {};
+    }
+
+    const auto sources = linkedDetailSources(diary, *page, context, onCooldown);
+    const auto passages = page_evidence::passagesFor(*page, pages, sources);
+    const auto shown = Diary::foldedNoteName(stripTags(cards));
+    struct Candidate {
+        std::reference_wrapper<const page_evidence::Passage> passage;
+        AVector<std::size_t> terms;
+        std::size_t exactTerms = 0;
+    };
+    AVector<Candidate> candidates;
+    AVector<std::size_t> frequency(topics.size(), 0);
+    for (const auto& passage : passages) {
+        const auto folded = Diary::foldedNoteName(passage.text);
+        if (shown.contains(folded) || entry_tools::codepointLength(passage.text) > budget) {
+            continue;
+        }
+        AVector<std::size_t> matched;
+        for (std::size_t i = 0; i < topics.size(); ++i) {
+            if (search_passage::containsVariant(folded, topics[i])) {
+                matched << i;
+                ++frequency[i];
+            }
+        }
+        if (!matched.empty()) {
+            const auto words = util::tokenize(folded);
+            const auto exact = std::ranges::count_if(matched, [&](std::size_t i) { return words.contains(topics[i].term); });
+            candidates << Candidate { .passage = std::cref(passage), .terms = std::move(matched),
+                                      .exactTerms = static_cast<std::size_t>(exact) };
+        }
+    }
+    AOptional<std::size_t> best;
+    double bestScore = 0;
+    for (std::size_t i = 0; i < candidates.size(); ++i) {
+        const auto& hit = candidates[i];
+        double score = 0.5 * double(hit.exactTerms);
+        for (const auto term : hit.terms) {
+            score += std::log1p(double(passages.size()) / double(frequency[term]));
+        }
+        const bool rare = std::ranges::any_of(hit.terms, [&](std::size_t term) {
+            return entry_tools::codepointLength(topics[term].term) >= 5 &&
+                   frequency[term] <= std::max<std::size_t>(1, passages.size() / 8);
+        });
+        const bool enoughEvidence = bareSingleWord ? hit.exactTerms >= 2 : hit.terms.size() >= 2 || rare;
+        if (enoughEvidence && score > bestScore) {
+            best = i;
+            bestScore = score;
+        }
+    }
+    if (!best) {
+        return {};
+    }
+    const auto& picked = candidates[*best].passage.get();
+    const auto source = diary.entryByNoteName(picked.note);
+    if (!source) {
+        return {};
+    }
+    return RecentEvidence {
+        .entryId = source->id,
+        .card = "<diary_entry id={}>\n{}\ndiary_read({}) opens the full entry\n</diary_entry>\n"_format(
+            source->id, picked.text, source->id),
+    };
 }
 
 /** Raw evidence for a factual question. Named questions require evidence that links the mention and the topic.
@@ -1589,8 +1765,12 @@ AFuture<AString> DiaryInjection::build(IOpenAIChat::Session recentMessages, AStr
     std::size_t questionEvidenceCount = 0;
     if (config().diaryInjectionSemanticPages && maxEntries == 0 && messageText.contains("?")) {
         try {
-            if (auto evidence = co_await questionEvidence(
-                    mDiary, mOpenAI, rawPageQuery, messageText, named.mentions, cards, recentMessages, onCooldown)) {
+            auto evidence = linkedQuestionEvidence(mDiary, pages, messageText, cards, injectedNow, recentMessages, onCooldown);
+            if (!evidence) {
+                evidence = co_await questionEvidence(
+                    mDiary, mOpenAI, rawPageQuery, messageText, named.mentions, cards, recentMessages, onCooldown);
+            }
+            if (evidence) {
                 cards += evidence->card;
                 // A page preview of this entry may have missed the question's subject. The focused
                 // passage supplies the missing text, while the cooldown still tracks the entry once.
