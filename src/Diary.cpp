@@ -18,6 +18,7 @@
 #include "util/file_mtime.h"
 #include "util/fold_case.h"
 #include "util/frontmatter.h"
+#include "util/page_sections.h"
 #include "util/relatedness_key.h"
 #include "util/stop_words.h"
 #include "util/tokenize.h"
@@ -332,13 +333,20 @@ Diary::Diary(Init init)
              .onSaved = [this] { invalidateLinkIndex(); },
              .noteForModel = [this](const Pages::Page& page) {
                  const auto& index = memoryUpdates();
-                 auto note = page.note;
-                 if (!index.pendingNoteNames.empty()) {
+                 auto note = page_sections::forRecall(page.note);
+                 if (!index.pendingNoteNames.empty() || !index.entryAnchors.empty()) {
                      auto lines = note.split('\n');
                      lines.erase(std::remove_if(lines.begin(), lines.end(), [&](const AString& line) {
                          const auto at = line.rfind(" ([[");
-                         return at != AString::NPOS && line.endsWith("]])") &&
-                                index.pendingNoteNames.contains(AString(line.substr(at + 4, line.size() - at - 7)));
+                         if (at == AString::NPOS || !line.endsWith("]])")) {
+                             return false;
+                         }
+                         const auto source = AString(line.substr(at + 4, line.size() - at - 7));
+                         if (index.pendingNoteNames.contains(source)) {
+                             return true;
+                         }
+                         const auto entry = index.entryAnchors.empty() ? nullptr : entryByNoteName(source);
+                         return entry && index.entryAnchors.contains(entry->id);
                      }), lines.end());
                      note = lines.join("\n");
                  }

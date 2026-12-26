@@ -13,6 +13,7 @@
 #include <range/v3/view/take.hpp>
 
 #include <algorithm>
+#include <span>
 
 /**
  * @brief A page as a view of the digest pyramid: verbatim lines of the top layers that name the subject.
@@ -52,6 +53,7 @@ struct Source {
     int level = 0;   ///< the pyramid level; 0 for a diary entry.
     AString text;    ///< the body available for recall.
     AString revision;
+    AStringVector links;   ///< digest source targets as stored in the vault.
 };
 
 /**
@@ -195,15 +197,24 @@ AVector<AString> unitsOf(AStringView text) {
  * A subject the top layers never name gets an empty body and only the see-also section: that is a valid
  * page.
  */
-inline AString build(const Subject& subject, const AVector<Pages::Page>& pages, const Digests& digests) {
-    const auto folds = subjectFolds(subject);
+struct Overview {
     AString body;
+    int lowestLevel = 0;
+};
+
+inline Overview overview(const Subject& subject,
+                         const AVector<Source>& digests,
+                         std::size_t bodyBudget = PAGE_VIEW_BODY_CODEPOINTS,
+                         std::span<const AString> foldedDigests = {}) {
+    const auto folds = subjectFolds(subject);
+    Overview result;
+    auto& body = result.body;
     std::size_t body_cp = 0;   // the body budget is counted in codepoints
-    int lowest_used = 0;       // the lowest level that contributed a unit; 0 = none
     bool budget_exhausted = false;
     for (const auto level : PAGE_VIEW_LEVELS) {
-        for (const auto& digest : digests.digests) {
-            if (digest.level != level) {
+        for (std::size_t i = 0; i < digests.size(); ++i) {
+            const auto& digest = digests[i];
+            if (digest.level != level || (!foldedDigests.empty() && !namesSubject(foldedDigests[i], folds))) {
                 continue;
             }
             for (const auto& unit : unitsOf(digest.text)) {
@@ -216,13 +227,13 @@ inline AString build(const Subject& subject, const AVector<Pages::Page>& pages, 
                 }
                 line += " ([[" + digest.note + "]])";
                 const auto line_cp = page_tools::lengthInCodepoints(line) + 1;
-                if (body_cp + line_cp > PAGE_VIEW_BODY_CODEPOINTS) {
+                if (body_cp + line_cp > bodyBudget) {
                     budget_exhausted = true;   // the budget cuts between units, never inside one
                     break;
                 }
                 body += (body.empty() ? "" : "\n") + line;
                 body_cp += line_cp;
-                lowest_used = level;
+                result.lowestLevel = level;
             }
             if (budget_exhausted) {
                 break;
@@ -233,6 +244,16 @@ inline AString build(const Subject& subject, const AVector<Pages::Page>& pages, 
         }
     }
 
+    return result;
+}
+
+inline AString buildWithOverview(const Subject& subject,
+                                 const AVector<Pages::Page>& pages,
+                                 const Digests& digests,
+                                 Overview contents) {
+    const auto folds = subjectFolds(subject);
+    auto body = std::move(contents.body);
+    const auto lowest_used = contents.lowestLevel;
     // the see-also level: one below the lowest level the body used; level 1 when nothing was used
     const auto see_level = lowest_used > 1 ? lowest_used - 1 : 1;
     AString out;
@@ -327,6 +348,10 @@ inline AString build(const Subject& subject, const AVector<Pages::Page>& pages, 
     out += "Дайджесты по уровням: L4 " + AString::number(l4) + ", L3 " + AString::number(l3) + ", L2 " +
            AString::number(l2) + ", L1 " + AString::number(l1) + "; записей: " + AString::number(entry_count);
     return out;
+}
+
+inline AString build(const Subject& subject, const AVector<Pages::Page>& pages, const Digests& digests) {
+    return buildWithOverview(subject, pages, digests, overview(subject, digests.digests));
 }
 
 }   // namespace page_view

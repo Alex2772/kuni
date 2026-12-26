@@ -9,10 +9,13 @@
 
 #include <Diary.h>
 #include <EmbeddingStore.h>
+#include <prompts.h>
 
 #include "OpenAIMock.h"
 #include "common.h"
+#include "tools/diary_read.h"
 #include "util/await_synchronously.h"
+#include "util/context_dedup.h"
 
 #include <AUI/Thread/AEventLoop.h>
 #include <AUI/Thread/AThread.h>
@@ -168,6 +171,32 @@ TEST(SleepConsolidationTest, FastConsolidatorSleepsFullPlannedTime) {
     EXPECT_EQ(events[1]["extended_minutes"].asLongInt(), 0);
     EXPECT_EQ(events[2]["event"].asString(), "session.end");
     EXPECT_EQ(events[2]["outcome"].asString(), "done");
+}
+
+TEST(SleepConsolidationTest, WakeIndexCapsAndDeduplicatesFileReferences) {
+    Night night("maintenance_log/sleep_index_budget.jsonl");
+    sleep_consolidation::MemoryIndex memory {
+        .createdPages = { "One page" },
+        .rebuiltPages = { "One page", "Another page" },
+    };
+    for (int level = 1; level <= 4; ++level) {
+        for (int n = 1; n <= 3; ++n) {
+            memory.writtenDigests[level] << "digest-L{}-{:04}"_format(level, n);
+        }
+    }
+
+    auto handler = night.start({ .journalOutcome = "done", .memory = std::move(memory) });
+    night.sleeperDone();
+    pumpUntil(night.loop, [&] { return handler.hasResult(); });
+    const auto wake = *handler;
+    const auto lines = wake.split('\n');
+
+    EXPECT_EQ(std::ranges::count_if(lines, [](AStringView line) { return line.startsWith("- "); }), 8);
+    EXPECT_EQ(std::ranges::count_if(lines, [](AStringView line) { return line.contains("\"pages/One page\""); }), 1);
+    EXPECT_TRUE(wake.contains("Digest levels: L1=3, L2=3, L3=3, L4=3."));
+    EXPECT_TRUE(wake.contains("\"digests/digest-L4-0001\""));
+    EXPECT_TRUE(wake.contains("\"digests/digest-L1-0001\""));
+    EXPECT_TRUE(wake.endsWith(context_dedup::DIARY_VIEWS_REFRESHED));
 }
 
 // A consolidator that is released only after the sleeper returned: the handler returns after the release, the
@@ -383,18 +412,36 @@ struct NightDiary {
 TEST(SleepConsolidationTest, ConsolidateDiaryRunsTheThreeStagesInOrder) {
     NightDiary f("sleep_night_diary");
     f.saveEntries();
-    f.onChat = [](const IOpenAIChat::Params& params, const IOpenAIChat::Session& messages) -> AString {
+    int modelCalls = 0;
+    f.onChat = [&](const IOpenAIChat::Params& params, const IOpenAIChat::Session& messages) -> AString {
+        ++modelCalls;
         if (isExtractionPrompt(params)) {
             return messages.last().content.contains("Лиса") ? R"([{"name": "Лиса"}])" : R"([{"name": "Белка"}])";
+        }
+        if (params.systemPrompt == prompts().pageEvidence) {
+            return R"({"picks":[1]})";
         }
         return nightDigestAnswerFor(messages);
     };
     MaintenanceJournalGuard guard("maintenance_log/sleep_night.jsonl");
 
-    auto outcome = util::await_synchronously(f.run());
+    AString proactiveIndex;
+    const auto wake = util::await_synchronously(sleep_consolidation::sleep(
+        { .duration = 0min,
+          .sleeper = [](auto) { return AFuture<>::fromValue(); },
+          .onWake = [&](AStringView index) { proactiveIndex = index; } },
+        [&](const maintenance_log::Session& session) {
+            return sleep_consolidation::consolidateDiary(f.diary, f.openAI, session);
+        }));
 
-    EXPECT_EQ(outcome.journalOutcome, "done");
-    EXPECT_TRUE(outcome.error.empty());
+    EXPECT_TRUE(wake.contains("(consolidation: done)"));
+    EXPECT_TRUE(wake.contains("Pages created: 2."));
+    EXPECT_TRUE(wake.contains("Digests written: 2. Digest levels: L1=2."));
+    EXPECT_TRUE(wake.contains("\"pages/Лиса\""));
+    EXPECT_TRUE(wake.endsWith(context_dedup::DIARY_VIEWS_REFRESHED));
+    ASSERT_FALSE(proactiveIndex.empty());
+    EXPECT_TRUE(wake.contains(proactiveIndex));
+    EXPECT_EQ(modelCalls, 14);   // Ten entity extractions, two digests and two page evidence requests.
 
     // stage one: the pass built both pages
     ASSERT_EQ(f.diary.pages().list().size(), 2);
@@ -402,6 +449,20 @@ TEST(SleepConsolidationTest, ConsolidateDiaryRunsTheThreeStagesInOrder) {
     const auto digestsDir = f.diaryDir / "digests";
     ASSERT_TRUE(digestsDir.isDirectoryExists());
     EXPECT_GT(digestsDir.listDir().size(), std::size_t { 0 });
+    const auto digestList = f.diary.digests().list();
+    ASSERT_FALSE(digestList.empty());
+    const auto path = "digests/" + digestList.first().fileName;
+    EXPECT_TRUE(wake.contains(AJson::toString(AJson(path))));
+    OpenAITools tools {};
+    auto read = tools::diaryRead(f.diary);
+    const auto opened = util::await_synchronously(read.handler({
+        .tools = tools,
+        .args = AJson::Object { { "note", path } },
+        .temporaryContext = emptySession(),
+        .allToolCalls = noToolCalls(),
+    }));
+    EXPECT_TRUE(opened.contains(digestList.first().title));
+    EXPECT_EQ(modelCalls, 14);   // Neither the index nor diary_read needs inference.
 
     // the journal: pass, then pyramid, then the refresh of the page the digests now name
     const auto events = journalOf(guard);

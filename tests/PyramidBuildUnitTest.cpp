@@ -112,8 +112,7 @@ AString digestAnswerFor(const IOpenAIChat::Session& messages) {
 }
 
 /**
- * @brief The answer for the nightly build, which digests lone sources too: the parser keeps a note only with at
- *       least two bullets, so a one-source cluster gets an extra one.
+ * @brief A mock answer for the nightly build with at least two bullets so it can pass the parser.
  */
 AString incrementalDigestAnswerFor(const IOpenAIChat::Session& messages) {
     auto answer = digestAnswerFor(messages);
@@ -1279,17 +1278,16 @@ TEST(PyramidIncrementalTest, NewEntriesContinueNumberingWithoutRewritingOldDiges
     }
 }
 
-// The seed pulls its nearest uncovered neighbours and never a covered one: the hand-written digest that covers
-// Лиса and Белка keeps them out of the new digest.
-TEST(PyramidIncrementalTest, SeedTakesNearestUncoveredNeverCovered) {
+TEST(PyramidIncrementalTest, SeedTakesCoherentUncoveredNeverCovered) {
     Fixture f("pyramid_incremental_coverage_diary");
-    // four entries: the first two are already covered by a hand-written digest, the rest are due
     EmbeddingStore store(f.diaryDir / ".kuni" / "embeddings");
     AVector<std::pair<AString, std::valarray<double>>> entries = {
         { "1776310400", std::valarray<double> { 1.0, 0.01 } },   // Лиса — covered
         { "1776310500", std::valarray<double> { 1.0, 0.02 } },   // Лиса — covered
         { "1776310600", std::valarray<double> { 0.98, 0.03 } },  // near the covered pair, but uncovered
         { "1776310700", std::valarray<double> { 0.02, 0.99 } },  // far away
+        { "1776310800", std::valarray<double> { 0.97, 0.04 } },
+        { "1776310900", std::valarray<double> { 0.96, 0.05 } },
     };
     for (const auto& [id, vector] : entries) {
         const auto body = "Лиса и Белка отмечены в записи {}"_format(id);
@@ -1320,56 +1318,39 @@ TEST(PyramidIncrementalTest, SeedTakesNearestUncoveredNeverCovered) {
 
     const auto result = f.runIncremental({});
     ASSERT_EQ(result.built, 1);
-    const auto sources = sourceIdsOf(f.diary, f.diaryDir, "digest-L1-0002");
-    ASSERT_EQ(sources.size(), 2u);
-    // the covered pair is never a member; the uncovered two are
-    EXPECT_EQ(std::find(sources.begin(), sources.end(), AString("1776310400")), sources.end());
-    EXPECT_EQ(std::find(sources.begin(), sources.end(), AString("1776310500")), sources.end());
-    EXPECT_NE(std::find(sources.begin(), sources.end(), AString("1776310600")), sources.end());
-    EXPECT_NE(std::find(sources.begin(), sources.end(), AString("1776310700")), sources.end());
+    EXPECT_THAT(sourceIdsOf(f.diary, f.diaryDir, "digest-L1-0002"),
+                testing::UnorderedElementsAre("1776310600", "1776310800", "1776310900"));
 }
 
-// A lone entry is digested alone, right away: one source, and `## Sources` carries exactly one line.
-TEST(PyramidIncrementalTest, LoneEntryBecomesADigestOfOneSource) {
-    Fixture f("pyramid_incremental_lone_diary");
+TEST(PyramidIncrementalTest, UncoveredPairWaitsForRelatedEntryFromAnotherDate) {
+    Fixture f("pyramid_incremental_wait_for_related_diary");
     EmbeddingStore store(f.diaryDir / ".kuni" / "embeddings");
-    f.diary.save(Diary::EntryEx { .id = "1776310400", .freeformBody = "Незнакомец спросил дорогу" });
-    store.store("1776310400", std::valarray<double> { 1.0, 0.0 },
-                EmbeddingStore::fingerprint(Diary::embeddingInput("Незнакомец спросил дорогу")));
+    const auto save = [&](AString id, AString body) {
+        f.diary.save(Diary::EntryEx { .id = id, .freeformBody = body });
+        store.store(id, std::valarray<double> { 1.0, 0.0 }, EmbeddingStore::fingerprint(Diary::embeddingInput(body)));
+    };
+    save("1776310400", "Незнакомец спросил дорогу");
+    save("1776310500", "Незнакомцу объяснили, как пройти к парку");
+    EXPECT_CALL(*f.openAI, chatStreaming(testing::_, testing::_)).Times(0);
+    EXPECT_CALL(*f.openAI, embedding(testing::_, testing::_)).Times(0);
+    EXPECT_EQ(f.runIncremental({}).built, 0);
+    EXPECT_EQ(f.noteCount(), 0);
+    EXPECT_EQ(f.diary.list().size(), 2u);
+    ASSERT_TRUE(testing::Mock::VerifyAndClearExpectations(&*f.openAI));
 
+    save("1798000000", "Незнакомец вернулся и рассказал, что нашёл парк");
+    f.diary.reload();
     EXPECT_CALL(*f.openAI, chatStreaming(testing::_, testing::_))
         .Times(1)
         .WillRepeatedly(Invoke([&](auto, IOpenAIChat::Session messages) {
             return makeStreamingResponse(incrementalDigestAnswerFor(messages));
         }));
-    EXPECT_CALL(*f.openAI, embedding(testing::_, testing::_)).WillRepeatedly(Invoke([](auto&&...) {
-        return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0 });
+    EXPECT_CALL(*f.openAI, embedding(testing::_, testing::_)).WillOnce(Invoke([](auto&&...) {
+        return AFuture<std::valarray<double>>::fromValue(std::valarray<double> { 1.0, 0.0 });
     }));
-
-    const auto result = f.runIncremental({});
-    ASSERT_EQ(result.built, 1);
-
-    const auto path = f.diaryDir / "digests" / "digest-L1-0001 Незнакомец.md";
-    // the title comes from the mock's fixed heading; find the note by its id prefix
-    APath noteFile;
-    for (const auto& p : (f.diaryDir / "digests").listDir()) {
-        if (p.filenameWithoutExtension().startsWith("digest-L1-0001")) {
-            noteFile = p;
-        }
-    }
-    ASSERT_FALSE(noteFile.empty());
-    const auto text = AString::fromUtf8(AByteBuffer::fromStream(AFileInputStream(noteFile)));
-    const auto bytes = text.bytes();
-    const auto sourcesHeading = bytes.find("## Sources");
-    ASSERT_NE(sourcesHeading, std::string_view::npos);
-    const auto sourcesSection = bytes.substr(sourcesHeading);
-    std::size_t links = 0;
-    for (auto pos = sourcesSection.find("[["); pos != std::string_view::npos;
-         pos = sourcesSection.find("[[", pos + 2)) {
-        ++links;
-    }
-    EXPECT_EQ(links, 1u);   // exactly one source line
-    EXPECT_EQ(sourceIdsOf(f.diary, f.diaryDir, "digest-L1-0001").size(), 1u);
+    ASSERT_EQ(f.runIncremental({}).built, 1);
+    EXPECT_THAT(sourceIdsOf(f.diary, f.diaryDir, "digest-L1-0001"),
+                testing::UnorderedElementsAre("1776310400", "1776310500", "1798000000"));
 }
 
 // The seed picker: with a seeded engine the seed is the most recent item in the 0.8 branch and a random one
@@ -1415,12 +1396,33 @@ TEST(PyramidIncrementalTest, SelectionClustersNearestFirst) {
     append({ 0.04, 0.98 });
     append({ 0.06, 0.97 });
 
-    const auto clusters = pyramid::seedAndNearestClusters(matrix, [](auto) { return std::size_t { 0 }; }, 3);
+    const auto clusters = pyramid::coherentClusters(matrix, [](auto) { return std::size_t { 0 }; }, 3);
     ASSERT_EQ(clusters.size(), 2u);
     EXPECT_EQ((AVector<std::size_t> { clusters[0].begin(), clusters[0].end() }),
               (AVector<std::size_t> { 0, 1, 2 }));
     EXPECT_EQ((AVector<std::size_t> { clusters[1].begin(), clusters[1].end() }),
               (AVector<std::size_t> { 3, 4, 5 }));
+}
+
+TEST(PyramidIncrementalTest, CosineFloorIsInclusiveAndAppliesToEveryPair) {
+    const pyramid_cluster::VectorMatrix matrix {
+        .dimension = 2,
+        .cells = { 1.f, 0.f, 0.60f, 0.80f, 0.60f, -0.80f, 0.60f, 0.80f },
+    };
+    // Both sides meet the seed at exactly the floor, but the two sides are unrelated to each other.
+    const auto clusters = pyramid::coherentClusters(matrix, [](auto) { return std::size_t { 0 }; });
+    ASSERT_EQ(clusters.size(), 1u);
+    EXPECT_THAT(clusters.front(), testing::ElementsAre(0, 1, 3));
+}
+
+TEST(PyramidIncrementalTest, UnsuccessfulSeedLeavesItsNeighbourAvailable) {
+    const pyramid_cluster::VectorMatrix matrix {
+        .dimension = 2,
+        .cells = { 1.f, 0.f, 0.60f, 0.80f, 0.f, 1.f, 0.f, 1.f },
+    };
+    const auto clusters = pyramid::coherentClusters(matrix, [](auto) { return std::size_t { 0 }; });
+    ASSERT_EQ(clusters.size(), 1u);
+    EXPECT_THAT(clusters.front(), testing::ElementsAre(1, 2, 3));
 }
 
 /**
@@ -1523,6 +1525,52 @@ TEST(PyramidIncrementalTest, TopLevelOf51BuildsAboveOf50DoesNot) {
         ASSERT_EQ(sources.size(), 6u);
         EXPECT_EQ(f.noteCount(), 52);
     }
+}
+
+TEST(PyramidIncrementalTest, UnrelatedDigestsAndPairsDoNotCreateAnotherLevel) {
+    Fixture f("pyramid_incremental_unrelated_rollup_diary");
+    const auto digestsDir = f.diaryDir / "digests";
+    EmbeddingStore store(f.diaryDir / ".kuni" / "embeddings");
+    for (int i = 1; i <= 5; ++i) {
+        const auto id = "digest-L1-{:04}"_format(i);
+        writeDigestNote(digestsDir, id, "Тема", {});
+        std::valarray<double> vector(0.0, 3);
+        vector[(i - 1) / 2] = 1.0;
+        store.store(id, vector, EmbeddingStore::fingerprint("Тема\n- пункт темы {}"_format(id)));
+    }
+
+    EXPECT_CALL(*f.openAI, chatStreaming(testing::_, testing::_)).Times(0);
+    EXPECT_CALL(*f.openAI, embedding(testing::_, testing::_)).Times(0);
+    const auto result = f.runIncremental({ .topNotes = 4 });
+    EXPECT_EQ(result.built, 0);
+    EXPECT_EQ(result.levels, 0);
+    EXPECT_EQ(f.noteCount(), 5);
+}
+
+TEST(PyramidIncrementalTest, HigherLevelCanRollUpWhileLowerLevelWaits) {
+    Fixture f("pyramid_incremental_existing_upper_diary");
+    const auto digestsDir = f.diaryDir / "digests";
+    writeDigestNote(digestsDir, "digest-L1-0001", "Тема", {});
+    EmbeddingStore store(f.diaryDir / ".kuni" / "embeddings");
+    for (int i = 1; i <= 3; ++i) {
+        const auto id = "digest-L2-{:04}"_format(i);
+        writeDigestNote(digestsDir, id, "Тема", { "digest-L1-0001" });
+        store.store(id, std::valarray<double> { 1.0, 0.0 },
+                    EmbeddingStore::fingerprint("Тема\n- пункт темы {}"_format(id)));
+    }
+
+    EXPECT_CALL(*f.openAI, chatStreaming(testing::_, testing::_))
+        .WillOnce(Invoke([](auto, IOpenAIChat::Session messages) {
+            return makeStreamingResponse(incrementalDigestAnswerFor(messages));
+        }));
+    EXPECT_CALL(*f.openAI, embedding(testing::_, testing::_)).WillOnce(Invoke([](auto&&...) {
+        return AFuture<std::valarray<double>>::fromValue(std::valarray<double> { 1.0, 0.0 });
+    }));
+    const auto result = f.runIncremental({ .topNotes = 2 });
+    EXPECT_EQ(result.built, 1);
+    EXPECT_EQ(result.levels, 3);
+    EXPECT_THAT(sourceIdsOf(f.diary, f.diaryDir, "digest-L3-0001"),
+                testing::UnorderedElementsAre("digest-L2-0001", "digest-L2-0002", "digest-L2-0003"));
 }
 
 /**

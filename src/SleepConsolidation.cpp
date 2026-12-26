@@ -12,12 +12,84 @@
 #include "PyramidBuild.h"
 #include "util/context_dedup.h"
 
+#include <AUI/Common/ASet.h>
+#include <AUI/Json/AJson.h>
 #include <AUI/Logging/ALogger.h>
 #include <AUI/Thread/AThread.h>
 
 static constexpr auto LOG_TAG = "Sleep";
 
 namespace sleep_consolidation {
+
+namespace {
+
+AStringVector pageFileStems(const AStringVector& titles) {
+    AStringVector files;
+    files.reserve(titles.size());
+    for (const auto& title : titles) {
+        files << Diary::sanitizeFileName(title);
+    }
+    return files;
+}
+
+AString renderMemoryIndex(const Outcome& outcome) {
+    constexpr std::size_t MAX_REFERENCES = 8;
+    const auto& memory = outcome.memory;
+    AStringVector digestCounts;
+    std::size_t totalDigests = 0;
+    for (const auto& [level, files] : memory.writtenDigests) {
+        digestCounts << "L{}={}"_format(level, files.size());
+        totalDigests += files.size();
+    }
+    auto text = "Private index of diary notes touched during your sleep (consolidation: {}).\n"
+                "Pages created: {}. Pages rebuilt: {}. Digests written: {}."_format(
+                    outcome.journalOutcome, memory.createdPages.size(), memory.rebuiltPages.size(), totalDigests);
+    if (!digestCounts.empty()) {
+        text += " Digest levels: {}."_format(digestCounts.join(", "));
+    }
+    if (memory.empty()) {
+        return text;
+    }
+
+    struct Group {
+        AString label;
+        AStringView folder;
+        std::reference_wrapper<const AStringVector> files;
+    };
+    AVector<Group> groups {
+        { .label = "New page", .folder = "pages/", .files = std::cref(memory.createdPages) },
+        { .label = "Rebuilt page", .folder = "pages/", .files = std::cref(memory.rebuiltPages) },
+    };
+    for (auto it = memory.writtenDigests.rbegin(); it != memory.writtenDigests.rend(); ++it) {
+        groups << Group { .label = "L{} digest"_format(it->first), .folder = "digests/", .files = std::cref(it->second) };
+    }
+
+    text += "\nYou can open any example with #diary_read, passing its path in the note argument.";
+    ASet<AString> shown;
+    for (std::size_t i = 0; shown.size() < MAX_REFERENCES; ++i) {
+        bool haveMore = false;
+        for (const auto& [label, folder, stems] : groups) {
+            const auto& files = stems.get();
+            if (i >= files.size()) {
+                continue;
+            }
+            haveMore = true;
+            const auto path = folder + files[i];
+            if (shown.insert(path).second) {
+                text += "\n- {}: {}"_format(label, AJson::toString(AJson(path)));
+            }
+            if (shown.size() == MAX_REFERENCES) {
+                break;
+            }
+        }
+        if (!haveMore) {
+            break;
+        }
+    }
+    return text;
+}
+
+}   // namespace
 
 AFuture<> asyncSleeper(std::chrono::minutes time) {
     co_await AThread::asyncSleep(time);
@@ -73,8 +145,12 @@ AFuture<AString> sleep(SleepParams params, Consolidator consolidator) {
                                                .count() });
     ALogger::info(LOG_TAG) << "Woke up after {} minutes (extended by {}); consolidation: {}"_format(
       slept.count(), extendedMinutes.count(), outcome.journalOutcome);
-    co_return "Success.\n\nYou have been sleeping for {} minutes. Current time: {} UTC\n{}"_format(
-      slept.count(), std::chrono::system_clock::now(), context_dedup::DIARY_VIEWS_REFRESHED);
+    const auto memory = renderMemoryIndex(outcome);
+    if (params.onWake) {
+        params.onWake(outcome.memory.empty() ? AStringView {} : AStringView(memory));
+    }
+    co_return "Success.\n\nYou have been sleeping for {} minutes. Current time: {} UTC\n\n{}\n{}"_format(
+      slept.count(), std::chrono::system_clock::now(), memory, context_dedup::DIARY_VIEWS_REFRESHED);
 }
 
 AFuture<Outcome> consolidateDiary(Diary& diary, _<IOpenAIChat> openAI, maintenance_log::Session session) {
@@ -90,9 +166,11 @@ AFuture<Outcome> consolidateDiary(Diary& diary, _<IOpenAIChat> openAI, maintenan
     // temporary intact (all 664 tests passed), CI's Clang 22 read garbage that turned into std::bad_alloc, and
     // the local Clang 22 crashed on the same copy. The session is owned by this frame now.
     const auto diaryDir = diary.directory();
+    Outcome outcome;
     try {
-        co_await page_lifecycle::runPass(
+        const auto pass = co_await page_lifecycle::runPass(
           page_lifecycle::PassOptions { .diaryDir = diaryDir, .openAI = openAI, .session = session }, diary);
+        outcome.memory.createdPages = pageFileStems(pass.createdTitles);
     } catch (const AException& e) {
         maintenance_log::log(session, "maintenance.error", { .stage = "pages.pass", .what = e.getMessage() });
     }
@@ -104,7 +182,8 @@ AFuture<Outcome> consolidateDiary(Diary& diary, _<IOpenAIChat> openAI, maintenan
       .session = session,
     };
     try {
-        const auto result = co_await pyramid::buildIncremental(std::move(options), diary);
+        auto result = co_await pyramid::buildIncremental(std::move(options), diary);
+        outcome.memory.writtenDigests = std::move(result.writtenDigests);
         // Alex2772 (13 Dec 2026): the pyramid wrote digest notes overnight: their links are part of the
         // all-notes link index the search ranks by, and the index built before the sleep answers for the
         // pyramid as it was then. The page refresh below drops the index again through every page write.
@@ -112,23 +191,26 @@ AFuture<Outcome> consolidateDiary(Diary& diary, _<IOpenAIChat> openAI, maintenan
         // Alex2772 (13 Dec 2026): the refresh runs after the pyramid, over the digests this night wrote; a
         // refresh that fails does not fail the sleep.
         try {
-            co_await page_lifecycle::refreshPages(
+            const auto refresh = co_await page_lifecycle::refreshPages(
               page_lifecycle::RefreshOptions { .diaryDir = diaryDir,
                                                .apply = true,
                                                .all = true,
-                                               .session = session },
+                                               .session = session,
+                                               .openAI = openAI },
               diary);
+            outcome.memory.rebuiltPages = pageFileStems(refresh.rebuiltTitles);
         } catch (const AException& e) {
             maintenance_log::log(session, "maintenance.error",
                                  { .stage = "pages.refresh", .what = e.getMessage() });
         }
-        co_return Outcome {
-          .journalOutcome = result.abortedAfterFailures > 0 ? AString("aborted")
-                            : result.pendingUpdates > 0 ? AString("pending") : AString("done"),
-        };
+        outcome.journalOutcome = result.abortedAfterFailures > 0 ? "aborted"
+                                 : result.pendingUpdates > 0    ? "pending"
+                                                               : "done";
     } catch (const AException& e) {
-        co_return Outcome { .journalOutcome = "failed", .error = e.getMessage() };
+        outcome.journalOutcome = "failed";
+        outcome.error = e.getMessage();
     }
+    co_return outcome;
 }
 
 }   // namespace sleep_consolidation

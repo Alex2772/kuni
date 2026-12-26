@@ -192,7 +192,8 @@ public:
                 co_return co_await this->consolidateWhileAsleep(session);
             },
             &sleep_consolidation::asyncSleeper,
-            { .skipSyntheticSleep = mOptions.skipSyntheticSleep }));
+            { .skipSyntheticSleep = mOptions.skipSyntheticSleep,
+              .onWake = [this](AStringView index) { rememberSleepIndex(index); } }));
 
         registerChatTools(actions, sessionId);
     }

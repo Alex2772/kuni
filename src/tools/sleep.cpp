@@ -28,6 +28,7 @@ OpenAITools::Tool tools::sleep(
             [onOffline = std::move(onOffline),
              consolidator = std::move(consolidator),
              skipSyntheticSleep = opts.skipSyntheticSleep,
+             onWake = std::move(opts.onWake),
              sleeper = std::move(sleeper)](OpenAITools::Ctx) -> AFuture<AString> {
             onOffline();
             // Alex2772 (14 Dec 2026): with --skip-synthetic-sleep no minutes are drawn: the planned duration is
@@ -41,6 +42,7 @@ OpenAITools::Tool tools::sleep(
               sleep_consolidation::SleepParams {
                 .duration = duration,
                 .sleeper = std::move(sleeper),
+                .onWake = onWake,
               },
               std::move(consolidator));
         },

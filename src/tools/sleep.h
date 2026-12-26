@@ -17,6 +17,8 @@ struct SleepOptions {
      *       a tool parameter (the model must not reach it) and never a config key (it must not hot-reload).
      */
     bool skipSyntheticSleep = false;
+
+    std::function<void(AStringView)> onWake;
 };
 
 /**

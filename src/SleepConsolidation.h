@@ -3,6 +3,8 @@
 #include "MaintenanceLog.h"
 
 #include <AUI/Common/AString.h>
+#include <AUI/Common/AMap.h>
+#include <AUI/Common/AStringVector.h>
 #include <AUI/Thread/AFuture.h>
 
 #include <chrono>
@@ -23,11 +25,23 @@ class IOpenAIChat;
 namespace sleep_consolidation {
 
 /**
- * @brief How the consolidator ended: `done` / `aborted` / `failed`, plus the message of a failure.
+ * @brief Only notes published during this consolidation, grouped by the work that produced them.
  */
+struct MemoryIndex {
+    AStringVector createdPages;
+    AStringVector rebuiltPages;
+    AMap<int, AStringVector> writtenDigests;
+
+    [[nodiscard]] bool empty() const {
+        return createdPages.empty() && rebuiltPages.empty() && writtenDigests.empty();
+    }
+};
+
+/** How the consolidator ended, including the files reported by its stages. */
 struct Outcome {
     AString journalOutcome;
     AString error;
+    MemoryIndex memory;
 };
 
 /**
@@ -48,6 +62,9 @@ struct SleepParams {
      *       tests.
      */
     Sleeper sleeper;
+
+    /** Receives the private index after waking, or an empty string when the night published no notes. */
+    std::function<void(AStringView)> onWake;
 };
 
 /**

@@ -754,13 +754,14 @@ static int pagesBootstrapCmd(AStringVector args) {
  *       refreshPages). A dry run by default: every page it would rebuild is reported and journaled, nothing is
  *       written. `--apply` writes; `--all` covers every harness-owned page (a hand-made page is considered and
  *       skipped with its reason); `--title <t>` names pages (repeatable), and only together with `--force` do
- *       hand-made and hand-edited ones among them get rebuilt. No model calls: the body comes from the digest
- *       pyramid, and the digests are only read, never written.
+ *       hand-made and hand-edited ones among them get rebuilt. `--evidence` also selects exact excerpts
+ *       from lower layers through the diary model.
  */
 static int pagesRebuildCmd(AStringVector args) {
     bool apply = false;
     bool all = false;
     bool force = false;
+    bool evidence = false;
     AStringVector titles;
     for (size_t i = 0; i < args.size(); ++i) {
         if (args[i] == "--apply") {
@@ -769,11 +770,14 @@ static int pagesRebuildCmd(AStringVector args) {
             all = true;
         } else if (args[i] == "--force") {
             force = true;
+        } else if (args[i] == "--evidence") {
+            evidence = true;
         } else if (args[i] == "--title" && i + 1 < args.size()) {
             titles << args[++i];
         } else {
             std::cerr << "unknown option: " << args[i].toStdString() << "\n"
-                      << "usage: kuni pages-rebuild [--apply] [--all] [--title <t>]... [--force]" << std::endl;
+                      << "usage: kuni pages-rebuild [--apply] [--all] [--title <t>]... [--force] [--evidence]"
+                      << std::endl;
             return 2;
         }
     }
@@ -792,7 +796,8 @@ static int pagesRebuildCmd(AStringVector args) {
                                                  .all = all,
                                                  .titles = titles,
                                                  .force = force,
-                                                 .session = session };
+                                                 .session = session,
+                                                 .openAI = evidence ? _<IOpenAIChat>(openAI) : nullptr };
         auto future = page_lifecycle::refreshPages(std::move(options), diary);
         while (!future.hasResult()) {
             gEventLoop.iteration();
@@ -809,6 +814,10 @@ static int pagesRebuildCmd(AStringVector args) {
         }
         std::cout << "pages-rebuild: {} page(s) considered, {} rebuilt, {} would be rebuilt\n"_format(
           result.considered, result.rebuilt, result.wouldRebuild);
+        if (evidence) {
+            std::cout << "page evidence: {} requests, {} failed, {} deferred\n"_format(
+                result.evidenceRequests, result.evidenceFailures, result.evidenceDeferred);
+        }
         maintenance_log::end(session,
                              { .outcome = "done",
                                .seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() -

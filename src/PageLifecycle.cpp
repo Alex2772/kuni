@@ -5,6 +5,7 @@
 
 #include "PageLifecycle.h"
 
+#include "PageEvidence.h"
 #include "PageView.h"
 #include "config.h"
 #include "prompts.h"
@@ -12,6 +13,8 @@
 #include "util/diary_save_entries.h"
 #include "util/fold_case.h"
 #include "util/json_utils.h"
+#include "util/page_sections.h"
+#include "util/publish_file.h"
 #include "util/stop_words.h"
 
 #include <AUI/Common/AByteBuffer.h>
@@ -36,6 +39,11 @@ AJSON_FIELDS(page_lifecycle::PendingList::Grown, AJSON_FIELDS_ENTRY(title) AJSON
 AJSON_FIELDS(page_lifecycle::PendingList, AJSON_FIELDS_ENTRY(enqueuedAt) AJSON_FIELDS_ENTRY(grown) AJSON_FIELDS_ENTRY(candidates))
 
 AJSON_FIELDS(
+    page_lifecycle::State::Page::PendingWrite,
+    AJSON_FIELDS_ENTRY(bodyFp) AJSON_FIELDS_ENTRY(digestsFp) AJSON_FIELDS_ENTRY(evidenceFp)(
+        evidenceReferences, "evidenceReferences", AJsonFieldFlags::OPTIONAL))
+
+AJSON_FIELDS(
     page_lifecycle::State::Name,
     AJSON_FIELDS_ENTRY(spellings) AJSON_FIELDS_ENTRY(spellingCounts) AJSON_FIELDS_ENTRY(entries) AJSON_FIELDS_ENTRY(lastListed))
 
@@ -44,7 +52,10 @@ AJSON_FIELDS(
 AJSON_FIELDS(
     page_lifecycle::State::Page,
     AJSON_FIELDS_ENTRY(title) AJSON_FIELDS_ENTRY(mtime) AJSON_FIELDS_ENTRY(newEntries) AJSON_FIELDS_ENTRY(lastListed)(
-        ownedBodyFp, "ownedBodyFp", AJsonFieldFlags::OPTIONAL)(ownedDigestsFp, "ownedDigestsFp", AJsonFieldFlags::OPTIONAL))
+        ownedBodyFp, "ownedBodyFp", AJsonFieldFlags::OPTIONAL)(ownedDigestsFp, "ownedDigestsFp",
+        AJsonFieldFlags::OPTIONAL)(ownedEvidenceFp, "ownedEvidenceFp", AJsonFieldFlags::OPTIONAL)(
+        evidenceReferences, "evidenceReferences", AJsonFieldFlags::OPTIONAL)(
+        pendingWrite, "pendingWrite", AJsonFieldFlags::OPTIONAL))
 
 AJSON_FIELDS(
     page_lifecycle::State,
@@ -138,11 +149,15 @@ AString ownedBodyFingerprint(const APath& diaryDir, const Pages::Page& page) {
  * Every digest whose text names the subject takes part by note name and, when available, by revision. That covers
  * both a new source and a source rebuilt under its existing name.
  */
-AString digestSetFingerprint(const page_view::Subject& subject, const AVector<page_view::Source>& digests) {
+AString digestSetFingerprint(const page_view::Subject& subject,
+                             const AVector<page_view::Source>& digests,
+                             std::span<const AString> foldedDigests = {}) {
     const auto folds = page_view::subjectFolds(subject);
     AStringVector notes;
-    for (const auto& digest : digests) {
-        if (page_view::namesSubject(page_view::foldName(digest.text), folds)) {
+    for (std::size_t i = 0; i < digests.size(); ++i) {
+        const auto& digest = digests[i];
+        const auto folded = foldedDigests.empty() ? page_view::foldName(digest.text) : AString();
+        if (page_view::namesSubject(foldedDigests.empty() ? AStringView(folded) : AStringView(foldedDigests[i]), folds)) {
             notes << (digest.revision.empty() ? digest.note : digest.note + "\t" + digest.revision);
         }
     }
@@ -295,6 +310,141 @@ AOptional<AString> jsonObjectSpan(AStringView raw) {
         return std::nullopt;
     }
     return AString(bytes.substr(begin, end - begin + 1));
+}
+
+constexpr std::size_t EVIDENCE_BODY_BUDGET = 1'600;
+constexpr std::size_t EVIDENCE_INPUT_BYTES = 28'000;
+constexpr int EVIDENCE_REQUEST_LIMIT = 8;
+constexpr std::size_t EVIDENCE_SELECTION_LIMIT = 4;
+
+struct EvidenceInput {
+    AString json;
+    AVector<page_evidence::Passage> passages;
+};
+
+AString evidenceReferenceLinks(AStringView page) {
+    const auto details = page.find(page_sections::DETAILS);
+    const auto seeAlso = details == AStringView::NPOS ? AStringView::NPOS : page.find("## See also\n", details);
+    auto links = Diary::foldedLinkTargets(page.substr(0, details));
+    if (seeAlso != AStringView::NPOS) {
+        const auto footer = Diary::foldedLinkTargets(page.substr(seeAlso));
+        links.insert(footer.begin(), footer.end());
+    }
+    AString references;
+    for (const auto& link : links) {
+        references += "[[{}]]\n"_format(link);
+    }
+    return references;
+}
+
+EvidenceInput evidenceInput(const Pages::Page& page, AVector<page_evidence::Passage> passages, AStringView prompt) {
+    constexpr std::size_t CHAT_ENVELOPE_BYTES = 1'024;
+    EvidenceInput input;
+    AJson::Array cards;
+    std::size_t bytes = prompt.size() + CHAT_ENVELOPE_BYTES + AJson::toString(AJson(page.title)).size() +
+                       AJson::toString(AJson(page.note)).size();
+    std::ranges::stable_partition(passages, [](const auto& passage) { return passage.level == 0; });
+    for (auto& passage : passages) {
+        if (page.note.contains(passage.text) || passage.note.contains("]") || passage.note.contains("|")) {
+            continue;
+        }
+        AJson card = AJson::Object {
+            { "n", static_cast<int>(cards.size() + 1) },
+            { "source", passage.note },
+            { "level", passage.level },
+            { "kind", passage.level == 0 ? AString("исходная запись") : AString("дайджест") },
+            { "text", passage.text },
+        };
+        const auto cardBytes = AJson::toString(card).size() + 2;
+        if (bytes + cardBytes > EVIDENCE_INPUT_BYTES) {
+            continue;
+        }
+        bytes += cardBytes;
+        cards << std::move(card);
+        input.passages << std::move(passage);
+    }
+    input.json = AJson::toString(AJson::Object {
+        { "title", page.title },
+        { "overview", page.note },
+        { "passages", std::move(cards) },
+    });
+    return input;
+}
+
+AFuture<AOptional<AVector<std::size_t>>> chooseEvidence(
+    _<IOpenAIChat> openAI, AString prompt, AString input, std::size_t passageCount) {
+    try {
+        IOpenAIChat::Session messages {
+            { .role = IOpenAIChat::Message::Role::USER, .content = std::move(input) },
+        };
+        const auto response = co_await openAI->chat(
+            { .systemPrompt = std::move(prompt),
+              .maxOutputTokens = 220,
+              .config = config().llmDiary,
+              .reasoningEffort = AString("none"),
+              .temperature = 0.f,
+              .responseFormat = AJson::Object { { "type", "json_object" } } },
+            std::move(messages)).withTimeout(90s);
+        if (response.choices.empty() || response.choices.front().finish_reason != "stop" ||
+            !response.choices.front().message.tool_calls.empty()) {
+            co_return std::nullopt;
+        }
+        const auto json = AJson::fromString(AString(stripJsonFences(response.choices.front().message.content)));
+        const auto object = json.asObjectOpt();
+        if (!object) {
+            co_return std::nullopt;
+        }
+        const auto it = std::ranges::find(*object, AString("picks"), &AJson::Object::value_type::first);
+        if (it == object->end()) {
+            co_return std::nullopt;
+        }
+        const auto picks = it->second.asArrayOpt();
+        if (!picks || picks->size() > EVIDENCE_SELECTION_LIMIT) {
+            co_return std::nullopt;
+        }
+        AVector<std::size_t> chosen;
+        for (const auto& pick : *picks) {
+            const auto number = pick.asLongIntOpt();
+            if (!number || *number < 1 || static_cast<std::size_t>(*number) > passageCount) {
+                co_return std::nullopt;
+            }
+            const auto index = static_cast<std::size_t>(*number - 1);
+            if (!chosen.contains(index)) {
+                chosen << index;
+            }
+        }
+        co_return chosen;
+    } catch (const AException& e) {
+        ALogger::warn(LOG_TAG) << "page evidence request failed: " << e.getMessage();
+        co_return std::nullopt;
+    }
+}
+
+AOptional<AString> renderEvidence(const APath& diaryDir,
+                                  const AVector<page_evidence::Passage>& passages,
+                                  const AVector<std::size_t>& picks) {
+    AString details = "\n";
+    details += page_sections::DETAILS;
+    auto used = page_tools::lengthInCodepoints(details);
+    bool any = false;
+    for (const auto index : picks) {
+        const auto& passage = passages.at(index);
+        const auto filename = passage.note + ".md";
+        const auto source = passage.level == 0 ? diaryDir / filename : diaryDir / "digests" / filename;
+        if (!source.isRegularFileExists() ||
+            !AString::fromUtf8(AByteBuffer::fromStream(AFileInputStream(source))).contains(passage.text)) {
+            return std::nullopt;
+        }
+        const auto line = "- {} ([[{}]])\n"_format(passage.text, passage.note);
+        const auto length = page_tools::lengthInCodepoints(line);
+        if (used + length > EVIDENCE_BODY_BUDGET) {
+            continue;
+        }
+        used += length;
+        any = true;
+        details += line;
+    }
+    return any ? std::move(details) : AString {};
 }
 
 /**
@@ -611,12 +761,7 @@ State readState(const APath& diaryDir) {
 void saveState(const APath& diaryDir, const State& state) {
     const auto path = statePath(diaryDir);
     path.parent().makeDirs();
-    const auto temp = AString(path) + ".tmp";
-    {
-        AFileOutputStream out(temp);
-        out << aui::to_json(state);
-    }
-    APath::move(temp, path);
+    util::publishFile(path, AJson::toString(aui::to_json(state)));
 }
 
 AOptional<std::int64_t> entryDateUnix(const Diary::EntryEx& entry) {
@@ -1155,13 +1300,11 @@ AFuture<PassResult> runPass(PassOptions options, Diary& diary) {
 
 AFuture<RefreshResult> refreshPages(RefreshOptions options, Diary& diary) {
     RefreshResult result;
-    const auto now = options.now.valueOr(
-        std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count());
     const maintenance_log::Session fallbackSession { .trigger = "pages-rebuild" };
     const auto& session = options.session ? *options.session : fallbackSession;
 
     auto state = readState(options.diaryDir);
-    const auto pages = diary.pages().list();
+    auto pages = diary.pages().list();
 
     // page records filed under anything but a page's own title fold are orphans (a phantom a previous refresh
     // minted by looking, or a record from an older shape of this code): dropped on load, the journal says how
@@ -1173,16 +1316,36 @@ AFuture<RefreshResult> refreshPages(RefreshOptions options, Diary& diary) {
 
     // The page draws from the current digest and entry views. Its links follow the names on disk.
     page_view::Digests sources;
-    const auto& pendingDigests = diary.memoryUpdates().pendingNoteNames;
+    const auto& updates = diary.memoryUpdates();
     for (const auto& digest : Digests(Digests::Init { .diaryDir = options.diaryDir }).list()) {
         sources.digests << page_view::Source { .note = digest.fileName, .level = digest.level,
-            .text = pendingDigests.contains(digest.fileName) ? AString() : digest.text,
-            .revision = digest.appliedUpdates.join(" ") };
+            .text = updates.pendingNoteNames.contains(digest.fileName) ? AString() : digest.text,
+            .revision = digest.appliedUpdates.join(" "),
+            .links = digest.links };
     }
     for (const auto& row : orderedEntries(diary)) {
-        if (!page_tools::isMemoryUpdate(*row.entry)) {
+        if (!page_tools::isMemoryUpdate(*row.entry) && !updates.entryAnchors.contains(row.entry->id)) {
             sources.entries << page_view::Source { .note = row.noteName, .level = 0, .text = row.entry->freeformBody };
         }
+    }
+
+    AVector<AString> foldedDigests;
+    foldedDigests.reserve(sources.digests.size());
+    for (const auto& digest : sources.digests) {
+        foldedDigests << page_view::foldName(digest.text);
+    }
+    AOptional<page_evidence::Index> evidenceIndex;
+    AString evidencePrompt;
+    if (options.openAI) {
+        evidencePrompt = prompts().pageEvidence;
+        evidenceIndex.emplace(sources);
+        std::ranges::stable_sort(pages, [&](const Pages::Page& a, const Pages::Page& b) {
+            const auto time = [&](const Pages::Page& page) {
+                const auto it = state.pages.find(foldSpelling(page.title));
+                return it == state.pages.end() ? std::int64_t {} : it->second.mtime;
+            };
+            return time(a) < time(b);
+        });
     }
 
     for (const auto& page : pages) {
@@ -1202,7 +1365,7 @@ AFuture<RefreshResult> refreshPages(RefreshOptions options, Diary& diary) {
 
         // the ownership record is compared against the note as it is on disk, not the whole file: a property she
         // added by hand must not fence the page off from the refresh
-        const auto file = options.diaryDir / "pages" / "{}.md"_format(Diary::sanitizeFileName(page.title));
+        const auto file = options.diaryDir / "pages" / "{}.md"_format(page.fileName);
         if (!file.isRegularFileExists()) {
             continue;   // gone between the listing and the refresh
         }
@@ -1211,8 +1374,22 @@ AFuture<RefreshResult> refreshPages(RefreshOptions options, Diary& diary) {
         // the record is looked up, never minted by looking: a page without one counts as hand-made and leaves
         // no record behind (a phantom record a previous refresh minted made the page hand-made forever)
         const auto recordIt = state.pages.find(folded);
+        const auto currentFp = bodyFingerprint(onDisk.note);
+        if (recordIt != state.pages.end() && recordIt->second.pendingWrite) {
+            auto& record = recordIt->second;
+            const auto& pending = *record.pendingWrite;
+            if (currentFp == pending.bodyFp) {
+                record.ownedBodyFp = pending.bodyFp;
+                record.ownedDigestsFp = pending.digestsFp;
+                record.ownedEvidenceFp = pending.evidenceFp;
+                record.evidenceReferences = pending.evidenceReferences;
+                record.mtime = pageMtime(options.diaryDir, onDisk);
+            }
+            record.pendingWrite.reset();
+        }
+
         const bool handMade = recordIt == state.pages.end() || recordIt->second.ownedBodyFp.empty();
-        const bool handEdited = !handMade && bodyFingerprint(onDisk.note) != recordIt->second.ownedBodyFp;
+        const bool handEdited = !handMade && currentFp != recordIt->second.ownedBodyFp;
         if ((handMade || handEdited) && !(options.force && named)) {
             maintenance_log::log(
                 session, "page.rebuild", { .reason = handMade ? AString("hand-made") : AString("hand-edited"), .title = page.title });
@@ -1220,41 +1397,100 @@ AFuture<RefreshResult> refreshPages(RefreshOptions options, Diary& diary) {
         }
         auto& record = recordIt == state.pages.end() ? state.pages[folded] : recordIt->second;
 
-        // the rebuild trigger: the set of digests naming the subject, as it stands now
         const page_view::Subject subject { .title = onDisk.title, .aliases = onDisk.aliases };
-        const auto trigger = digestSetFingerprint(subject, sources.digests);
-        if (!options.force && !record.ownedDigestsFp.empty() && trigger == record.ownedDigestsFp) {
+        const auto digestFp = digestSetFingerprint(subject, sources.digests, foldedDigests);
+        const auto digestChanged = record.ownedDigestsFp.empty() || digestFp != record.ownedDigestsFp;
+        if (!evidenceIndex && !options.force && !digestChanged) {
             maintenance_log::log(session, "page.rebuild", { .reason = AString("digest-set-unchanged"), .title = page.title });
             continue;
         }
 
-        auto body = page_view::build(subject, pages, sources);
+        EvidenceInput evidence;
+        AString evidenceFp;
+        AString references;
+        page_view::Overview overview;
+        if (evidenceIndex) {
+            constexpr auto OVERVIEW_BUDGET = page_view::PAGE_VIEW_BODY_CODEPOINTS - EVIDENCE_BODY_BUDGET;
+            overview = page_view::overview(subject, sources.digests, OVERVIEW_BUDGET, foldedDigests);
+            auto modelPage = onDisk;
+            modelPage.note = overview.body;
+            references = record.ownedEvidenceFp.empty() || options.force
+                           ? evidenceReferenceLinks(onDisk.note)
+                           : record.evidenceReferences;
+            evidence = evidenceInput(modelPage,
+                                     evidenceIndex->select(modelPage, pages, references + overview.body),
+                                     evidencePrompt);
+            evidenceFp = bodyFingerprint(evidencePrompt + "\n" + evidence.json);
+            if (!options.force && !digestChanged && evidenceFp == record.ownedEvidenceFp) {
+                maintenance_log::log(session, "page.rebuild", { .reason = AString("evidence-unchanged"), .title = page.title });
+                continue;
+            }
+        }
+
+        const AString reason = digestChanged ? "digest-set-changed" : "evidence-changed";
         if (!options.apply) {
             ++result.wouldRebuild;
-            maintenance_log::log(
-                session, "page.rebuild", { .reason = AString("digest-set-changed"), .title = page.title, .applied = false });
+            maintenance_log::log(session, "page.rebuild", { .reason = reason, .title = page.title, .applied = false });
             continue;
         }
 
-        // only the body changes: the title and the frontmatter of the file stay exactly as they are, so every
-        // link pointing at the page keeps resolving
-        auto rewritten = onDisk;
-        const auto bodyBefore = page_tools::lengthInCodepoints(rewritten.note);
-        rewritten.note = normalizedNote(body);
-        diary.pages().save(rewritten);
-        ++result.rebuilt;
-        result.rebuiltTitles << rewritten.title;
-        record.title = rewritten.title;
-        record.mtime = pageMtime(options.diaryDir, rewritten);
-        record.ownedBodyFp = ownedBodyFingerprint(options.diaryDir, rewritten);
-        record.ownedDigestsFp = trigger;
-        maintenance_log::log(
-            session,
-            "page.rebuilt",
-            { .title = rewritten.title,
-              .bodyBefore = static_cast<int>(bodyBefore),
-              .bodyAfter = static_cast<int>(page_tools::lengthInCodepoints(rewritten.note)) });
-        ALogger::info(LOG_TAG) << "page \"" << rewritten.title << "\" rebuilt from the digest pyramid";
+        AString body;
+        if (!evidence.passages.empty()) {
+            constexpr int EVIDENCE_FAILURE_LIMIT = 3;
+            if (result.evidenceRequests >= EVIDENCE_REQUEST_LIMIT || result.evidenceFailures >= EVIDENCE_FAILURE_LIMIT) {
+                ++result.evidenceDeferred;
+                maintenance_log::log(session, "page.rebuild", { .reason = AString("evidence-budget"), .title = page.title });
+                continue;
+            }
+            ++result.evidenceRequests;
+            const auto picks = co_await chooseEvidence(options.openAI, evidencePrompt,
+                                                       std::move(evidence.json), evidence.passages.size());
+            const auto details = picks ? renderEvidence(options.diaryDir, evidence.passages, *picks)
+                                       : AOptional<AString> {};
+            if (!details) {
+                ++result.evidenceFailures;
+                maintenance_log::log(session, "page.rebuild", { .reason = AString("evidence-rejected"), .title = page.title });
+                continue;
+            }
+            if (!details->empty()) {
+                overview.body += *details;
+                body = page_view::buildWithOverview(subject, pages, sources, std::move(overview));
+            }
+        }
+        if (body.empty()) {
+            body = page_view::build(subject, pages, sources);
+        }
+        body = AString(body.trim());
+        const auto nextFp = bodyFingerprint(body);
+        record.title = onDisk.title;
+        if (nextFp != currentFp) {
+            record.pendingWrite = State::Page::PendingWrite { .bodyFp = nextFp,
+                                                             .digestsFp = digestFp,
+                                                             .evidenceFp = evidenceFp,
+                                                             .evidenceReferences = references };
+            saveState(options.diaryDir, state);
+            const auto written = diary.pages().writeBody(onDisk, body, false);
+            if (written == Pages::WriteBodyResult::STALE) {
+                record.pendingWrite.reset();
+                maintenance_log::log(session, "page.rebuild", { .reason = AString("stale-revision"), .title = page.title });
+                continue;
+            }
+            record.pendingWrite.reset();
+            record.mtime = pageMtime(options.diaryDir, onDisk);
+            ++result.rebuilt;
+            result.rebuiltTitles << onDisk.title;
+            maintenance_log::log(
+                session,
+                "page.rebuilt",
+                { .title = onDisk.title,
+                  .bodyBefore = static_cast<int>(page_tools::lengthInCodepoints(onDisk.note)),
+                  .bodyAfter = static_cast<int>(page_tools::lengthInCodepoints(body)) });
+            ALogger::info(LOG_TAG) << "page \"{}\" rebuilt from the diary"_format(onDisk.title);
+        }
+        record.ownedBodyFp = nextFp;
+        record.ownedDigestsFp = digestFp;
+        record.ownedEvidenceFp = evidenceFp;
+        record.evidenceReferences = references;
     }
 
     if (options.apply) {

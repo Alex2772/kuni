@@ -1424,3 +1424,102 @@ TEST(PageLifecycleUnit, DiscoverCreatesMissingPagesAndLeavesFilesAlone) {
     EXPECT_EQ(state.scanned.size(), 3);   // every entry became scanned
     EXPECT_TRUE(state.names.empty());
 }
+
+TEST(PageLifecycleUnit, EvidenceRefreshUsesExactCitationsAndRetriesInvalidSelections) {
+    MaintenanceJournalGuard guard("pages_lifecycle_evidence.jsonl");
+    Fixture f("pages_lifecycle_evidence_diary");
+    constexpr AStringView FACT = "Лиса открыла мастерскую и провела первый урок акварели.";
+    f.saveEntry(BASE, FACT);
+    f.diary.pages().save(Pages::Page { .title = "Лиса", .note = "Короткий обзор." });
+    constexpr AStringView HAND_MADE = "Белка открыла мастерскую и провела первый урок акварели.";
+    f.saveEntry(BASE + 100, HAND_MADE);
+    f.diary.pages().save(Pages::Page { .title = "Белка", .note = "Её собственный текст." });
+    const auto original = f.pageFileText("Лиса");
+    const auto originalHandMade = f.pageFileText("Белка");
+
+    page_lifecycle::State state;
+    state.pages["лиса"] = {
+        .title = "Лиса",
+        .ownedBodyFp = page_lifecycle::bodyFingerprint("Короткий обзор."),
+    };
+    page_lifecycle::saveState(f.diaryDir, state);
+
+    const auto dry = f.refresh({ .all = true, .openAI = f.openAI });
+    EXPECT_EQ(dry.wouldRebuild, 1);
+    EXPECT_EQ(dry.evidenceRequests, 0);
+    EXPECT_EQ(f.pageFileText("Лиса"), original);
+
+    f.onChat = [&](const IOpenAIChat::Params& params, const IOpenAIChat::Session& messages) -> AString {
+        EXPECT_EQ(params.config.model, config().llmDiary.model);
+        EXPECT_TRUE(params.responseFormat.hasValue());
+        EXPECT_TRUE(messages.last().content.contains(FACT));
+        EXPECT_FALSE(messages.last().content.contains(HAND_MADE));
+        return R"({"picks":[2]})";
+    };
+    const auto rejected = f.refresh({ .apply = true, .all = true, .openAI = f.openAI });
+    EXPECT_EQ(rejected.evidenceRequests, 1);
+    EXPECT_EQ(rejected.evidenceFailures, 1);
+    EXPECT_EQ(rejected.rebuilt, 0);
+    EXPECT_EQ(f.pageFileText("Лиса"), original);
+    EXPECT_TRUE(f.state().pages.at("лиса").ownedEvidenceFp.empty());
+
+    f.onChat = [](const IOpenAIChat::Params&, const IOpenAIChat::Session&) -> AString { return R"({"picks":[1]})"; };
+    const auto saved = f.refresh({ .apply = true, .all = true, .openAI = f.openAI });
+    ASSERT_EQ(saved.rebuilt, 1);
+    EXPECT_EQ(saved.evidenceRequests, 1);
+    EXPECT_EQ(saved.evidenceFailures, 0);
+    const auto rewritten = f.pageFileText("Лиса");
+    EXPECT_TRUE(rewritten.contains("## Details"));
+    const auto entries = f.diary.list();
+    const auto source = std::ranges::find(entries, AString(FACT), &Diary::EntryEx::freeformBody);
+    ASSERT_NE(source, entries.end());
+    EXPECT_TRUE(rewritten.contains("{} ([[{}]])"_format(FACT, source->fileStemOrId())));
+    EXPECT_EQ(f.pageFileText("Белка"), originalHandMade);
+    EXPECT_FALSE(f.state().pages.at("лиса").ownedEvidenceFp.empty());
+
+    const auto unchanged = f.refresh({ .apply = true, .all = true, .openAI = f.openAI });
+    EXPECT_EQ(unchanged.rebuilt, 0);
+    EXPECT_EQ(unchanged.evidenceRequests, 0);
+    EXPECT_EQ(f.pageFileText("Лиса"), rewritten);
+}
+
+TEST(PageLifecycleUnit, EvidenceRefreshPreservesConcurrentManualEdit) {
+    Fixture f("pages_lifecycle_evidence_stale_diary");
+    f.saveEntry(BASE, "Лиса открыла мастерскую и провела первый урок акварели.");
+    f.diary.pages().save(Pages::Page { .title = "Лиса", .note = "Первый текст." });
+
+    page_lifecycle::State state;
+    state.pages["лиса"] = {
+        .title = "Лиса",
+        .ownedBodyFp = page_lifecycle::bodyFingerprint("Первый текст."),
+    };
+    page_lifecycle::saveState(f.diaryDir, state);
+
+    f.onChat = [&](const IOpenAIChat::Params&, const IOpenAIChat::Session&) -> AString {
+        auto updated = f.diary.pages().list().first();
+        updated.note = "Правка из Obsidian.";
+        f.diary.pages().save(updated);
+        return R"({"picks":[1]})";
+    };
+
+    const auto stale = f.refresh({ .apply = true, .all = true, .openAI = f.openAI });
+    EXPECT_EQ(stale.evidenceRequests, 1);
+    EXPECT_EQ(stale.rebuilt, 0);
+    EXPECT_TRUE(f.pageFileText("Лиса").contains("Правка из Obsidian."));
+    EXPECT_FALSE(f.state().pages.at("лиса").pendingWrite.hasValue());
+    EXPECT_EQ(f.refresh({ .apply = true, .all = true, .openAI = f.openAI }).evidenceRequests, 0);
+}
+
+TEST(PageLifecycleUnit, ModelSeesGroundedDetailsBeforeTheOverview) {
+    Fixture f("pages_lifecycle_evidence_first_diary");
+    const Pages::Page page {
+        .title = "Лиса",
+        .note = "Лиса ведёт несколько кружков.\n\n"
+                "## Details\n- Лиса провела открытый урок. ([[lesson]])\n\n"
+                "## See also\n- [[lesson]]\n",
+    };
+    const auto rendered = f.diary.pages().noteForModel(page);
+    EXPECT_TRUE(rendered.startsWith("## Details\n- Лиса провела открытый урок. ([[lesson]])"));
+    EXPECT_TRUE(rendered.contains("Лиса ведёт несколько кружков."));
+    EXPECT_TRUE(rendered.endsWith("## See also\n- [[lesson]]\n"));
+}

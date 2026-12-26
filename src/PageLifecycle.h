@@ -27,9 +27,8 @@
  * more linked entries newer than its file is listed as grown and she rewrites it herself.
  *
  * A page the harness wrote is owned by the harness: its body fingerprint rides in the state
- * (`State::Page::ownedBodyFp`), and the page is rebuilt by {@link refreshPages} when the set of digests naming its
- * subject changes — the file name and the frontmatter stay, only the body is rewritten, so links that point at the
- * page keep resolving. A page whose body no longer matches the fingerprint was edited by a hand and is never
+ * (`State::Page::ownedBodyFp`). {@link refreshPages} rebuilds the body when the digest or evidence input changes.
+ * The diary model selects numbered excerpts and the kernel checks and cites them. File names and frontmatter stay. A page whose body no longer matches the fingerprint was edited by a hand and is never
  * rebuilt automatically; a page without a record counts as hand-made. `kuni pages-rebuild` runs the same refresh by
  * hand: a dry run by default, `--title` names pages, and only `--force` touches hand-made and hand-edited ones.
  *
@@ -179,6 +178,16 @@ struct State {
          * harness-owned page is rebuilt.
          */
         AString ownedDigestsFp;
+        AString ownedEvidenceFp;
+        AString evidenceReferences;
+
+        struct PendingWrite {
+            AString bodyFp;
+            AString digestsFp;
+            AString evidenceFp;
+            AString evidenceReferences;
+        };
+        AOptional<PendingWrite> pendingWrite;
     };
 
     ASet<AString> scanned;              ///< note names the entity pass has processed.
@@ -346,8 +355,8 @@ AOptional<std::int64_t> entryDateUnix(const Diary::EntryEx& entry);
  * run by default). A page is rebuilt only when the harness owns it — its body fingerprint in the state matches the
  * body on disk; a mismatched fingerprint is a hand edit, a missing one is a hand-made page, and `force` (with
  * `titles`) is the only way past either. The rebuilt page keeps its file name and its frontmatter — only the body
- * changes, so every link pointing at the page keeps resolving. No model calls: the body comes from
- * {@link page_view::build}, and the digests are only ever read, never written.
+ * changes, so every link pointing at the page keeps resolving. With a diary model, the refresh also picks
+ * source excerpts for the subject. Sources are only read.
  */
 struct RefreshOptions {
     APath diaryDir;
@@ -383,6 +392,8 @@ struct RefreshOptions {
      * @brief The current unix time; tests pin it, a real run takes the clock.
      */
     AOptional<std::int64_t> now;
+    /** @brief With a client, select additional details through the configured diary model on apply. */
+    _<IOpenAIChat> openAI;
 };
 
 /**
@@ -393,6 +404,9 @@ struct RefreshResult {
     int rebuilt = 0;               ///< pages whose body was rewritten (`apply` only).
     int wouldRebuild = 0;          ///< pages a dry run would rebuild.
     AStringVector rebuiltTitles;   ///< the titles of the rebuilt pages.
+    int evidenceRequests = 0;
+    int evidenceFailures = 0;
+    int evidenceDeferred = 0;
 };
 
 AFuture<RefreshResult> refreshPages(RefreshOptions options, Diary& diary);

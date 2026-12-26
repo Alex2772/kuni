@@ -105,6 +105,8 @@ public:
     void wakeUpIfSleeping();
 
 protected:
+    void rememberSleepIndex(AStringView index) { mPendingSleepIndex = index; }
+
     virtual memory_update::SourceChannel memoryUpdateSource(const IOpenAIChat::Session&) const { return {}; }
 
     AAsyncHolder mAsync;
@@ -120,6 +122,7 @@ private:
     _<ATimer> mWakeupTimer;
     NotificationManager mNotificationManager;
     AString mSystemPromptSuffix;
+    AString mPendingSleepIndex;
     StickyNotes mStickyNotes;
 
     bool mWakeup = false;

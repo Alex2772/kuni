@@ -188,18 +188,13 @@ Two more kinds of notes live in the same vault, both written outside the diary e
   additionally gives up on indigestible clusters after three failed nights (`--retry-given-up` retries them
   once, see **Sleeping**).
 
-Pages have a lifecycle of their own, so they also grow while Kuni sleeps. A page the harness writes is the same
-summarisation as the pyramid layers, keyed by a name, and three rules hold. First, a page is a view built on the
-top layers of the pyramid: its body is a list of verbatim units — the bullets, or the sentences of a prose digest —
-of the level-4, level-3 and level-2 digests that name the subject (the title or an alias, whole words, folded the
-way the app folds names), level by level within a codepoint budget, each unit citing the digest it came from;
-`## See also` lists the digests of the level below, or the entries naming the subject, then the pages named in the
-body, and the counts line closes the note. Second, no AI summarisation: the builder (`src/PageView.h`,
-`page_view::build`) is pure code — it reads the digests and the existing pages and returns the body, and no model
-writes a page. Third, only `pages/` is ever rewritten: the digests are read-only to this code — nothing in the
-builder, the nightly refresh or the commands creates, renames or edits a digest note, and the unit links use the
-digest's note name as it lies on disk.
-
+Pages grow while Kuni sleeps. The overview keeps verbatim excerpts from levels 4, 3 and 2, each linked to its
+digest. The refresh also searches raw entries and all digest levels for excerpts that name the page by a
+canonical wikilink, an unambiguous title or a unique alias. The diary model selects up to four numbered passages.
+The kernel verifies that the passages still exist in their source files and writes them with citations under
+`## Details`. The overview and details share a codepoint budget. `## See also` and the source counts follow.
+The model-facing view places details first so short excerpts retain the concrete facts.
+The model sees a bounded request per page and the refresh makes at most eight requests per run.
 For a question that clearly names a page, recall also looks for the detail in the original entries linked
 through that page's digests. It matches the question's topical terms against attributable passages.
 One relevant excerpt can accompany the page preview even when the preview already mentions the topic.
@@ -211,18 +206,14 @@ case- and whitespace-folded, never merged by similarity or containment («Пёт
 a miss costs a missing page, a false merge would put one person's facts on another's page. A name that three or
 more entries mention and that has no page gets one, built by the builder from the pyramid — the page may end up
 with an empty body and only `## See also` when the top layers never name the subject yet; that is a valid page.
-The harness owns the bodies it writes: the body's fingerprint and the fingerprint of the digest set that named the
-subject ride in the state, and after the pyramid step of the same sleep the refresh rebuilds every harness-owned
-page whose digest set changed — the file name and the frontmatter stay, only the body changes, so links that point
-at the page keep resolving. A page whose body no longer matches its fingerprint was edited by a hand and is never
-rebuilt automatically; a page without a record counts as hand-made. Every record is filed under the fold of the
-page's own title — the key the growth counting and the refresh look records up by, however the model spelled the
-name in its answer — and a record under anything else is an orphan dropped on load (`pages.state_pruned` says how
-many); the refresh looks records up with `find` and never mints one. The refresh journals every decision
-(`page.rebuilt` with the body counts, `page.rebuild` with the skip reason: `hand-made`, `hand-edited`,
-`digest-set-unchanged`, `digest-set-changed`). The same refresh by hand is `kuni pages-rebuild`: a dry run by
-default, `--apply` writes, `--all` covers the harness-owned pages, `--title <t>` names pages (repeatable), and only
-together with `--force` do hand-made and hand-edited ones among them get rebuilt.
+The harness owns the bodies it writes. State records their fingerprints, the digest set and the current evidence
+input. On sleep, refresh follows the pyramid step and reconsiders owned pages when those inputs change. The file
+name and frontmatter stay. If the file changed during the request or the answer fails validation, the current page
+stays available. The pending body fingerprint lets a later run recover an interrupted publication. Hand-made
+pages and pages with a different body fingerprint remain under their author's control. The journal records
+completed and deferred work. `kuni pages-rebuild` is a dry run by default. Use `--apply` to write, `--all` for
+owned pages, or one or more `--title <t>` arguments. Use `--evidence` to select details with the diary model.
+`--force` permits replacing the bodies of explicitly named hand-made or hand-edited pages.
 
 Names with one or two entries are not pages, and a page with ten or more linked entries newer than its file has
 grown: both are listed in the tail of the next dump (`prompts/page_lists_append.md`). Existing pages use
@@ -372,12 +363,11 @@ and runs next to the sleep for as long as it takes: when she is due to wake and 
 the sleep is extended until it is done (`sleep.extended` in the journal); when it finishes early, she sleeps on
 idle until the drawn minutes are over — the sleep is never shortened.
 
-The nightly build picks the same way the old sleeping consolidation did: a seed entry — the most recent one with
-probability 0.8, a random one otherwise — plus its nearest uncovered neighbours by embedding, up to six members; a
-lone entry becomes a digest of one source instead of waiting for neighbours. Level 1 first (the entries no
-level-1 digest names as a source), then the climb: uncovered digests of a level roll up while at least six of
-them have accumulated (fewer wait for a later sleep — they are already readable digests), and at the top of the
-pyramid only past fifty. Numbering continues after the highest existing number. Verified diary updates also queue
+The nightly build starts from a seed, often the most recent uncovered entry, and adds up to five neighbours.
+Every pair in a group must have cosine similarity of at least 0.60, regardless of when the events took place.
+Groups need at least three sources. Uncovered single entries and pairs stay readable and are reconsidered the
+next night. The same cohesion rule applies to the roll-up of uncovered digests. Roll-up assessment starts at six
+uncovered digests, or beyond fifty at the top level. Numbering continues after the highest existing number. Verified diary updates also queue
 affected digests for a rebuild under their existing note names, starting with their lowest dependencies. Until a
 digest incorporates the update, recall surfaces the verified quote and the source entry. Two guards keep the
 night finite. A dead endpoint stops it: after three requests in a row came

@@ -136,18 +136,19 @@ AFuture<> AppBase::diaryDumpMessages(IOpenAIChat::Session& temporaryContext) {
 
 void AppBase::actProactively() {
     ALOG_TRACE(LOG_TAG) << "actProactively";
-    AString prompt = "<your_diary_page just_for_reasoning no_plagiarism no_copy>\n";
-    if (!mDiary.list().empty()) {
+    auto prompt = std::exchange(mPendingSleepIndex, {});
+    if (prompt.empty() && !mDiary.list().empty()) {
+        prompt = "<your_diary_page just_for_reasoning no_plagiarism no_copy>\n";
         auto idx = gRandomEngine() % mDiary.list().size();
         auto entry = mDiary.list().begin();
         while (idx--) {
             entry++;
         }
         prompt += mDiary.entryTextForModel(*entry);
+        prompt += "\n</your_diary_page>";
         mDiary.unload(entry);
     }
     prompt += R"(
-</your_diary_page>
 
 It's time to reflect on your thoughts!
   - maybe make some reasoning?\n"

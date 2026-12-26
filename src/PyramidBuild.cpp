@@ -783,6 +783,7 @@ struct Ctx {
     AMap<AString, AString>& noteNames;   // id -> note name of what a digest's Sources section can cite
     AMap<AString, DigestRow>& allDigests;   // every digest the output folder holds, this run's included
     memory_updates::Index memoryUpdates;
+    AMap<int, AStringVector> writtenDigests;
 };
 
 // ---------------------------------------------------------------- model access
@@ -1097,12 +1098,13 @@ AFuture<DigestOutcome> buildOne(Ctx& ctx, int level, int n, const AVector<Item>&
  * @brief Registers a built digest among the notes of the output folder: the rows a higher level summarises, and
  *       the note name its future readers can cite it by.
  */
-void registerDigest(Ctx& ctx, const DigestOutcome& outcome) {
+void registerDigest(Ctx& ctx, int level, const DigestOutcome& outcome) {
     ctx.allDigests[outcome.id] = DigestRow { .id = outcome.id,
                                              .fileName = outcome.fileName,
                                              .title = outcome.title,
                                              .text = outcome.body };
     ctx.noteNames[outcome.id] = outcome.fileName;
+    ctx.writtenDigests[level] << outcome.fileName;
     if (!outcome.updates.empty()) {
         ctx.memoryUpdates.digests[outcome.id] = outcome.updates;
     }
@@ -1638,7 +1640,7 @@ AFuture<int> rebuildUpdatedDigests(IncrementalRun& run, const AVector<Digests::D
         run.consecutiveTransportFailures = 0;
         ++run.built;
         highestBuilt = digest.level;
-        registerDigest(run.ctx, outcome);
+        registerDigest(run.ctx, digest.level, outcome);
         pending.erase(digest.id);
         // A caller may read between rebuilds. The file and its incorporated update ids are published together.
         run.ctx.diary.invalidateDigestViews();
@@ -1718,7 +1720,7 @@ AFuture<BatchOutcome> buildClusterBatches(IncrementalRun& run, int level, AVecto
                 ++batchBuilt;
                 ++outcome.built;
                 run.failedState.clusters.erase(flight.failKey);   // a success clears the give-up counter
-                registerDigest(run.ctx, digest);
+                registerDigest(run.ctx, level, digest);
                 ALogger::info(LOG_TAG) << "L{} {:04} done {} ({:.1f}s){}"_format(
                   level, flight.n, digest.id, digest.seconds, flags);
             } else if (!digest.budgetStopped) {
@@ -1770,51 +1772,57 @@ std::size_t pickSeedIndex(std::size_t count, std::default_random_engine& random)
     return std::uniform_int_distribution<std::size_t>(0, count - 1)(random);
 }
 
-AVector<AVector<std::size_t>> seedAndNearestClusters(const pyramid_cluster::VectorMatrix& vectors,
-                                                     const SeedPicker& picksSeed, int target) {
+AVector<AVector<std::size_t>> coherentClusters(const pyramid_cluster::VectorMatrix& vectors,
+                                              const SeedPicker& picksSeed, int target) {
     AVector<AVector<std::size_t>> clusters;
-    const auto count = vectors.rowCount();
-    if (count == 0) {
+    if (target < MIN_NIGHTLY_SOURCES) {
         return clusters;
     }
+    const auto count = vectors.rowCount();
+    const auto cosine = [&](std::size_t a, std::size_t b) {
+        const auto row = vectors.row(a);
+        return std::inner_product(row.begin(), row.end(), vectors.row(b).begin(), 0.f);
+    };
     AVector<bool> taken(count, false);
     AVector<std::size_t> remaining(count);
     std::iota(remaining.begin(), remaining.end(), std::size_t { 0 });
-    while (!remaining.empty()) {
+    while (remaining.size() >= MIN_NIGHTLY_SOURCES) {
         const auto seed = remaining[picksSeed(remaining.size())];
-        const auto seedRow = vectors.row(seed);
-        AVector<std::pair<float, std::size_t>> ranked;   // (cosine similarity, position), best first
+        AVector<std::pair<float, std::size_t>> ranked;
         ranked.reserve(remaining.size() - 1);
         for (const auto pos : remaining) {
             if (pos == seed) {
                 continue;
             }
-            const auto row = vectors.row(pos);
-            float dot = 0.f;
-            for (std::size_t i = 0; i < vectors.dimension; ++i) {
-                dot += seedRow[i] * row[i];
+            const auto similarity = cosine(seed, pos);
+            if (similarity >= MIN_NIGHTLY_PAIR_COSINE) {
+                ranked << std::make_pair(similarity, pos);
             }
-            ranked << std::make_pair(dot, pos);
         }
         std::sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) {
             return a.first != b.first ? a.first > b.first : a.second < b.second;
         });
         AVector<std::size_t> cluster { seed };
-        for (std::size_t i = 0; i < ranked.size() && static_cast<int>(cluster.size()) < target; ++i) {
-            cluster << ranked[i].second;
-        }
-        for (const auto member : cluster) {
-            taken[member] = true;
-        }
-        clusters << std::move(cluster);
-        AVector<std::size_t> left;
-        left.reserve(remaining.size());
-        for (const auto pos : remaining) {
-            if (!taken[pos]) {
-                left << pos;
+        for (const auto& neighbour : ranked) {
+            if (cluster.size() == static_cast<std::size_t>(target)) {
+                break;
+            }
+            const auto candidate = neighbour.second;
+            if (std::all_of(cluster.begin() + 1, cluster.end(), [&](std::size_t member) {
+                    return cosine(member, candidate) >= MIN_NIGHTLY_PAIR_COSINE;
+                })) {
+                cluster << candidate;
             }
         }
-        remaining = std::move(left);
+        // A seed without a group is deferred. Its provisional neighbours can seed or join another group.
+        taken[seed] = true;
+        if (cluster.size() >= MIN_NIGHTLY_SOURCES) {
+            for (const auto member : cluster) {
+                taken[member] = true;
+            }
+            clusters << std::move(cluster);
+        }
+        std::erase_if(remaining, [&](std::size_t pos) { return taken[pos]; });
     }
     return clusters;
 }
@@ -1907,9 +1915,8 @@ AFuture<BuildResult> buildIncremental(BuildOptions options, Diary& diary) {
     // runs on the thread pool, and only the digests are built from the coroutine, exactly as build() builds them —
     // the chat requests go through the same client on the same thread its curl multi runs on
     auto selectionTask = AUI_THREADPOOL_X [&] {
-        return seedAndNearestClusters(matrix,
-                                      [](std::size_t count) { return pickSeedIndex(count, gRandomEngine); },
-                                      options.target);
+        return coherentClusters(matrix, [](std::size_t count) { return pickSeedIndex(count, gRandomEngine); },
+                                options.target);
     };
     const auto clusters = co_await selectionTask;
 
@@ -1941,8 +1948,13 @@ AFuture<BuildResult> buildIncremental(BuildOptions options, Diary& diary) {
           .entriesSkipped = result.entriesSkipped,
           .entriesEmpty = result.entriesEmpty,
           .clusters = static_cast<int>(clusters.size()) });
-    ALogger::info(LOG_TAG) << "level 1: {} uncovered entries -> {} digests ({} given up)"_format(
-      result.entriesUsed, clusters.size(), result.givenUp);
+    const auto plannedSources =
+      std::accumulate(clusters.begin(), clusters.end(), std::size_t { 0 },
+                      [](std::size_t count, const auto& cluster) { return count + cluster.size(); });
+    ALogger::info(LOG_TAG)
+      << "level 1: {} uncovered entries -> {} coherent digest groups ({} sources, {} waiting for a group, "
+         "{} given up)"_format(result.entriesUsed, clusters.size(), plannedSources, clusterable.size() - plannedSources,
+                              result.givenUp);
 
     // how a dry run reports the climb: per level the uncovered digests and whether a roll-up is due
     const auto dueReport = [&] {
@@ -2034,19 +2046,23 @@ AFuture<BuildResult> buildIncremental(BuildOptions options, Diary& diary) {
             result.levels = highestBuilt;
             result.pendingUpdates = static_cast<int>(pendingUpdates.size());
             diary.invalidateDigestViews();
+            result.writtenDigests = std::move(ctx.writtenDigests);
             co_return result;
         }
     }
 
-    // -------- the climb: roll up the uncovered digests until a level has nothing due
+    // -------- the climb: assess every existing level, including those above levels whose sources are waiting.
     for (int n = 1;; ++n) {
         const auto rollUp = rollUpDueFor(diary, resumed, allDigests, n, options.target, options.topNotes, pendingUpdates);
         if (!rollUp.due) {
-            break;   // nothing due here: the pyramid above is as far as tonight goes
+            if (!rollUp.aboveExists) {
+                break;
+            }
+            continue;
         }
         const auto buildLevel = n + 1;
         ALogger::info(LOG_TAG)
-          << "level {}: {} uncovered digest(s), rolling up to L{} ({})"_format(
+          << "level {}: {} uncovered digest(s), considering roll-up to L{} ({})"_format(
             n, rollUp.uncovered.size(), buildLevel,
             rollUp.aboveExists ? "intermediate" : "top");
 
@@ -2080,9 +2096,9 @@ AFuture<BuildResult> buildIncremental(BuildOptions options, Diary& diary) {
         }
 
         auto levelTask = AUI_THREADPOOL_X [&] {
-            return seedAndNearestClusters(levelMatrix,
-                                          [](std::size_t count) { return pickSeedIndex(count, gRandomEngine); },
-                                          options.target);
+            return coherentClusters(levelMatrix,
+                                    [](std::size_t count) { return pickSeedIndex(count, gRandomEngine); },
+                                    options.target);
         };
         const auto levelClusters = co_await levelTask;
 
@@ -2116,6 +2132,8 @@ AFuture<BuildResult> buildIncremental(BuildOptions options, Diary& diary) {
             remaining -= static_cast<int>(cluster.size());
         }
 
+        ALogger::info(LOG_TAG) << "level {}: {} coherent roll-up groups selected ({} sources waiting)"_format(
+          n, levelTodo.size(), remaining);
         auto batch = co_await buildClusterBatches(run, buildLevel, std::move(levelTodo));
         result.built += batch.built;
         result.failed += batch.failed;
@@ -2167,6 +2185,7 @@ AFuture<BuildResult> buildIncremental(BuildOptions options, Diary& diary) {
     ALogger::info(LOG_TAG) << "incremental build finished in {:.1f}s: {} built, {} failed ({})"_format(
       wallSeconds, result.built, result.failed, stoppedBy);
     diary.invalidateDigestViews();
+    result.writtenDigests = std::move(ctx.writtenDigests);
     co_return result;
 }
 
@@ -2346,7 +2365,7 @@ AFuture<BuildResult> build(BuildOptions options, Diary& diary) {
                 ++builtThisRun;
                 ++builtLevel;
                 ++result.built;
-                registerDigest(ctx, outcome);
+                registerDigest(ctx, level, outcome);
                 ALogger::info(LOG_TAG) << "L{} {}/{} done {} ({:.1f}s, {}cp){}"_format(
                   level, done, total, outcome.id, outcome.seconds,
                   codepointLength(outcome.title) + codepointLength(outcome.body), flags);
@@ -2461,6 +2480,7 @@ AFuture<BuildResult> build(BuildOptions options, Diary& diary) {
           .seconds = wallSeconds });
     ALogger::info(LOG_TAG) << "pyramid build finished in {:.1f}s: {} built, {} kept, {} failed"_format(
       wallSeconds, result.built, result.kept, result.failed);
+    result.writtenDigests = std::move(ctx.writtenDigests);
     co_return result;
 }
 

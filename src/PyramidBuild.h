@@ -5,6 +5,8 @@
 #include "PyramidCluster.h"
 
 #include <AUI/Common/AString.h>
+#include <AUI/Common/AMap.h>
+#include <AUI/Common/AStringVector.h>
 #include <AUI/Common/AVector.h>
 #include <AUI/IO/APath.h>
 #include <AUI/Thread/AFuture.h>
@@ -219,6 +221,9 @@ struct BuildResult {
      *       roll-up is due. Empty for a real run.
      */
     AVector<IncrementalLevelDue> dueByLevel;
+
+    /** File stems of the digests this run successfully wrote, grouped by level. */
+    AMap<int, AStringVector> writtenDigests;
 };
 
 /**
@@ -264,27 +269,35 @@ std::size_t pickSeedIndex(std::size_t count, std::default_random_engine& random)
 using SeedPicker = std::function<std::size_t(std::size_t count)>;
 
 /**
- * @brief Clusters the uncovered items the way a night picks them: a seed, then its nearest uncovered neighbours
- *       by cosine similarity, up to `target` members in total; repeat over the rest. A lone item becomes a cluster
- *       of one.
- * @details
- * Pure function over the vectors of the uncovered items only — a covered one is not in the matrix and can never be
- * picked. O(n²·dim) in the worst case: callers run it on the thread pool ({@link buildIncremental} does).
+ * @brief Minimum number of sources for a new nightly digest at any level.
  */
-AVector<AVector<std::size_t>> seedAndNearestClusters(const pyramid_cluster::VectorMatrix& vectors,
-                                                     const SeedPicker& picksSeed, int target = pyramid_cluster::TARGET);
+constexpr int MIN_NIGHTLY_SOURCES = 3;
+
+/**
+ * @brief Inclusive pairwise floor on raw cosine [-1, 1], before the diary search transform (cos + 1) / 2.
+ */
+constexpr float MIN_NIGHTLY_PAIR_COSINE = 0.60f;
+
+/**
+ * @brief Clusters uncovered items starting from a seed and trying its nearest neighbours first. Every pair in
+ *       a group must meet the cosine floor. Groups below the minimum source count stay uncovered.
+ * @details
+ * Greedy selection over unit vectors, without a time window or an all-pairs matrix. Callers run it on the
+ * thread pool ({@link buildIncremental} does).
+ */
+AVector<AVector<std::size_t>> coherentClusters(const pyramid_cluster::VectorMatrix& vectors,
+                                              const SeedPicker& picksSeed, int target = pyramid_cluster::TARGET);
 
 /**
  * @brief What one sleep consolidates: the incremental pyramid build over what the digests folder does not cover
  *       yet, always to the end, never rewriting an existing digest.
  * @details
  * Level 1: the entries with a stored embedding that no level-1 digest names as a source are clustered the
- * seed-and-nearest way ({@link seedAndNearestClusters}) and built into new digests; a lone entry becomes a digest
- * of one source. Then the climb: the digests of level n that no digest of level n+1 names are rolled up — at an
- * intermediate level while at least {@link pyramid_cluster::TARGET} of them have accumulated (fewer wait for a
- * later sleep), at the top level only while more than {@link BuildOptions::topNotes} are uncovered — until a level
- * has nothing due. Numbering continues after the highest existing number of the level; an existing digest file is
- * never modified.
+ * same way ({@link coherentClusters}) at every level. Uncovered sources stay readable and are eligible for
+ * grouping on a later sleep. The digests of level n that no digest of level n+1 names may be rolled up at an
+ * intermediate level while at least {@link pyramid_cluster::TARGET} of them have accumulated, and at the top
+ * level only while more than {@link BuildOptions::topNotes} are uncovered. Numbering continues after the highest
+ * existing number of the level.
  *
  * No time budget of its own: the sleep passes `budgetSeconds = 0` and the run takes as long as it takes. The only
  * guard that stops it is {@link BuildOptions::abortAfter} (the sleep passes 3): when that many requests in a row
