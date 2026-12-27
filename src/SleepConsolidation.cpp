@@ -7,9 +7,11 @@
 #include "SleepConsolidation.h"
 
 #include "Diary.h"
+#include "DiaryOrganizer.h"
 #include "IOpenAIChat.h"
 #include "PageLifecycle.h"
 #include "PyramidBuild.h"
+#include "config.h"
 #include "util/context_dedup.h"
 
 #include <AUI/Common/ASet.h>
@@ -191,14 +193,23 @@ AFuture<Outcome> consolidateDiary(Diary& diary, _<IOpenAIChat> openAI, maintenan
         // Alex2772 (13 Dec 2026): the refresh runs after the pyramid, over the digests this night wrote; a
         // refresh that fails does not fail the sleep.
         try {
-            const auto refresh = co_await page_lifecycle::refreshPages(
-              page_lifecycle::RefreshOptions { .diaryDir = diaryDir,
-                                               .apply = true,
-                                               .all = true,
-                                               .session = session,
-                                               .openAI = openAI },
-              diary);
-            outcome.memory.rebuiltPages = pageFileStems(refresh.rebuiltTitles);
+            if (config().diaryPageOrganizer) {
+                const auto organized = co_await diary_organizer::run(diary, diary_organizer::Options {
+                    .openAI = openAI,
+                    .session = session,
+                    .apply = true,
+                });
+                outcome.memory.rebuiltPages = pageFileStems(organized.updatedTitles);
+            } else {
+                const auto refresh = co_await page_lifecycle::refreshPages(
+                  page_lifecycle::RefreshOptions { .diaryDir = diaryDir,
+                                                   .apply = true,
+                                                   .all = true,
+                                                   .session = session,
+                                                   .openAI = openAI },
+                  diary);
+                outcome.memory.rebuiltPages = pageFileStems(refresh.rebuiltTitles);
+            }
         } catch (const AException& e) {
             maintenance_log::log(session, "maintenance.error",
                                  { .stage = "pages.refresh", .what = e.getMessage() });

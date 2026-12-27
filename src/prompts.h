@@ -20,6 +20,7 @@ struct Prompts {
     AString telegramUpdateSource;
     AString entityExtract;
     AString pageEvidence;
+    AString diaryOrganizer;
     AString reasoningRecallVerify;
     AString reasoningRecallReminder;
     AString pageLists;

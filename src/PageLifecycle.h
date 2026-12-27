@@ -15,6 +15,8 @@
 
 #include <cstdint>
 
+namespace page_evidence { struct Passage; }
+
 /**
  * @brief The page lifecycle: how pages come into being and grow without the character's hands.
  * @details
@@ -180,12 +182,14 @@ struct State {
         AString ownedDigestsFp;
         AString ownedEvidenceFp;
         AString evidenceReferences;
+        AString organizerInputFp;
 
         struct PendingWrite {
             AString bodyFp;
             AString digestsFp;
             AString evidenceFp;
             AString evidenceReferences;
+            AString organizerInputFp;
         };
         AOptional<PendingWrite> pendingWrite;
     };
@@ -410,5 +414,16 @@ struct RefreshResult {
 };
 
 AFuture<RefreshResult> refreshPages(RefreshOptions options, Diary& diary);
+
+/** Prepare a bounded addition to Details, keeping the overview and navigation intact. */
+[[nodiscard]] AOptional<AString> appendOrganizerEvidence(const APath& diaryDir,
+                                                        const Pages::Page& page,
+                                                        const AVector<page_evidence::Passage>& passages);
+
+/** Apply an approved body against the revision read by the organizer and record the processed input. */
+[[nodiscard]] Pages::WriteBodyResult publishOrganizerPage(Diary& diary,
+                                                         const Pages::Page& page,
+                                                         AStringView body,
+                                                         AStringView inputFingerprint);
 
 }   // namespace page_lifecycle

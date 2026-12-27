@@ -1,0 +1,31 @@
+#pragma once
+
+#include "IOpenAIChat.h"
+#include "MaintenanceLog.h"
+
+class Diary;
+
+namespace diary_organizer {
+
+struct Options {
+    _<IOpenAIChat> openAI;
+    maintenance_log::Session session;
+    bool apply = false;
+    AStringVector titles;
+    AStringVector entries;
+};
+
+struct Result {
+    AString stoppedBy;
+    int requests = 0;
+    int toolCalls = 0;
+    std::int64_t tokens = 0;
+    int accepted = 0;
+    int rejected = 0;
+    int citationsWritten = 0;
+    AStringVector updatedTitles;
+};
+
+AFuture<Result> run(Diary& diary, Options options);
+
+}   // namespace diary_organizer

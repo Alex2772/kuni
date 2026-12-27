@@ -192,6 +192,12 @@ AJson Fields::toJson() const {
     putList("candidates_titles", candidatesTitles);
     putList("written_titles", writtenTitles);
     putList("not_written_titles", notWrittenTitles);
+    put("tool", tool);
+    put("tool_calls", toolCalls);
+    put("tokens", tokens);
+    put("accepted", accepted);
+    put("rejected", rejected);
+    put("citations_written", citationsWritten);
     put("seconds", seconds);
     return AJson(std::move(o));
 }

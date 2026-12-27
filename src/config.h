@@ -71,6 +71,7 @@
   X(bool, canLeaveChats, true, "misc.can_leave_chats") \
   X(size_t, workerCount, 1, "misc.worker_count") \
   X(size_t, pyramidBuildStreams, 1, "misc.pyramid_build_streams") \
+  X(bool, diaryPageOrganizer, false, "misc.diary_page_organizer") \
   X(float, priorityAgingPerSecond, 0.001f, "misc.priority_aging_per_second") \
   X(int, notificationHotPinBoost, 50, "misc.notification_hot_pin_boost") \
   X(bool, capabilityVision, false, "capabilities.vision.enabled") \

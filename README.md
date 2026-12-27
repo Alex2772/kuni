@@ -200,6 +200,16 @@ through that page's digests. It matches the question's topical terms against att
 One relevant excerpt can accompany the page preview even when the preview already mentions the topic.
 The branch uses the existing memory budget and makes no additional model call.
 
+`kuni pages-organize` runs a tool-enabled diary session through `general.llm_diary` and previews its proposals.
+`--apply` publishes accepted citations to harness-owned pages. Repeat `--title` and `--entry` to replay a specific
+set of pages and source notes. The agent uses `list_new`, `diary_read`, `diary_grep`, and `propose_updates`. The
+kernel checks the page revision, subject and verbatim source, then appends the citation within the page budget.
+Search and reading use the same tools as the main conversation. Organizer reads leave source files and their
+usage counters intact. The pass is scoped to two pages and 20 recent entries, with up to eight model requests.
+The maintenance journal records `organizer.tool`, `organizer.proposal`, and `organizer.done`. Enabling
+`misc.diary_page_organizer` selects the organizer for the page stage of sleep. A pass with no eligible pages
+ends without a model call.
+
 Every night the entity pass reads the entries it has not seen yet (one diary-endpoint request per entry) and the
 model lists the named entities worth a page; code compares them with the existing pages by folded spelling —
 case- and whitespace-folded, never merged by similarity or containment («Пётр Смирнов» and «Пётр» stay two names):

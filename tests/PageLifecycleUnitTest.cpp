@@ -12,6 +12,7 @@
 //
 
 #include <PageLifecycle.h>
+#include <SleepConsolidation.h>
 #include <config.h>
 #include <prompts.h>
 
@@ -699,6 +700,92 @@ TEST(PageLifecycleUnit, RewrittenPageCountsFromZero) {
     const auto second = f.pass();
     EXPECT_TRUE(second.grownTitles.empty());
     EXPECT_EQ(f.state().pages.at("лиса").newEntries, 0);
+}
+
+TEST(PageLifecycleUnit, OrganizerReusesToolMessagesAndPublishesOnlyReadCitations) {
+    MaintenanceJournalGuard guard("pages_organizer_tools.jsonl");
+    Fixture f("pages_organizer_tools_diary");
+    const AString fact = "Лиса установила латунную оправу на телескоп в воскресенье.";
+    const AString source = "{}"_format(BASE);
+    f.saveEntry(BASE, fact);
+    const auto sourceName = f.diary.list().front().fileStemOrId();
+    const auto sourcePath = f.diaryDir / (sourceName + ".md");
+    const auto original = AByteBuffer::fromStream(AFileInputStream(sourcePath));
+    f.diary.pages().save(Pages::Page { .title = "Лиса", .properties = { { .key = "id", .value = "73" } },
+                                      .note = "Короткий обзор.\n\n## See also\n- [[Сова]]" });
+    const auto page = f.diary.pages().list().first();
+    auto state = f.state();
+    state.scanned << sourceName;
+    state.pages["лиса"] = { .title = page.title, .ownedBodyFp = page_lifecycle::bodyFingerprint(page.note) };
+    page_lifecycle::saveState(f.diaryDir, state);
+
+    const auto call = [](AString id, AString name, AJson::Object arguments) {
+        return IOpenAIChat::Message::ToolCall {
+            .id = std::move(id), .type = "function",
+            .function = { .name = std::move(name), .arguments = AJson::toString(AJson(std::move(arguments))) },
+        };
+    };
+    const auto propose = [&](AString id, AString target, AString revision, AString quote) {
+        return call(std::move(id), "propose_updates", { { "page", std::move(target) },
+                    { "revision", std::move(revision) }, { "source", source }, { "quote", std::move(quote) } });
+    };
+    const auto answer = [](AVector<IOpenAIChat::Message::ToolCall> calls, AString reasoning = {}) {
+        auto streaming = makeStreamingResponse({});
+        auto response = *streaming->response;
+        response.choices.first().message.reasoning = std::move(reasoning);
+        response.choices.first().message.tool_calls = std::move(calls);
+        if (!response.choices.first().message.tool_calls.empty()) {
+            response.choices.first().finish_reason = "tool_calls";
+        }
+        streaming->response.raw = std::move(response);
+        return streaming;
+    };
+
+    {
+        testing::InSequence order;
+        EXPECT_CALL(*f.openAI, chatStreaming).WillOnce([&](IOpenAIChat::Params params, IOpenAIChat::Session messages) {
+            EXPECT_EQ(params.tools.asArray().size(), 4);
+            EXPECT_EQ(messages.size(), 1);
+            return answer({ call("list", "list_new", {}), call("page", "diary_read", { { "note", "pages/Лиса" } }),
+                            call("entry", "diary_read", { { "note", "./" + sourceName } }) }, "Look up the source.");
+        });
+        EXPECT_CALL(*f.openAI, chatStreaming).WillOnce([&](IOpenAIChat::Params, IOpenAIChat::Session messages) {
+            EXPECT_EQ(messages.at(1).reasoning, "Look up the source.");
+            EXPECT_EQ(messages.at(1).tool_calls.size(), 3);
+            EXPECT_EQ(messages.at(4).tool_call_id, "entry");
+            EXPECT_TRUE(messages.at(4).content.contains(fact));
+            return answer({ propose("foreign", "pages/Сова", page.revision, fact),
+                            propose("stale", "pages/Лиса", "old-revision", fact),
+                            propose("invented", "pages/Лиса", page.revision, "Лиса получила телескоп в подарок."),
+                            propose("accepted", "pages/Лиса", page.revision, fact) });
+        });
+        EXPECT_CALL(*f.openAI, chatStreaming).WillOnce([&](IOpenAIChat::Params, IOpenAIChat::Session messages) {
+            EXPECT_TRUE(messages.at(6).content.contains("page_outside_scope"));
+            EXPECT_TRUE(messages.at(7).content.contains("unread_or_stale_revision"));
+            EXPECT_TRUE(messages.at(8).content.contains("quote_not_in_read_source"));
+            EXPECT_EQ(messages.at(9).tool_call_id, "accepted");
+            EXPECT_TRUE(AJson::fromString(messages.at(9).content)["accepted"].asBool());
+            return answer({});
+        });
+    }
+    auto& organizerEnabled = const_cast<Config&>(config()).diaryPageOrganizer;
+    const auto previous = std::exchange(organizerEnabled, true);
+    AUI_DEFER { organizerEnabled = previous; };
+    const auto result = util::await_synchronously(sleep_consolidation::consolidateDiary(
+        f.diary, f.openAI, { .id = "organizer-test", .trigger = "sleep" }));
+    EXPECT_EQ(result.memory.rebuiltPages, AStringVector({ "Лиса" }));
+    const auto summary = findEvent(guard.file, "organizer.done");
+    ASSERT_TRUE(summary.hasValue());
+    EXPECT_EQ((*summary)["accepted"].asInt(), 1);
+    EXPECT_EQ((*summary)["rejected"].asInt(), 3);
+    EXPECT_EQ((*summary)["citations_written"].asInt(), 1);
+    EXPECT_EQ((*summary)["stopped_by"].asString(), "complete");
+    const auto text = f.pageFileText("Лиса");
+    EXPECT_TRUE(text.contains("## Details\n- {} ([[{}]])"_format(fact, sourceName))) << text;
+    EXPECT_TRUE(text.contains("## See also\n- [[Сова]]"));
+    EXPECT_EQ(f.diary.pages().list().first().id().valueOr(0), 73);
+    EXPECT_EQ(AByteBuffer::fromStream(AFileInputStream(sourcePath)), original);
+    EXPECT_EQ(eventsOf(guard.file, "organizer.tool").size(), 7);
 }
 
 // ---------------------------------------------------------------- the list and its windows

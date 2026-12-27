@@ -1,5 +1,6 @@
 #include "App.h"
 #include "DiaryLinkify.h"
+#include "DiaryOrganizer.h"
 #include "IPlugin.h"
 #include "MaintenanceLog.h"
 #include "PageLifecycle.h"
@@ -836,6 +837,46 @@ static int pagesRebuildCmd(AStringVector args) {
     }
 }
 
+static int pagesOrganizeCmd(AStringVector args) {
+    bool apply = false;
+    AStringVector titles;
+    AStringVector entries;
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        if (args[i] == "--apply") {
+            apply = true;
+        } else if (args[i] == "--title" && i + 1 < args.size()) {
+            titles << args[++i];
+        } else if (args[i] == "--entry" && i + 1 < args.size()) {
+            entries << args[++i];
+        } else {
+            std::cerr << "usage: kuni pages-organize [--apply] [--title <title>]... [--entry <note>]...\n";
+            return 2;
+        }
+    }
+    IEventLoop::Handle eventLoop(&gEventLoop);
+    const auto session = maintenance_log::begin("pages-organize");
+    try {
+        auto openAI = _new<OpenAIChatImpl>();
+        Diary diary(Diary::Init { .diaryDir = "data/diary", .openAI = _<IOpenAIChat>(openAI) });
+        auto future = diary_organizer::run(diary, diary_organizer::Options {
+          .openAI = openAI, .session = session, .apply = apply, .titles = std::move(titles), .entries = std::move(entries),
+        });
+        while (!future.hasResult()) {
+            gEventLoop.iteration();
+        }
+        const auto result = *future;
+        std::cout << "pages-organize: {} requests, {} tool calls, {} tokens, {} accepted, {} rejected, "
+                     "{} citations written ({})\n"_format(result.requests, result.toolCalls, result.tokens, result.accepted,
+                         result.rejected, result.citationsWritten, result.stoppedBy);
+        maintenance_log::end(session, { .outcome = result.stoppedBy });
+        return result.stoppedBy == "model-error" ? 1 : 0;
+    } catch (const AException& e) {
+        maintenance_log::end(session, { .outcome = "failed", .error = e.getMessage() });
+        std::cerr << "pages-organize failed: " << e.getMessage().toStdString() << '\n';
+        return 1;
+    }
+}
+
 AUI_ENTRY {
     config();   // load config
     // the maintenance journal is on in every mode (the app, the proxy, the CLI commands that journal); until a run
@@ -868,6 +909,9 @@ AUI_ENTRY {
     }
     if (auto it = std::find(args.begin(), args.end(), "pages-rebuild"); it != args.end()) {
         return pagesRebuildCmd({ it + 1, args.end() });
+    }
+    if (auto it = std::find(args.begin(), args.end(), "pages-organize"); it != args.end()) {
+        return pagesOrganizeCmd({ it + 1, args.end() });
     }
     if (args.contains("--debug")) {
         ALogger::info(LOG_TAG) << "--debug mode enabled; service is not running";

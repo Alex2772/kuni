@@ -110,20 +110,22 @@ AString readEntry(
     const Diary::EntryEx& found,
     AStringView requestedId,
     const AVector<Digests::Digest>& allDigests,
-    const IOpenAIChat::Session& context) {
+    const IOpenAIChat::Session& context,
+    tools::DiaryReadUsage usage) {
     if (config().toolsDedup) {
         if (auto openedWith = context_dedup::noteOpenedInContext(
                 context, { AString(requestedId), found.id, found.fileStemOrId() }, NoteKind::ENTRY)) {
             return alreadyOpened(requestedId, *openedWith);
         }
     }
-    // Diary::list() is const-only, but the cached entry itself is mutable, for usage tracking.
-    auto& entry = const_cast<Diary::EntryEx&>(found);
-    // Opening a raw entry counts as reading; skimming cards and opening derivative notes do not.
-    entry.incrementUsageCount();
-    diary.save(entry);
-    return "<diary_entry id=\"{}\">\n{}\n</diary_entry>"_format(entry.id, diary.entryTextForModel(entry)) +
-           citingDigestsLine(diary, entry, allDigests);
+    if (usage == tools::DiaryReadUsage::TRACK) {
+        // Diary::list() is const-only, but the cached entry itself is mutable, for usage tracking.
+        auto& entry = const_cast<Diary::EntryEx&>(found);
+        entry.incrementUsageCount();
+        diary.save(entry);
+    }
+    return "<diary_entry id=\"{}\">\n{}\n</diary_entry>"_format(found.id, diary.entryTextForModel(found)) +
+           citingDigestsLine(diary, found, allDigests);
 }
 
 AString readPage(Diary& diary, const Pages::Page& page, AStringView name, const IOpenAIChat::Session& context) {
@@ -264,7 +266,7 @@ bool looksLikeEntry(AStringView name) {
 
 }   // namespace
 
-OpenAITools::Tool tools::diaryRead(Diary& diary) {
+OpenAITools::Tool tools::diaryRead(Diary& diary, DiaryReadUsage usage) {
     return {
         .name = "diary_read",
         .description = "Opens any of YOUR diary notes in full: an entry, page or digest. Pass the note's ID, "
@@ -279,7 +281,7 @@ OpenAITools::Tool tools::diaryRead(Diary& diary) {
             .required = { "note" },
         },
         .dedupWhenRepeated = true,
-        .handler = [&diary](OpenAITools::Ctx ctx) -> AFuture<AString> {
+        .handler = [&diary, usage](OpenAITools::Ctx ctx) -> AFuture<AString> {
             const auto reference = context_dedup::parseNoteReference(
                 ctx.args["note"].asStringOpt().valueOrException("note string is required"));
             const auto& name = reference.name;
@@ -314,7 +316,7 @@ OpenAITools::Tool tools::diaryRead(Diary& diary) {
                 co_return "Note \"{}\" is ambiguous. Open one of: {}."_format(name, matches.join(", "));
             }
             if (entry) {
-                co_return readEntry(diary, *entry, name, digests, ctx.temporaryContext);
+                co_return readEntry(diary, *entry, name, digests, ctx.temporaryContext, usage);
             }
             if (page) {
                 co_return readPage(diary, *page, name, ctx.temporaryContext);

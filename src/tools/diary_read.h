@@ -4,5 +4,7 @@
 #include "OpenAITools.h"
 
 namespace tools {
-OpenAITools::Tool diaryRead(Diary& diary);
+enum class DiaryReadUsage { TRACK, READ_ONLY };
+
+OpenAITools::Tool diaryRead(Diary& diary, DiaryReadUsage usage = DiaryReadUsage::TRACK);
 }

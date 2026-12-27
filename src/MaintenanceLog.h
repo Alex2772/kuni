@@ -215,6 +215,13 @@ struct Fields {
     AOptional<AStringVector> writtenTitles;
     AOptional<AStringVector> notWrittenTitles;
 
+    AOptional<AString> tool;
+    AOptional<int> toolCalls;
+    AOptional<std::int64_t> tokens;
+    AOptional<int> accepted;
+    AOptional<int> rejected;
+    AOptional<int> citationsWritten;
+
     AOptional<double> seconds;   ///< how long the digest / run / dump took.
 
     /**

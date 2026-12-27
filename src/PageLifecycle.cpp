@@ -41,7 +41,8 @@ AJSON_FIELDS(page_lifecycle::PendingList, AJSON_FIELDS_ENTRY(enqueuedAt) AJSON_F
 AJSON_FIELDS(
     page_lifecycle::State::Page::PendingWrite,
     AJSON_FIELDS_ENTRY(bodyFp) AJSON_FIELDS_ENTRY(digestsFp) AJSON_FIELDS_ENTRY(evidenceFp)(
-        evidenceReferences, "evidenceReferences", AJsonFieldFlags::OPTIONAL))
+        evidenceReferences, "evidenceReferences", AJsonFieldFlags::OPTIONAL)(
+        organizerInputFp, "organizerInputFp", AJsonFieldFlags::OPTIONAL))
 
 AJSON_FIELDS(
     page_lifecycle::State::Name,
@@ -55,6 +56,7 @@ AJSON_FIELDS(
         ownedBodyFp, "ownedBodyFp", AJsonFieldFlags::OPTIONAL)(ownedDigestsFp, "ownedDigestsFp",
         AJsonFieldFlags::OPTIONAL)(ownedEvidenceFp, "ownedEvidenceFp", AJsonFieldFlags::OPTIONAL)(
         evidenceReferences, "evidenceReferences", AJsonFieldFlags::OPTIONAL)(
+        organizerInputFp, "organizerInputFp", AJsonFieldFlags::OPTIONAL)(
         pendingWrite, "pendingWrite", AJsonFieldFlags::OPTIONAL))
 
 AJSON_FIELDS(
@@ -634,6 +636,22 @@ AStringVector linkTargets(AStringView note) {
 std::int64_t pageMtime(const APath& diaryDir, const Pages::Page& page) {
     const auto file = diaryDir / "pages" / "{}.md"_format(Diary::sanitizeFileName(page.title));
     return file.isRegularFileExists() ? static_cast<std::int64_t>(file.fileModifyTime()) : 0;
+}
+
+void recoverPageWrite(const APath& diaryDir, const Pages::Page& page, State::Page& record) {
+    if (!record.pendingWrite) {
+        return;
+    }
+    const auto& pending = *record.pendingWrite;
+    if (bodyFingerprint(page.note) == pending.bodyFp) {
+        record.ownedBodyFp = pending.bodyFp;
+        record.ownedDigestsFp = pending.digestsFp;
+        record.ownedEvidenceFp = pending.evidenceFp;
+        record.evidenceReferences = pending.evidenceReferences;
+        record.organizerInputFp = pending.organizerInputFp;
+        record.mtime = pageMtime(diaryDir, page);
+    }
+    record.pendingWrite.reset();
 }
 
 /**
@@ -1375,17 +1393,8 @@ AFuture<RefreshResult> refreshPages(RefreshOptions options, Diary& diary) {
         // no record behind (a phantom record a previous refresh minted made the page hand-made forever)
         const auto recordIt = state.pages.find(folded);
         const auto currentFp = bodyFingerprint(onDisk.note);
-        if (recordIt != state.pages.end() && recordIt->second.pendingWrite) {
-            auto& record = recordIt->second;
-            const auto& pending = *record.pendingWrite;
-            if (currentFp == pending.bodyFp) {
-                record.ownedBodyFp = pending.bodyFp;
-                record.ownedDigestsFp = pending.digestsFp;
-                record.ownedEvidenceFp = pending.evidenceFp;
-                record.evidenceReferences = pending.evidenceReferences;
-                record.mtime = pageMtime(options.diaryDir, onDisk);
-            }
-            record.pendingWrite.reset();
+        if (recordIt != state.pages.end()) {
+            recoverPageWrite(options.diaryDir, onDisk, recordIt->second);
         }
 
         const bool handMade = recordIt == state.pages.end() || recordIt->second.ownedBodyFp.empty();
@@ -1476,6 +1485,7 @@ AFuture<RefreshResult> refreshPages(RefreshOptions options, Diary& diary) {
                 continue;
             }
             record.pendingWrite.reset();
+            record.organizerInputFp.clear();
             record.mtime = pageMtime(options.diaryDir, onDisk);
             ++result.rebuilt;
             result.rebuiltTitles << onDisk.title;
@@ -1498,6 +1508,84 @@ AFuture<RefreshResult> refreshPages(RefreshOptions options, Diary& diary) {
     }
 
     co_return result;
+}
+
+AOptional<AString> appendOrganizerEvidence(const APath& diaryDir,
+                                          const Pages::Page& page,
+                                          const AVector<page_evidence::Passage>& passages) {
+    if (passages.empty()) {
+        return page.note;
+    }
+    AVector<std::size_t> picks;
+    for (std::size_t i = 0; i < passages.size(); ++i) {
+        picks << i;
+    }
+    const auto rendered = renderEvidence(diaryDir, passages, picks);
+    if (!rendered || rendered->empty()) {
+        return {};
+    }
+    const auto note = AStringView(page.note);
+    const auto details = note.find(page_sections::DETAILS);
+    const auto footer = note.find("\n## See also\n");
+    const bool hasDetails = details != AStringView::NPOS && (details == 0 || note[details - 1] == '\n');
+    const auto insertion = hasDetails
+        ? note.find("\n## ", details + page_sections::DETAILS.size() - 1)
+        : footer;
+    const auto addition = hasDetails ? AStringView(*rendered).substr(1 + page_sections::DETAILS.size())
+                                    : AStringView(*rendered);
+    const auto priorDetails = hasDetails ? note.substr(details, insertion == AStringView::NPOS
+        ? AStringView::NPOS : insertion - details) : AStringView {};
+    if (page_tools::lengthInCodepoints(priorDetails) + page_tools::lengthInCodepoints(addition) + 1 > EVIDENCE_BODY_BUDGET) {
+        return {};
+    }
+    AString body(note.substr(0, insertion).trimRight('\n'));
+    body += '\n';
+    body += addition;
+    if (insertion != AStringView::NPOS) {
+        body += note.substr(insertion);
+    }
+    const auto overviewEnd = body.find("\n## See also\n");
+    if (page_tools::lengthInCodepoints(AStringView(body).substr(0, overviewEnd)) > page_view::PAGE_VIEW_BODY_CODEPOINTS) {
+        return {};
+    }
+    return AString(body.trim());
+}
+
+Pages::WriteBodyResult publishOrganizerPage(Diary& diary,
+                                          const Pages::Page& page,
+                                          AStringView body,
+                                          AStringView inputFingerprint) {
+    const auto diaryDir = diary.directory();
+    auto state = readState(diaryDir);
+    const auto position = state.pages.find(foldSpelling(page.title));
+    if (position == state.pages.end()) {
+        return Pages::WriteBodyResult::STALE;
+    }
+    auto& record = position->second;
+    recoverPageWrite(diaryDir, page, record);
+    if (record.ownedBodyFp != bodyFingerprint(page.note)) {
+        return Pages::WriteBodyResult::STALE;
+    }
+
+    const auto fingerprint = bodyFingerprint(body);
+    const auto nextInput = inputFingerprint.empty() ? record.organizerInputFp : AString(inputFingerprint);
+    if (fingerprint != record.ownedBodyFp) {
+        record.pendingWrite = State::Page::PendingWrite { .bodyFp = fingerprint,
+                                                         .digestsFp = record.ownedDigestsFp,
+                                                         .evidenceFp = record.ownedEvidenceFp,
+                                                         .evidenceReferences = record.evidenceReferences,
+                                                         .organizerInputFp = nextInput };
+        saveState(diaryDir, state);
+    }
+    const auto result = diary.pages().writeBody(page, body, false);
+    record.pendingWrite.reset();
+    if (result != Pages::WriteBodyResult::STALE) {
+        record.organizerInputFp = nextInput;
+        record.ownedBodyFp = fingerprint;
+        record.mtime = pageMtime(diaryDir, page);
+    }
+    saveState(diaryDir, state);
+    return result;
 }
 
 }   // namespace page_lifecycle
