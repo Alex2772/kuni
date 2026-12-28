@@ -124,8 +124,15 @@ OpenAITools::Handler tools::sendTelegramMessageHandler(
                 }
             }
             auto message = ctx.args["text"].asStringOpt().valueOr("").replaceAll("\r", "");
-            const auto photoFilename = ctx.args["photo_filename"].asStringOpt().valueOr("");
-            const auto audioFilename = ctx.args["audio_filename"].asStringOpt().valueOr("");
+            const auto attachmentName = [](const AJson& value) {
+                auto name = value.asStringOpt().valueOr("");
+                return name == "null" ? AString {} : std::move(name);
+            };
+            const auto photoFilename = attachmentName(ctx.args["photo_filename"]);
+            const auto audioFilename = attachmentName(ctx.args["audio_filename"]);
+            if (!audioFilename.empty() && message == "null") {
+                message.clear();
+            }
             // intentionally not listed in arguments, just to disable in tests
             const auto allowTypos = ctx.args["allow_typos"].asBoolOpt().valueOr(true);
             const auto replyTo = [&]() -> int64_t {

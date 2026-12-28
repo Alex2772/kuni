@@ -112,6 +112,7 @@ AFuture<> Worker::handleNotification(
     AUI_ASSERT(*alive);
     try {
         bool canIgnore = true;
+        bool retriedWithoutAction = false;
         mPauseRequested = false;
 
         // Alex2772 (10 Dec 2026): a diary card lives exactly one turn. The previous turn's cards are
@@ -352,56 +353,49 @@ AFuture<> Worker::handleNotification(
                 << "Reasoning recall continuation rounds=" << replays << " limit=" << replayLimit
                 << " stop=" << (replays == replayLimit ? "round_limit" : stopReason);
         }
-        auto& botAnswer = draft.answer;
         AUI_ASSERT(AThread::current() == getThread());
-
-        if (botAnswer.choices.empty() || botAnswer.choices.at(0).message.tool_calls.empty()) {
-            // no tool calls.
-            // each LLMs turn should end with "wait" or "pause"
-            mLogger.warn(LOG_TAG) << "LLM didn't perform any action.";
-            if (!botAnswer.choices.empty()) {
-                // guiderails to make LLM tool-centric.
-                const auto& content = botAnswer.choices.at(0).message.content;
-                if (content.contains("#send_telegram_message")) {
-                    // qwen3.5 bug: misused examples
-                    mTemporaryContext << IOpenAIChat::Message {
-                        .role = IOpenAIChat::Message::Role::USER,
-                        .content =
-                            "Nice thoughts! However you should be tool-centric. Make sure you "
-                            "made tool calls. The message you provided is not visible to anyone but "
-                            "you.",
-                    };
-                    goto naxyi_preserve_ctx;
-                }
-                if (content.contains("<message") && content.contains("</message>")) {
-                    // gemma4 bug: does not perform tool calls, instead, replies with the following
-                    // content <message message_id=\"8759834210\" date=\"2026-04-16 01:56:10\"
-                    // sender=\"You (Kuni)\"> Ой, и что же ты там читаешь? Надеюсь, только самое милое!
-                    // 😼✨
-                    // </message>
-
-                    mTemporaryContext << IOpenAIChat::Message {
-                        .role = IOpenAIChat::Message::Role::USER,
-                        .content =
-                            "Nice thoughts! However you should be tool-centric. Make sure you "
-                            "made tool calls. The message you provided is not visible to anyone but "
-                            "you. Call "
-                            "#wait if you are unsure.",
-                    };
-                    goto naxyi_preserve_ctx;
-                }
-            }
-            // punish llm for not performing tool calls.
-            mTemporaryContext << IOpenAIChat::Message {
-                .role = IOpenAIChat::Message::Role::USER,
-                .content =
-                    "Nice thoughts! However you should be tool-centric. Make sure you "
-                    "made tool calls. The message you provided is not visible to anyone but you. Call "
-                    "#wait if "
-                    "you are unsure.",
-            };
-            goto naxyi_preserve_ctx;
+        if (mTemporaryContext.size() < continuationPosition) {
+            co_return;
         }
+
+        const auto hasToolCalls = [](const IOpenAIChat::Response& response) {
+            return !response.choices.empty() && !response.choices.front().message.tool_calls.empty();
+        };
+        if (!hasToolCalls(draft.answer)) {
+            if (std::exchange(retriedWithoutAction, true)) {
+                mLogger.warn(LOG_TAG) << "Tool action missing after the retry; ending notification";
+                co_return;
+            }
+            auto session = contextWithContinuation();
+            if (!draft.answer.choices.empty() && !draft.answer.choices.front().message.content.empty()) {
+                auto& message = draft.answer.choices.front().message;
+                message.role = IOpenAIChat::Message::Role::ASSISTANT;
+                session << std::move(message);
+            }
+            session << IOpenAIChat::Message {
+                .role = IOpenAIChat::Message::Role::USER,
+                .content = "<system_reminder>\n{}\n</system_reminder>"_format(
+                    AStringView(prompts().toolActionRetry).trim()),
+            };
+            if (session.isTooLarge()) {
+                mLogger.warn(LOG_TAG) << "Tool action retry skipped: context limit";
+                co_return;
+            }
+            mLogger.info(LOG_TAG) << "Retrying notification with an explicit tool action reminder";
+            // Only dispatched actions belong to the conversation and the diary.
+            draft = co_await generate(session, false);
+            if (!hasToolCalls(draft.answer)) {
+                const auto reason = draft.answer.choices.empty() ? AStringView("empty_response")
+                    : AStringView(draft.answer.choices.front().finish_reason);
+                mLogger.warn(LOG_TAG) << "Tool action retry produced no calls; ending notification finish_reason="
+                                      << reason;
+                co_return;
+            }
+            if (mTemporaryContext.size() < continuationPosition) {
+                co_return;
+            }
+        }
+        auto& botAnswer = draft.answer;
 
         if (processIgnoreChance(mLogger, mTemporaryContext, canIgnore, botAnswer.choices.at(0).message)) {
             goto naxyi_preserve_ctx;

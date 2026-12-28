@@ -23,6 +23,7 @@ struct Prompts {
     AString diaryOrganizer;
     AString reasoningRecallVerify;
     AString reasoningRecallReminder;
+    AString toolActionRetry;
     AString pageLists;
 
 #ifdef AUI_TESTS_MODULE

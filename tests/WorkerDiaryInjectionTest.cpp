@@ -403,6 +403,68 @@ TEST_F(WorkerDiaryInjectionTest, ToolSchemaStaysFixedWhenAnActionBecomesAvailabl
     EXPECT_TRUE(capturedSession(3).back().content.contains("Action executed."));
 }
 
+TEST_F(WorkerDiaryInjectionTest, RetriesTextAsAnAssistantDraftAndDispatchesTheCall) {
+    setKnobs(0, 0.8f, 20, 500);
+    int actions = 0;
+    mApp->finalAction = [&](OpenAITools::Ctx ctx) -> AFuture<AString> {
+        EXPECT_EQ(ctx.args["text"].asString(), "Draft reply.");
+        ++actions;
+        co_return "Action executed.";
+    };
+    AStringVector schemas;
+    EXPECT_CALL(*mOpenAI, chatStreaming(testing::_, testing::_)).Times(3).WillRepeatedly(
+        [&](IOpenAIChat::Params params, IOpenAIChat::Session session) {
+            schemas << AJson::toString(params.tools);
+            mCaptured << CapturedRequest { .session = std::move(session) };
+            if (mCaptured.size() == 1) {
+                return makeTextResponse("Draft reply.");
+            }
+            if (mCaptured.size() == 2) {
+                return makeToolCallResponse("final_action", R"({"text":"Draft reply."})");
+            }
+            return makeWaitToolCallResponse();
+        });
+
+    processNotification("First notification");
+
+    EXPECT_EQ(actions, 1);
+    ASSERT_EQ(mCaptured.size(), 3u);
+    EXPECT_THAT(schemas, testing::Each(schemas.front()));
+    const auto& original = capturedSession(0);
+    const auto& retry = capturedSession(1);
+    ASSERT_EQ(retry.size(), original.size() + 2);
+    EXPECT_EQ(retry.at(original.size() - 1).content, original.back().content);
+    EXPECT_EQ(retry.at(original.size()).role, IOpenAIChat::Message::Role::ASSISTANT);
+    EXPECT_EQ(retry.at(original.size()).content, "Draft reply.");
+    EXPECT_TRUE(retry.at(original.size()).tool_calls.empty());
+    EXPECT_EQ(retry.back().role, IOpenAIChat::Message::Role::USER);
+    EXPECT_TRUE(retry.back().content.contains("call the available messaging tool"));
+    const auto& following = capturedSession(2);
+    ASSERT_EQ(following.size(), original.size() + 2);
+    EXPECT_TRUE(following.at(original.size()).content.empty());
+    EXPECT_TRUE(following.back().content.contains("Action executed."));
+}
+
+TEST_F(WorkerDiaryInjectionTest, DropsThePrivateDraftAfterOneUnsuccessfulRetry) {
+    setKnobs(0, 0.8f, 20, 500);
+    EXPECT_CALL(*mOpenAI, chatStreaming(testing::_, testing::_)).Times(3).WillRepeatedly(
+        [&](IOpenAIChat::Params, IOpenAIChat::Session session) {
+            mCaptured << CapturedRequest { .session = std::move(session) };
+            return mCaptured.size() <= 2 ? makeTextResponse("Draft reply.") : makeWaitToolCallResponse();
+        });
+
+    processNotification("First notification");
+    ASSERT_EQ(mCaptured.size(), 2u);
+    processNotification("Next notification");
+    ASSERT_EQ(mCaptured.size(), 3u);
+    const auto& following = capturedSession(2);
+    EXPECT_EQ(following.size(), capturedSession(0).size() + 1);
+    EXPECT_TRUE(following.back().content.startsWith("Next notification\n"));
+    EXPECT_FALSE(std::ranges::any_of(following, [](const auto& message) {
+        return message.content.contains("Draft reply.") || message.content.contains("call the available messaging tool");
+    }));
+}
+
 TEST_F(WorkerDiaryInjectionTest, DisabledWhenMaxEntriesIsZero) {
     setKnobs(0, 0.8f, 20, 500);
     setNameKnobs(false, 300);   // off by default no more: the OFF behaviour is asserted explicitly

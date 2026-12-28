@@ -1076,6 +1076,12 @@ candidate's span_ids. If there is no useful excerpt, return {"lookup":false,"pag
 Introduces a private diary recollection in a system reminder before the selected page.
 ---
 A memory from your own diary just came to mind. This is your private recollection. The people in the chat cannot see it. Use it as background for the conversation.)");
+        reg(prompts.toolActionRetry, "tool_action_retry", R"(---
+Shown once when a conversation turn returned without a tool call.
+---
+No action has been taken for your last response. Any text you drafted is private and was never sent.
+If you intend to reply, call the available messaging tool through the API and put the reply in its arguments.
+If another action is appropriate, call its tool. If you have nothing to do, call wait. Return an actual tool call.)");
         reg(prompts.pageLists, "page_lists_append", R"(---
 The tail of the diary-save prompt when the nightly page pass left a list for the character: pages that have grown
 and names that may deserve a page. She decides in this very dump response, by writing Page: pieces. The ${GROWN}

@@ -4,6 +4,7 @@
 
 #include "tools/send_telegram_message.h"
 #include "../common.h"
+#include "AUI/IO/AFileOutputStream.h"
 #include "AUI/Thread/AAsyncHolder.h"
 #include "AUI/Thread/AEventLoop.h"
 #include "util/await_synchronously.h"
@@ -136,6 +137,82 @@ TEST(SendTelegramMessageTest, SuccessSimpleText) {
 
     EXPECT_TRUE(result.contains("sent successfully")) << "result = " << result;
     EXPECT_TRUE(result.contains("Test Chat")) << "result = " << result;
+}
+
+TEST(SendTelegramMessageTest, TreatsStringNullAttachmentsAsMissingAndPreservesLiteralText) {
+    auto telegram = _new<TelegramMock>();
+    auto openAI = _new<OpenAIMock>();
+    auto chat = makeChat("Test Chat");
+    constexpr int64_t REPLY_ID = 391769777921;
+    int sends = 0;
+    EXPECT_CALL(*telegram, sendQuery(testing::_)).WillRepeatedly(
+        [&](td::td_api::object_ptr<td::td_api::Function> query) -> AFuture<ITelegramClient::Object> {
+            if (query->get_id() == td::td_api::sendMessage::ID) {
+                ++sends;
+                const auto& sent = static_cast<const td::td_api::sendMessage&>(*query);
+                EXPECT_EQ(sent.chat_id_, chat->id_);
+                EXPECT_EQ(sent.reply_to_->get_id(), td::td_api::inputMessageReplyToMessage::ID);
+                EXPECT_EQ(static_cast<const td::td_api::inputMessageReplyToMessage&>(*sent.reply_to_).message_id_, REPLY_ID);
+                EXPECT_EQ(sent.input_message_content_->get_id(), td::td_api::inputMessageText::ID);
+                EXPECT_EQ(static_cast<const td::td_api::inputMessageText&>(*sent.input_message_content_).text_->text_,
+                          "null");
+            }
+            co_return co_await dispatchSendQuery(std::move(query));
+        });
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).WillRepeatedly([] {
+        return AFuture<std::valarray<double>>::fromValue(std::valarray<double> { -0.2 });
+    });
+
+    auto messages = makeMessages();
+    messages->push_back(makeMessage(REPLY_ID, 99999, "Question"));
+    auto tool = tools::sendTelegramMessage(telegram, openAI, chat, std::move(messages));
+    OpenAITools tools {};
+    const auto result = util::await_synchronously(tool.handler({
+        .tools = tools,
+        .args = AJson::Object { { "text", "null" }, { "photo_filename", "null" }, { "audio_filename", "null" },
+                                { "reply_to_message_id", REPLY_ID }, { "allow_typos", false } },
+        .temporaryContext = emptySession(),
+        .allToolCalls = noToolCalls(),
+    }));
+    EXPECT_EQ(sends, 1);
+    EXPECT_TRUE(result.contains("sent successfully")) << result;
+}
+
+TEST(SendTelegramMessageTest, SendsVoiceNoteWithStringNullTextAndPhoto) {
+    auto telegram = _new<TelegramMock>();
+    auto openAI = _new<OpenAIMock>();
+    auto chat = makeChat("Test Chat");
+    const AString filename = "nullable-voice-{}.ogg"_format(std::chrono::steady_clock::now().time_since_epoch().count());
+    const APath dir("data/voice_messages");
+    dir.makeDirs();
+    const auto voice = dir / filename;
+    AFileOutputStream(voice) << AString("TDLib mock fixture");
+    AUI_DEFER { voice.removeFile(); };
+
+    int sends = 0;
+    EXPECT_CALL(*telegram, sendQuery(testing::_)).WillRepeatedly(
+        [&](td::td_api::object_ptr<td::td_api::Function> query) -> AFuture<ITelegramClient::Object> {
+            if (query->get_id() == td::td_api::sendMessage::ID) {
+                ++sends;
+                const auto& sent = static_cast<const td::td_api::sendMessage&>(*query);
+                EXPECT_EQ(sent.chat_id_, chat->id_);
+                EXPECT_EQ(sent.input_message_content_->get_id(), td::td_api::inputMessageVoiceNote::ID);
+            }
+            co_return co_await dispatchSendQuery(std::move(query));
+        });
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+
+    auto tool = tools::sendTelegramMessage(telegram, openAI, chat, makeMessages());
+    OpenAITools tools {};
+    const auto result = util::await_synchronously(tool.handler({
+        .tools = tools,
+        .args = AJson::Object { { "text", "null" }, { "photo_filename", "null" }, { "audio_filename", filename },
+                                { "reply_to_message_id", nullptr } },
+        .temporaryContext = emptySession(),
+        .allToolCalls = noToolCalls(),
+    }));
+    EXPECT_EQ(sends, 1);
+    EXPECT_TRUE(result.contains("sent successfully")) << result;
 }
 
 // ===========================================================================
