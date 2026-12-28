@@ -21,6 +21,7 @@ struct Prompts {
     AString entityExtract;
     AString pageEvidence;
     AString diaryOrganizer;
+    AString diaryPageStructure;
     AString reasoningRecallVerify;
     AString reasoningRecallReminder;
     AString toolActionRetry;

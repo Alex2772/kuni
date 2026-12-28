@@ -69,6 +69,9 @@ Result apply(Diary& diary, Pages::Page draft, const ASet<AString>& revisionsRead
     if (draft.note.trim().empty()) {
         return reject("empty-body");
     }
+    if (Pages::stripWriteHeaders(draft.note) != draft.note) {
+        return reject("embedded-page-write-header");
+    }
 
     const auto all = diary.pages().list();
     const auto fileName = Diary::sanitizeFileName(draft.title);
@@ -103,6 +106,9 @@ Result apply(Diary& diary, Pages::Page draft, const ASet<AString>& revisionsRead
         }
         auto dropped = page_tools::dropCollidingAliases(draft, all);
         draft.note = page_tools::linkifyPageOwnNote(draft.note, all, draft, config().linkifyPageAliases);
+        if (Pages::bodySize(draft.note) > Pages::MAX_BODY_CODEPOINTS) {
+            return reject("page-body-too-large");
+        }
         diary.pages().create(draft);
         return { .page = std::move(draft), .mode = "create",
                  .droppedAliases = dropped.empty() ? AOptional<AStringVector>() : std::move(dropped),
@@ -142,6 +148,9 @@ Result apply(Diary& diary, Pages::Page draft, const ASet<AString>& revisionsRead
     const auto wrote = diary.pages().writeBody(*existing, body, append);
     if (wrote == Pages::WriteBodyResult::STALE) {
         return reject("revision-mismatch");
+    }
+    if (wrote == Pages::WriteBodyResult::TOO_LARGE) {
+        return reject("page-body-too-large");
     }
     const bool changed = wrote == Pages::WriteBodyResult::WRITTEN;
     if (!changed) {

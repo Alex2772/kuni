@@ -210,6 +210,14 @@ The maintenance journal records `organizer.tool`, `organizer.proposal`, and `org
 `misc.diary_page_organizer` selects the organizer for the page stage of sleep. A pass with no eligible pages
 ends without a model call.
 
+Page writes have a 5,000-character body limit. A dump that would exceed it stays in the page draft queue.
+The night organizer prioritizes one large page, reads its block catalog with `diary_read` and `next_blocks`,
+and assigns the blocks to thematic pages with `move_blocks` and `finish_structure`. Each child has a backlink,
+and the original keeps short links
+under the relevant year, period, or topic. Several phases can share one topic index. The kernel checks the
+original revision and every output size before publishing the details and finally updating the overview.
+`pages-organize --title <title> --focus <text>` can replay a specific structure problem on a vault copy.
+
 Every night the entity pass reads the entries it has not seen yet (one diary-endpoint request per entry) and the
 model lists the named entities worth a page; code compares them with the existing pages by folded spelling —
 case- and whitespace-folded, never merged by similarity or containment («Пётр Смирнов» and «Пётр» stay two names):

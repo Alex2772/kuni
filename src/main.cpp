@@ -841,6 +841,7 @@ static int pagesOrganizeCmd(AStringVector args) {
     bool apply = false;
     AStringVector titles;
     AStringVector entries;
+    AString focus;
     for (std::size_t i = 0; i < args.size(); ++i) {
         if (args[i] == "--apply") {
             apply = true;
@@ -848,8 +849,10 @@ static int pagesOrganizeCmd(AStringVector args) {
             titles << args[++i];
         } else if (args[i] == "--entry" && i + 1 < args.size()) {
             entries << args[++i];
+        } else if (args[i] == "--focus" && i + 1 < args.size()) {
+            focus = args[++i];
         } else {
-            std::cerr << "usage: kuni pages-organize [--apply] [--title <title>]... [--entry <note>]...\n";
+            std::cerr << "usage: kuni pages-organize [--apply] [--title <title>]... [--entry <note>]... [--focus <text>]\n";
             return 2;
         }
     }
@@ -860,6 +863,7 @@ static int pagesOrganizeCmd(AStringVector args) {
         Diary diary(Diary::Init { .diaryDir = "data/diary", .openAI = _<IOpenAIChat>(openAI) });
         auto future = diary_organizer::run(diary, diary_organizer::Options {
           .openAI = openAI, .session = session, .apply = apply, .titles = std::move(titles), .entries = std::move(entries),
+          .focus = std::move(focus),
         });
         while (!future.hasResult()) {
             gEventLoop.iteration();

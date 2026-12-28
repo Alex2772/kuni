@@ -45,6 +45,11 @@
 class Pages {
 public:
     struct Page;
+    static constexpr std::size_t MAX_BODY_CODEPOINTS = 5'000;
+
+    [[nodiscard]] static std::size_t bodySize(AStringView body);
+    /** Removes embedded dump envelopes, leaving the following Markdown intact. */
+    [[nodiscard]] static AString stripWriteHeaders(AStringView text, bool keepFirst = false);
 
     struct Init {
         /**
@@ -156,7 +161,7 @@ public:
     /** Creates a draft at its canonical filename without overwriting an existing file. */
     void create(const Page& page) const;
 
-    enum class WriteBodyResult { WRITTEN, UNCHANGED, STALE };
+    enum class WriteBodyResult { WRITTEN, UNCHANGED, STALE, TOO_LARGE };
 
     /** Changes only the body of the file whose revision was validated. */
     [[nodiscard]] WriteBodyResult writeBody(const Page& current, AStringView body, bool append) const;

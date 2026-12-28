@@ -574,8 +574,10 @@ AString systemPromptFor(int level, const AVector<Pages::Page>& pages, AStringVie
     const auto& base = level <= 1 ? prompts().pyramidBuild : prompts().pyramidBuildHigher;
     AString result = base;
     if (const auto block = pagesBlock(pages, sourcesText); !block.empty()) {
-        constexpr std::string_view ANCHOR = "\n\nФормат ответа:";
-        const auto anchorPos = base.bytes().find(ANCHOR);
+        auto anchorPos = base.bytes().find("\n\nOutput format:");
+        if (anchorPos == std::string_view::npos) {
+            anchorPos = base.bytes().find("\n\nФормат ответа:");
+        }
         if (anchorPos != std::string_view::npos) {
             result = base.substr(0, anchorPos);
             result += "\n\n";
@@ -589,8 +591,7 @@ AString systemPromptFor(int level, const AVector<Pages::Page>& pages, AStringVie
         // above asks for 5-10 bullets, which one entry cannot give, and the parser keeps a note only with at
         // least two
         result +=
-          "\n\nОсобый случай: источник всего один. Это дайджест одной записи — заголовок по её теме и 2–4 "
-          "коротких пункта с конкретными фактами из неё.";
+          "\n\nFor a single source, use a heading for its topic and 2–4 short bullets covering its concrete facts.";
     }
     return result;
 }

@@ -216,11 +216,55 @@ void Pages::save(const Page& page) const {
 }
 
 void Pages::create(const Page& page) const {
+    if (bodySize(page.note) > MAX_BODY_CODEPOINTS) {
+        throw AException("Page body exceeds {} characters"_format(MAX_BODY_CODEPOINTS));
+    }
     directory().makeDirs();
     util::publishFile(directory() / (Diary::sanitizeFileName(page.title) + ".md"), serialize(page), false);
     if (mOnSaved) {
         mOnSaved();
     }
+}
+
+std::size_t Pages::bodySize(AStringView body) {
+    return std::ranges::count_if(body.bytes(), [](unsigned char ch) { return (ch & 0xC0) != 0x80; });
+}
+
+AString Pages::stripWriteHeaders(AStringView text, bool keepFirst) {
+    const auto lines = text.split('\n');
+    AStringVector kept;
+    char fence = '\0';
+    bool stripped = false;
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        const auto line = lines[i].trim();
+        if (line.startsWith("```") || line.startsWith("~~~")) {
+            if (!fence) {
+                fence = line.front();
+            } else if (fence == line.front()) {
+                fence = '\0';
+            }
+        }
+        if (!fence && (!keepFirst || i != 0) && i + 1 < lines.size()) {
+            const auto page = pageHeader(line);
+            const auto mode = pageHeader(lines[i + 1]);
+            const auto operation = mode && mode->first == "mode" ? AString(mode->second).lowercase() : AString {};
+            if (page && page->first == "page" && !page->second.empty() &&
+                (operation == "append" || operation == "full-overwrite" || operation == "create")) {
+                stripped = true;
+                ++i;
+                while (i + 1 < lines.size()) {
+                    const auto field = pageHeader(lines[i + 1]);
+                    if (!field || (field->first != "id" && field->first != "revision" && field->first != "aliases")) {
+                        break;
+                    }
+                    ++i;
+                }
+                continue;
+            }
+        }
+        kept << AString(lines[i]);
+    }
+    return stripped ? kept.join("\n") : AString(text);
 }
 
 Pages::WriteBodyResult Pages::writeBody(const Page& current, AStringView body, bool append) const {
@@ -242,11 +286,17 @@ Pages::WriteBodyResult Pages::writeBody(const Page& current, AStringView body, b
         if (paragraphs.contains("\n\n" + addition + "\n\n")) {
             return WriteBodyResult::UNCHANGED;
         }
+        if (bodySize(current.note.trim()) + 2 + bodySize(addition) > MAX_BODY_CODEPOINTS) {
+            return WriteBodyResult::TOO_LARGE;
+        }
         result = raw;
         result += AStringView(raw).ends_with("\n\n") ? "" : raw.endsWith('\n') ? "\n" : "\n\n";
     } else {
         if (current.note.trim() == addition) {
             return WriteBodyResult::UNCHANGED;
+        }
+        if (bodySize(addition) > MAX_BODY_CODEPOINTS) {
+            return WriteBodyResult::TOO_LARGE;
         }
         auto rawBody = AStringView(raw).bytes();
         if (auto fm = util::findFrontmatter(rawBody)) {

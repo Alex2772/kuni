@@ -1162,6 +1162,10 @@ AFuture<PassResult> runPass(PassOptions options, Diary& diary) {
         auto body = page_view::build(subject, pages, sources);
 
         Pages::Page page { .title = title, .aliases = std::move(aliases), .note = normalizedNote(body) };
+        if (Pages::bodySize(page.note) > Pages::MAX_BODY_CODEPOINTS) {
+            maintenance_log::log(session, "page.write_rejected", { .reason = "page-body-too-large", .title = title });
+            continue;
+        }
         // the harness writes a page only at creation, and only where no page stands: the title was resolved as
         // unmatched above, so a hand-edited page file stays byte-identical
         diary.pages().save(page);
@@ -1479,9 +1483,10 @@ AFuture<RefreshResult> refreshPages(RefreshOptions options, Diary& diary) {
                                                              .evidenceReferences = references };
             saveState(options.diaryDir, state);
             const auto written = diary.pages().writeBody(onDisk, body, false);
-            if (written == Pages::WriteBodyResult::STALE) {
+            if (written == Pages::WriteBodyResult::STALE || written == Pages::WriteBodyResult::TOO_LARGE) {
                 record.pendingWrite.reset();
-                maintenance_log::log(session, "page.rebuild", { .reason = AString("stale-revision"), .title = page.title });
+                maintenance_log::log(session, "page.rebuild", { .reason = written == Pages::WriteBodyResult::STALE
+                    ? AString("stale-revision") : AString("page-body-too-large"), .title = page.title });
                 continue;
             }
             record.pendingWrite.reset();
@@ -1545,7 +1550,8 @@ AOptional<AString> appendOrganizerEvidence(const APath& diaryDir,
         body += note.substr(insertion);
     }
     const auto overviewEnd = body.find("\n## See also\n");
-    if (page_tools::lengthInCodepoints(AStringView(body).substr(0, overviewEnd)) > page_view::PAGE_VIEW_BODY_CODEPOINTS) {
+    if (Pages::bodySize(body) > Pages::MAX_BODY_CODEPOINTS ||
+        page_tools::lengthInCodepoints(AStringView(body).substr(0, overviewEnd)) > page_view::PAGE_VIEW_BODY_CODEPOINTS) {
         return {};
     }
     return AString(body.trim());
@@ -1579,7 +1585,7 @@ Pages::WriteBodyResult publishOrganizerPage(Diary& diary,
     }
     const auto result = diary.pages().writeBody(page, body, false);
     record.pendingWrite.reset();
-    if (result != Pages::WriteBodyResult::STALE) {
+    if (result == Pages::WriteBodyResult::WRITTEN || result == Pages::WriteBodyResult::UNCHANGED) {
         record.organizerInputFp = nextInput;
         record.ownedBodyFp = fingerprint;
         record.mtime = pageMtime(diaryDir, page);

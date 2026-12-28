@@ -204,6 +204,7 @@ AFuture<Outcome> consolidateDiary(Diary& diary, _<IOpenAIChat> openAI, maintenan
                     .session = session,
                     .apply = true,
                 });
+                outcome.memory.createdPages << pageFileStems(organized.createdTitles);
                 outcome.memory.rebuiltPages = pageFileStems(organized.updatedTitles);
             } else {
                 const auto refresh = co_await page_lifecycle::refreshPages(

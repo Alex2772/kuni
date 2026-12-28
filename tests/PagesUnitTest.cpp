@@ -5,6 +5,7 @@
 
 #include "Pages.h"
 #include "Diary.h"
+#include "PageStructure.h"
 #include "OpenAIMock.h"
 #include "common.h"
 #include "config.h"
@@ -38,6 +39,72 @@ APath makePagesDiaryDir(AStringView name) {
 // =====================================================================
 // Pages::fromPiece – the Page: piece of the dump response
 // =====================================================================
+
+TEST(PagesUnit, NestedEnvelopeIsDeferredInsteadOfWrittenToWrongPage) {
+    Diary diary(Diary::Init { .diaryDir = makePagesDiaryDir("pages_nested_envelope") });
+    diary.pages().create({ .title = "Alex", .note = "Existing overview." });
+    const AString piece = "Page: Alex\nMode: append\n\nAlex took part.\n\n"
+                          "Page: Ira\nMode: append\nID: 73\n\nIra's details belong elsewhere.";
+    auto result = util::await_synchronously(util::saveDiaryDump(diary, piece, {}));
+    ASSERT_EQ(result.rejectedPages.size(), 1);
+    EXPECT_EQ(result.rejectedPages.first().reason, "embedded-page-write-header");
+    EXPECT_EQ(diary.pages().list().first().note, "Existing overview.");
+    EXPECT_TRUE(diary.list().empty());
+    const AString example = "```\nPage: Example\nMode: append\nID: 73\n```";
+    EXPECT_EQ(Pages::stripWriteHeaders(example), example);
+}
+
+TEST(PagesUnit, WriteBudgetCountsUnicodeAndKeepsTheOriginalOnRejection) {
+    Diary diary(Diary::Init { .diaryDir = makePagesDiaryDir("pages_write_budget") });
+    AString body;
+    for (std::size_t i = 0; i < Pages::MAX_BODY_CODEPOINTS - 3; ++i) {
+        body += "я";
+    }
+    diary.pages().create({ .title = "Card", .note = body });
+    auto page = diary.pages().list().first();
+    ASSERT_EQ(diary.pages().writeBody(page, "б", true), Pages::WriteBodyResult::WRITTEN);
+    page = diary.pages().list().first();
+    EXPECT_EQ(Pages::bodySize(page.note), Pages::MAX_BODY_CODEPOINTS);
+    EXPECT_EQ(diary.pages().writeBody(page, "в", true), Pages::WriteBodyResult::TOO_LARGE);
+    EXPECT_EQ(diary.pages().list().first().revision, page.revision);
+}
+
+TEST(PagesUnit, OrganizingPagesRetainsSourceBlocksAndLinksPhasesThroughOneTopic) {
+    const Pages::Page source { .title = "Ira", .note = "Ira studies optics.\n\n"
+        "Page: Alex\nMode: append\nID: 42\n\nFirst event [[Original A]].\n\nSecond event [[Original B]].", .fileName = "Ira" };
+    const auto parts = page_structure::blocks(source.note);
+    ASSERT_EQ(parts.size(), 3);
+    const AVector<page_structure::Move> moves {
+        { .title = "Discussion - beginning", .topic = "December discussion", .period = "2026",
+          .summary = "How the disagreement started.", .blocks = { 1 } },
+        { .title = "Discussion - resolution", .topic = "December discussion", .period = "2026",
+          .summary = "How they reached agreement.", .blocks = { 2 } },
+    };
+    const auto result = page_structure::prepare(source, parts, moves, {});
+    ASSERT_TRUE(std::holds_alternative<page_structure::Plan>(result));
+    const auto& plan = std::get<page_structure::Plan>(result);
+    EXPECT_TRUE(plan.overview.contains("Ira studies optics."));
+    EXPECT_TRUE(plan.overview.contains("## 2026\n- [[December discussion]]"));
+    EXPECT_FALSE(plan.overview.contains("Page: Alex"));
+    EXPECT_FALSE(plan.overview.contains("First event"));
+    ASSERT_EQ(plan.details.size(), 3);
+    EXPECT_TRUE(plan.details[0].note.contains(parts[1]));
+    EXPECT_TRUE(plan.details[0].note.contains("[[Ira]]"));
+    EXPECT_TRUE(plan.details[1].note.contains("[[Discussion - beginning]]"));
+    EXPECT_TRUE(plan.details[1].note.contains("[[Discussion - resolution]]"));
+    EXPECT_TRUE(plan.details[2].note.contains(parts[2]));
+
+    auto phases = moves;
+    for (auto& phase : phases) {
+        phase.topic = source.title;
+    }
+    const auto reusedIndex = page_structure::prepare(source, parts, phases, {});
+    ASSERT_TRUE(std::holds_alternative<page_structure::Plan>(reusedIndex));
+    const auto& split = std::get<page_structure::Plan>(reusedIndex);
+    EXPECT_EQ(split.details.size(), 2);
+    EXPECT_TRUE(split.overview.contains("[[Discussion - beginning]]"));
+    EXPECT_TRUE(split.overview.contains("[[Discussion - resolution]]"));
+}
 
 TEST(PagesUnit, PagePieceParsed) {
     auto page = Pages::fromPiece(

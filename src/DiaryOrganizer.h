@@ -13,6 +13,7 @@ struct Options {
     bool apply = false;
     AStringVector titles;
     AStringVector entries;
+    AString focus;
 };
 
 struct Result {
@@ -23,6 +24,7 @@ struct Result {
     int accepted = 0;
     int rejected = 0;
     int citationsWritten = 0;
+    AStringVector createdTitles;
     AStringVector updatedTitles;
 };
 

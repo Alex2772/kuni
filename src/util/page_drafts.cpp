@@ -97,6 +97,9 @@ AOptional<Pages::Page> targetFromRead(const AVector<Pages::Page>& pages, const D
 }
 
 page_edits::Result write(Diary& diary, const Draft& draft) {
+    if (Pages::stripWriteHeaders(draft.text, true) != draft.text) {
+        return { .reason = "embedded-page-write-header" };
+    }
     auto page = Pages::fromPiece(page_tools::normalizeLinks(diary, draft.text));
     if (!page) {
         return { .reason = "invalid-page" };

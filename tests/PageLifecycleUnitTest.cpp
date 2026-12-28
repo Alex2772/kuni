@@ -12,6 +12,7 @@
 //
 
 #include <PageLifecycle.h>
+#include <DiaryOrganizer.h>
 #include <SleepConsolidation.h>
 #include <config.h>
 #include <prompts.h>
@@ -786,6 +787,62 @@ TEST(PageLifecycleUnit, OrganizerReusesToolMessagesAndPublishesOnlyReadCitations
     EXPECT_EQ(f.diary.pages().list().first().id().valueOr(0), 73);
     EXPECT_EQ(AByteBuffer::fromStream(AFileInputStream(sourcePath)), original);
     EXPECT_EQ(eventsOf(guard.file, "organizer.tool").size(), 7);
+}
+
+TEST(PageLifecycleUnit, OrganizerMovesAnOversizedPageWithNativeTools) {
+    MaintenanceJournalGuard guard("page_structure_tools.jsonl");
+    Fixture f("page_structure_tools_diary");
+    const AString early = "First event [[Original A]]. " + AString(std::string(2'800, 'a'));
+    const AString late = "Second event [[Original B]]. " + AString(std::string(2'800, 'b'));
+    f.diary.pages().save({ .title = "Ira", .properties = { { .key = "id", .value = "73" } },
+                          .note = "Ira studies optics.\n\n" + early + "\n\n" + late });
+    const auto revision = f.diary.pages().list().first().revision;
+    const auto call = [](AString id, AString name, AJson::Object args) {
+        return IOpenAIChat::Message::ToolCall {
+            .id = std::move(id),
+            .type = "function",
+            .function = { .name = std::move(name), .arguments = AJson::toString(AJson(std::move(args))) },
+        };
+    };
+    const auto answer = [](AVector<IOpenAIChat::Message::ToolCall> calls) {
+        auto streaming = makeStreamingResponse({});
+        auto response = *streaming->response;
+        auto& choice = response.choices.first();
+        choice.message.tool_calls = std::move(calls);
+        choice.finish_reason = "tool_calls";
+        streaming->response.raw = std::move(response);
+        return streaming;
+    };
+    {
+        testing::InSequence order;
+        EXPECT_CALL(*f.openAI, chatStreaming).WillOnce([&](IOpenAIChat::Params, IOpenAIChat::Session messages) {
+            EXPECT_TRUE(messages.last().content.contains("pages/Ira"));
+            return answer({ call("read", "diary_read", { { "note", "pages/Ira" } }) });
+        });
+        EXPECT_CALL(*f.openAI, chatStreaming).WillOnce([&](IOpenAIChat::Params, IOpenAIChat::Session messages) {
+            EXPECT_TRUE(messages.last().content.contains("Blocks 1-3 of 3."));
+            const auto propose = [&](AString title, AString blocks) {
+                const auto id = "move-" + blocks;
+                return call(id, "move_blocks", { { "page", "pages/Ira" }, { "revision", revision },
+                    { "title", std::move(title) }, { "topic", "Discussion in December" },
+                    { "blocks", std::move(blocks) }, { "period", "2026" }, { "summary", "A phase of the discussion." } });
+            };
+            return answer({ propose("Discussion - beginning", "2"), propose("Discussion - resolution", "3"),
+                            call("finish", "finish_structure", { { "page", "pages/Ira" }, { "revision", revision } }) });
+        });
+    }
+    const auto result = util::await_synchronously(diary_organizer::run(f.diary,
+        { .openAI = f.openAI, .session = { .id = "structure-test" }, .apply = true }));
+    EXPECT_EQ(result.updatedTitles, AStringVector({ "Ira" }));
+    EXPECT_EQ(result.createdTitles.size(), 3);
+    const auto current = f.diary.pages().byId(73);
+    ASSERT_TRUE(current.hasValue());
+    EXPECT_TRUE(current->note.contains("## 2026\n- [[Discussion in December]]"));
+    EXPECT_TRUE(current->note.contains("Ira studies optics."));
+    EXPECT_FALSE(current->note.contains(early));
+    EXPECT_TRUE(f.pageFileText("Discussion - beginning").contains(early));
+    EXPECT_TRUE(f.pageFileText("Discussion - resolution").contains(late));
+    EXPECT_TRUE(f.pageFileText("Discussion in December").contains("[[Discussion - resolution]]"));
 }
 
 // ---------------------------------------------------------------- the list and its windows
