@@ -152,7 +152,10 @@ TEST(SleepToolTest, TakesAccountOfflineAndSleepsTheDrawnNight) {
     sleeperGate.complete();
     pumpUntil(loop, [&] { return handler.hasResult(); });
     const auto message = *handler;
-    EXPECT_TRUE(message.contains("You have been sleeping for {} minutes."_format(drawn.count()))) << message;
+    const auto hours = std::chrono::duration_cast<std::chrono::hours>(drawn).count();
+    const auto minutes = (drawn % 1h).count();
+    EXPECT_TRUE(message.startsWith("You slept for {} hours and {} minute{}."_format(hours, minutes, minutes == 1 ? "" : "s")))
+        << message;
 
     const auto events = journalOf(guard);
     ASSERT_EQ(events.size(), 3u);   // sleep.begin + sleep.end + session.end
@@ -220,8 +223,11 @@ TEST(SleepToolTest, SkipSyntheticSleepSleepsZeroAndWaitsForConsolidator) {
     EXPECT_EQ(events[2]["slept_minutes"].asLongInt(), events[2]["extended_minutes"].asLongInt());
     EXPECT_EQ(events[3]["event"].asString(), "session.end");
     EXPECT_EQ(events[3]["outcome"].asString(), "done");
-    const auto sleptLine = "You have been sleeping for {} minutes."_format(events[2]["slept_minutes"].asLongInt());
-    EXPECT_TRUE(message.contains(sleptLine)) << message;
+    const auto sleptMinutes = events[2]["slept_minutes"].asLongInt();
+    const auto hours = sleptMinutes / 60;
+    const auto minutes = sleptMinutes % 60;
+    EXPECT_TRUE(message.startsWith("You slept for {} hour{} and {} minute{}."_format(
+        hours, hours == 1 ? "" : "s", minutes, minutes == 1 ? "" : "s"))) << message;
 }
 
 // Without the flag (default off and explicit false): the sleeper is asked for a drawn night in 120..360 minutes.

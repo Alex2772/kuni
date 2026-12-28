@@ -34,8 +34,12 @@ AStringVector pageFileStems(const AStringVector& titles) {
     return files;
 }
 
-AString renderMemoryIndex(const Outcome& outcome) {
+AString renderWakeMemory(const Outcome& outcome, std::chrono::minutes slept) {
     constexpr std::size_t MAX_REFERENCES = 8;
+    const auto hours = std::chrono::duration_cast<std::chrono::hours>(slept).count();
+    const auto minutes = (slept % std::chrono::hours(1)).count();
+    auto text = "You slept for {} hour{} and {} minute{}.\n"_format(
+        hours, hours == 1 ? "" : "s", minutes, minutes == 1 ? "" : "s");
     const auto& memory = outcome.memory;
     AStringVector digestCounts;
     std::size_t totalDigests = 0;
@@ -43,14 +47,13 @@ AString renderMemoryIndex(const Outcome& outcome) {
         digestCounts << "L{}={}"_format(level, files.size());
         totalDigests += files.size();
     }
-    auto text = "Private index of diary notes touched during your sleep (consolidation: {}).\n"
-                "Pages created: {}. Pages rebuilt: {}. Digests written: {}."_format(
-                    outcome.journalOutcome, memory.createdPages.size(), memory.rebuiltPages.size(), totalDigests);
+    auto summary = "Diary changes (consolidation: {}). Pages created: {}. Pages rebuilt: {}. Digests written: {}."_format(
+        outcome.journalOutcome, memory.createdPages.size(), memory.rebuiltPages.size(), totalDigests);
     if (!digestCounts.empty()) {
-        text += " Digest levels: {}."_format(digestCounts.join(", "));
+        summary += " Digest levels: {}."_format(digestCounts.join(", "));
     }
     if (memory.empty()) {
-        return text;
+        return text + "No dream notes were recorded.\n\n" + summary;
     }
 
     struct Group {
@@ -66,7 +69,7 @@ AString renderMemoryIndex(const Outcome& outcome) {
         groups << Group { .label = "L{} digest"_format(it->first), .folder = "digests/", .files = std::cref(it->second) };
     }
 
-    text += "\nYou can open any example with #diary_read, passing its path in the note argument.";
+    text += "You had these dreams:";
     ASet<AString> shown;
     for (std::size_t i = 0; shown.size() < MAX_REFERENCES; ++i) {
         bool haveMore = false;
@@ -88,6 +91,8 @@ AString renderMemoryIndex(const Outcome& outcome) {
             break;
         }
     }
+    text += "\n\nYou can revisit any dream with #diary_read by passing its path in the note argument.\n";
+    text += summary;
     return text;
 }
 
@@ -147,12 +152,12 @@ AFuture<AString> sleep(SleepParams params, Consolidator consolidator) {
                                                .count() });
     ALogger::info(LOG_TAG) << "Woke up after {} minutes (extended by {}); consolidation: {}"_format(
       slept.count(), extendedMinutes.count(), outcome.journalOutcome);
-    const auto memory = renderMemoryIndex(outcome);
+    const auto memory = renderWakeMemory(outcome, slept);
     if (params.onWake) {
         params.onWake(outcome.memory.empty() ? AStringView {} : AStringView(memory));
     }
-    co_return "Success.\n\nYou have been sleeping for {} minutes. Current time: {} UTC\n\n{}\n{}"_format(
-      slept.count(), std::chrono::system_clock::now(), memory, context_dedup::DIARY_VIEWS_REFRESHED);
+    co_return "{}\n\nCurrent time: {} UTC\n{}"_format(
+        memory, std::chrono::system_clock::now(), context_dedup::DIARY_VIEWS_REFRESHED);
 }
 
 AFuture<Outcome> consolidateDiary(Diary& diary, _<IOpenAIChat> openAI, maintenance_log::Session session) {

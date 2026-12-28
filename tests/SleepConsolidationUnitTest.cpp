@@ -158,7 +158,7 @@ TEST(SleepConsolidationTest, FastConsolidatorSleepsFullPlannedTime) {
     pumpUntil(night.loop, [&] { return handler.hasResult(); });
     const auto message = *handler;
 
-    EXPECT_TRUE(message.contains("You have been sleeping for 120 minutes.")) << message;
+    EXPECT_TRUE(message.startsWith("You slept for 2 hours and 0 minutes.\nNo dream notes were recorded.")) << message;
     EXPECT_TRUE(message.contains("Current time:")) << message;
 
     const auto events = journalOf(night.guard);
@@ -191,6 +191,7 @@ TEST(SleepConsolidationTest, WakeIndexCapsAndDeduplicatesFileReferences) {
     const auto wake = *handler;
     const auto lines = wake.split('\n');
 
+    EXPECT_TRUE(wake.startsWith("You slept for 2 hours and 0 minutes.\nYou had these dreams:\n- ")) << wake;
     EXPECT_EQ(std::ranges::count_if(lines, [](AStringView line) { return line.startsWith("- "); }), 8);
     EXPECT_EQ(std::ranges::count_if(lines, [](AStringView line) { return line.contains("\"pages/One page\""); }), 1);
     EXPECT_TRUE(wake.contains("Digest levels: L1=3, L2=3, L3=3, L4=3."));
@@ -225,8 +226,10 @@ TEST(SleepConsolidationTest, StillRunningConsolidatorExtendsTheSleep) {
     EXPECT_EQ(events[2]["event"].asString(), "sleep.end");
     EXPECT_EQ(events[2]["sleep_minutes"].asLongInt(), 120);
     EXPECT_EQ(events[2]["extended_minutes"].asLongInt() + 120, events[2]["slept_minutes"].asLongInt());
-    const auto sleptLine = "You have been sleeping for {} minutes."_format(events[2]["slept_minutes"].asLongInt());
-    EXPECT_TRUE(message.contains(sleptLine)) << message;
+    const auto sleptMinutes = events[2]["slept_minutes"].asLongInt();
+    const auto remainder = sleptMinutes % 60;
+    EXPECT_TRUE(message.startsWith("You slept for {} hours and {} minute{}."_format(
+        sleptMinutes / 60, remainder, remainder == 1 ? "" : "s"))) << message;
     EXPECT_EQ(events[3]["outcome"].asString(), "done");
 }
 
@@ -247,7 +250,7 @@ TEST(SleepConsolidationTest, ThrowingConsolidatorFailsAndKuniStillWakes) {
     pumpUntil(night.loop, [&] { return handler.hasResult(); });
 
     const auto message = *handler;
-    EXPECT_TRUE(message.contains("You have been sleeping for 200 minutes.")) << message;
+    EXPECT_TRUE(message.startsWith("You slept for 3 hours and 20 minutes.")) << message;
 
     const auto events = journalOf(night.guard);
     const auto* sessionEnd = findEvent(events, "session.end");
@@ -267,7 +270,7 @@ TEST(SleepConsolidationTest, ConsolidatorOutcomeIsJournaled) {
     pumpUntil(night.loop, [&] { return handler.hasResult(); });
 
     const auto message = *handler;
-    EXPECT_TRUE(message.contains("You have been sleeping for 120 minutes.")) << message;
+    EXPECT_TRUE(message.startsWith("You slept for 2 hours and 0 minutes.")) << message;
     const auto events = journalOf(night.guard);
     ASSERT_EQ(events.size(), 3u);   // sleep.begin + sleep.end + session.end
     EXPECT_EQ(events[0]["event"].asString(), "sleep.begin");
@@ -440,7 +443,8 @@ TEST(SleepConsolidationTest, ConsolidateDiaryRunsTheThreeStagesInOrder) {
     EXPECT_TRUE(wake.contains("\"pages/Лиса\""));
     EXPECT_TRUE(wake.endsWith(context_dedup::DIARY_VIEWS_REFRESHED));
     ASSERT_FALSE(proactiveIndex.empty());
-    EXPECT_TRUE(wake.contains(proactiveIndex));
+    EXPECT_TRUE(proactiveIndex.startsWith("You slept for 0 hours and 0 minutes.\nYou had these dreams:\n- "));
+    EXPECT_TRUE(wake.startsWith(proactiveIndex));
     EXPECT_EQ(modelCalls, 14);   // Ten entity extractions, two digests and two page evidence requests.
 
     // stage one: the pass built both pages
