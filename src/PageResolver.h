@@ -3,6 +3,7 @@
 #include "Diary.h"
 #include "Pages.h"
 #include <AUI/Common/AMap.h>
+#include <AUI/Common/ASet.h>
 #include <algorithm>
 
 // A resolver borrows one immutable listing for the duration of a generation pass.
@@ -15,6 +16,10 @@ public:
             const auto& page = pages[i];
             if (const auto id = page.id()) {
                 claim(mIds, *id, i);
+                const auto suffix = " ({})"_format(*id);
+                if (page.title.endsWith(suffix)) {
+                    mQualifiedNames << base(page.title);
+                }
             }
             for (const auto& name : { page.title, page.fileName }) {
                 if (!name.empty()) {
@@ -46,6 +51,12 @@ public:
             return it->second;
         }
         return {};
+    }
+
+    // A qualified page may already cover this spelling. The bare name alone carries
+    // no proof of identity, so defer creation instead of implicitly attaching facts.
+    bool hasQualifiedName(AStringView name) const {
+        return mQualifiedNames.contains(Diary::foldedNoteName(name));
     }
 
     bool ambiguous(AStringView name) const {
@@ -85,9 +96,11 @@ public:
             } else if (page) {
                 const auto& item = mPages[*page];
                 const auto& file = item.fileName.empty() ? item.title : item.fileName;
-                result.text += file == label ? "[[{}]]"_format(file) : "[[{}|{}]]"_format(file, label);
+                const bool canonical = label == file ||
+                    (label == target && Diary::foldedNoteName(target) == Diary::foldedNoteName(file));
+                result.text += canonical ? "[[{}]]"_format(file) : "[[{}|{}]]"_format(file, label);
             } else {
-                result.text += "[[{}]]"_format(link);
+                result.text += label == target ? "[[{}]]"_format(target) : "[[{}]]"_format(link);
             }
             copied = end + 2;
         }
@@ -111,5 +124,6 @@ private:
     const AVector<Pages::Page>& mPages;
     AMap<AString, Match> mTitles;
     AMap<AString, Match> mAliases;
+    ASet<AString> mQualifiedNames;
     AMap<std::int64_t, Match> mIds;
 };

@@ -1164,6 +1164,7 @@ TEST(PagesUnit, AmbiguousAliasesDoNotAttachAnIdentityToAnotherPage) {
     };
     const PageResolver resolver(pages);
     EXPECT_TRUE(resolver.ambiguous("Painter"));
+    EXPECT_TRUE(resolver.hasQualifiedName("Painter"));
     EXPECT_FALSE(resolver.resolve("Painter"));
     ASSERT_TRUE(resolver.resolve("Painter", 42));
     EXPECT_EQ(*resolver.resolve("Painter", 42), 1);
