@@ -246,7 +246,15 @@ std::variant<Plan, AString> prepare(const Pages::Page& source, const AVector<ASt
 
         const auto topicKey = Diary::foldedNoteName(move.topic);
         const bool sourceIsIndex = topicKey == sourceKey || topicKey == Diary::foldedNoteName(source.title);
-        if (!move.topic.empty() && move.topic != move.title && !sourceIsIndex) {
+        // An existing index can already have other children outside this batch.
+        const bool sharedTopic = !move.topic.empty() && topicKey != Diary::foldedNoteName(move.title) &&
+            !sourceIsIndex && (std::ranges::any_of(moves, [&](const Move& other) {
+                return Diary::foldedNoteName(other.topic) == topicKey &&
+                       Diary::foldedNoteName(other.title) != Diary::foldedNoteName(move.title);
+            }) || std::ranges::any_of(pages, [&](const auto& page) {
+                return Diary::foldedNoteName(page.fileName) == topicKey && page.property(STRUCTURE) == "index";
+            }));
+        if (sharedTopic) {
             const auto topic = destination(move.topic, "index");
             if (!topic) {
                 return AString("topic-title-collision");

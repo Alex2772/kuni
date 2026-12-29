@@ -97,6 +97,14 @@ TEST(PagesUnit, OrganizingPagesRetainsSourceBlocksAndLinksPhasesThroughOneTopic)
     EXPECT_TRUE(plan.details[1].note.contains("[[Discussion - resolution]]"));
     EXPECT_TRUE(plan.details[2].note.contains(parts[2]));
 
+    const auto single = page_structure::prepare(source, parts, { moves.first() }, {});
+    ASSERT_TRUE(std::holds_alternative<page_structure::Plan>(single));
+    const auto& direct = std::get<page_structure::Plan>(single);
+    ASSERT_EQ(direct.details.size(), 1);
+    EXPECT_TRUE(direct.overview.contains("[[Discussion - beginning]] — How the disagreement started."));
+    EXPECT_FALSE(direct.overview.contains("[[December discussion]]"));
+    EXPECT_TRUE(direct.overview.contains(parts[2]));
+
     auto phases = moves;
     for (auto& phase : phases) {
         phase.topic = source.title;
