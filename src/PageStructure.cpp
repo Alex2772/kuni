@@ -2,6 +2,7 @@
 
 #include "Diary.h"
 #include "util/frontmatter.h"
+#include "util/page_sections.h"
 
 #include <AUI/Json/AJson.h>
 
@@ -12,6 +13,7 @@ namespace page_structure {
 namespace {
 
 constexpr auto STRUCTURE = "diary_structure";
+constexpr AStringView SEE_ALSO = "## See also";
 constexpr std::size_t MAX_MOVES = 12;
 
 void appendParagraph(AString& body, AStringView paragraph) {
@@ -39,10 +41,7 @@ AOptional<std::size_t> readNumber(std::string_view text) {
     return number;
 }
 
-}   // namespace
-
-AVector<AString> blocks(AStringView body) {
-    const auto cleaned = Pages::stripWriteHeaders(body);
+AVector<AString> paragraphs(AStringView body) {
     AVector<AString> result;
     AString paragraph;
     char fence = '\0';
@@ -52,7 +51,7 @@ AVector<AString> blocks(AStringView body) {
         }
         paragraph.clear();
     };
-    for (const auto& line : cleaned.split('\n')) {
+    for (const auto& line : body.split('\n')) {
         const auto trimmed = line.trim();
         if (!fence && (trimmed.empty() || line.startsWith('#'))) {
             flush();
@@ -71,14 +70,43 @@ AVector<AString> blocks(AStringView body) {
         }
     }
     flush();
+    return result;
+}
+
+AString moveRelatedLinksToEnd(AString body) {
+    if (!body.contains(SEE_ALSO)) {
+        return body;
+    }
+    AString main;
+    AStringVector references;
+    for (const auto& paragraph : paragraphs(body)) {
+        const auto text = AStringView(paragraph);
+        const auto lineEnd = text.find('\n');
+        if (text.substr(0, lineEnd).trimRight() != SEE_ALSO) {
+            appendParagraph(main, text);
+            continue;
+        }
+        if (lineEnd != AStringView::NPOS) {
+            references << AString(text.substr(lineEnd + 1));
+        }
+    }
+    appendParagraph(main, references.join("\n"));
+    return main;
+}
+
+}   // namespace
+
+AVector<AString> blocks(AStringView body) {
+    auto result = paragraphs(Pages::stripWriteHeaders(body));
     if (result.size() <= 40) {
         return result;
     }
     // Keep headings as boundaries. Coalescing adjacent short paragraphs reduces the number of decisions
     // the editor must make while preserving source text and links inside each block.
+    const auto intro = introductionBlocks(result);
     AVector<AString> compact;
     for (auto& block : result) {
-        if (compact.empty() || block.startsWith('#') ||
+        if (compact.size() <= intro || block.startsWith('#') ||
             Pages::bodySize(compact.last()) + 2 + Pages::bodySize(block) > 1'250) {
             compact << std::move(block);
         } else {
@@ -86,6 +114,20 @@ AVector<AString> blocks(AStringView body) {
         }
     }
     return compact;
+}
+
+std::size_t introductionBlocks(const AVector<AString>& blocks) {
+    const auto section = std::ranges::find_if_not(blocks, page_sections::isProse);
+    // Consecutive prose before the first section is the lead. On unsectioned pages keep the first paragraph.
+    const auto end = section == blocks.end() && !blocks.empty() ? blocks.begin() + 1 : section;
+    std::size_t size = 0;
+    for (auto it = blocks.begin(); it != end; ++it) {
+        size += Pages::bodySize(*it) + (it == blocks.begin() ? 0 : 2);
+        if (size > page_sections::INTRODUCTION_CODEPOINTS) {
+            return static_cast<std::size_t>(it - blocks.begin());
+        }
+    }
+    return static_cast<std::size_t>(end - blocks.begin());
 }
 
 AString canonicalTitle(AStringView title) {
@@ -105,12 +147,14 @@ std::variant<Move, AString> parseMove(const AJson& args, std::size_t blockCount)
         .topic = canonicalTitle(args["topic"].asStringOpt().valueOr("")),
         .period = AString(args["period"].asStringOpt().valueOr("").trim()),
         .summary = AString(args["summary"].asStringOpt().valueOr("").trim()),
+        .topicSummary = AString(args["topic_summary"].asStringOpt().valueOr("").trim()),
     };
     if (!linkableTitle(move.title) || (!move.topic.empty() && !linkableTitle(move.topic))) {
         return AString("invalid-topic-title");
     }
     if (move.period.contains('\n') || move.period.contains('#') || Pages::bodySize(move.period) > 40 ||
-        move.summary.empty() || move.summary.contains('\n') || Pages::bodySize(move.summary) > 240) {
+        move.summary.empty() || move.summary.contains('\n') || Pages::bodySize(move.summary) > 240 ||
+        move.topicSummary.contains('\n') || Pages::bodySize(move.topicSummary) > 240) {
         return AString("invalid-overview-label");
     }
     if (move.period.empty()) {
@@ -143,10 +187,12 @@ std::variant<Move, AString> parseMove(const AJson& args, std::size_t blockCount)
 }
 
 std::variant<Plan, AString> prepare(const Pages::Page& source, const AVector<AString>& blocks,
-                                  const AVector<Move>& moves, const AVector<Pages::Page>& pages) {
+                                  const AVector<Move>& moves, const AVector<Pages::Page>& pages,
+                                  Validation validation, AStringView introduction) {
     if (moves.size() > MAX_MOVES) {
         return AString("too-many-detail-pages");
     }
+    const auto introBlocks = introductionBlocks(blocks);
     const auto sourceKey = Diary::foldedNoteName(source.fileName);
     AVector<Pages::Page> details;
     AMap<AString, std::size_t> destinations;
@@ -176,12 +222,16 @@ std::variant<Plan, AString> prepare(const Pages::Page& source, const AVector<ASt
     ASet<std::size_t> moved;
     AMap<AString, AStringVector> outline;
     ASet<AString> outlined;
+    AMap<AString, AString> topicTitles;
     for (const auto& move : moves) {
         const auto leaf = destination(move.title, "detail");
         if (!leaf) {
             return AString("detail-title-collision");
         }
         for (const auto index : move.blocks) {
+            if (index < introBlocks) {
+                return "introduction-must-stay: keep blocks 1-{} on the overview"_format(introBlocks);
+            }
             if (index >= blocks.size() || !moved.insert(index).second) {
                 return AString("block-moved-more-than-once");
             }
@@ -194,7 +244,6 @@ std::variant<Plan, AString> prepare(const Pages::Page& source, const AVector<ASt
             appendParagraph(details[*leaf].note, "Обзор: {}."_format(sourceLink));
         }
 
-        auto indexTitle = move.title;
         const auto topicKey = Diary::foldedNoteName(move.topic);
         const bool sourceIsIndex = topicKey == sourceKey || topicKey == Diary::foldedNoteName(source.title);
         if (!move.topic.empty() && move.topic != move.title && !sourceIsIndex) {
@@ -202,7 +251,7 @@ std::variant<Plan, AString> prepare(const Pages::Page& source, const AVector<ASt
             if (!topic) {
                 return AString("topic-title-collision");
             }
-            indexTitle = move.topic;
+            topicTitles.try_emplace(topicKey, move.topic);
             const auto parentLink = "[[{}]]"_format(move.topic);
             auto& detailBody = details[*leaf].note;
             if (!detailBody.contains(parentLink)) {
@@ -212,14 +261,42 @@ std::variant<Plan, AString> prepare(const Pages::Page& source, const AVector<ASt
             if (!details[*topic].note.contains(leafLink)) {
                 appendParagraph(details[*topic].note, "- {} — {}"_format(leafLink, move.summary));
             }
+            if (!move.topicSummary.empty() && outlined.insert(topicKey).second) {
+                outline[move.period] << "- [[{}]] — {}"_format(move.topic, move.topicSummary);
+            }
+            continue;
         }
 
-        if (outlined.insert(Diary::foldedNoteName(indexTitle)).second) {
-            outline[move.period] << "- [[{}]] — {}"_format(indexTitle, move.summary);
+        if (outlined.insert(Diary::foldedNoteName(move.title)).second) {
+            outline[move.period] << "- [[{}]] — {}"_format(move.title, move.summary);
+        }
+    }
+    for (auto& page : details) {
+        page.note = moveRelatedLinksToEnd(std::move(page.note));
+        const auto size = Pages::bodySize(page.note);
+        if (size > Pages::MAX_BODY_CODEPOINTS) {
+            return "detail-over-budget: {} ({} / {} characters). Use a different destination or fewer blocks."_format(
+                page.title, size, Pages::MAX_BODY_CODEPOINTS);
         }
     }
 
-    Plan plan;
+    Plan plan { .details = std::move(details) };
+    if (validation == Validation::DRAFT) {
+        return plan;
+    }
+    if (introBlocks == 0) {
+        if (!page_sections::isProse(introduction) || introduction.contains('\n') ||
+            Pages::bodySize(introduction) > page_sections::INTRODUCTION_CODEPOINTS) {
+            return AString("missing-introduction: write a short factual paragraph before the links");
+        }
+        appendParagraph(plan.overview, introduction.trim());
+    }
+    for (const auto& [key, title] : topicTitles) {
+        if (!outlined.contains(key)) {
+            return "missing-topic-summary: {}"_format(title);
+        }
+    }
+
     for (std::size_t i = 0; i < blocks.size(); ++i) {
         if (!moved.contains(i)) {
             appendParagraph(plan.overview, blocks[i]);
@@ -228,15 +305,10 @@ std::variant<Plan, AString> prepare(const Pages::Page& source, const AVector<ASt
     for (const auto& [period, topics] : outline) {
         appendParagraph(plan.overview, "## {}\n{}"_format(period, topics.join("\n")));
     }
+    plan.overview = moveRelatedLinksToEnd(std::move(plan.overview));
     if (plan.overview.empty() || Pages::bodySize(plan.overview) > Pages::MAX_BODY_CODEPOINTS) {
         return AString("overview-over-budget");
     }
-    for (const auto& page : details) {
-        if (Pages::bodySize(page.note) > Pages::MAX_BODY_CODEPOINTS) {
-            return "detail-over-budget: {}"_format(page.title);
-        }
-    }
-    plan.details = std::move(details);
     return plan;
 }
 

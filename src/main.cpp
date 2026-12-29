@@ -873,7 +873,7 @@ static int pagesOrganizeCmd(AStringVector args) {
                      "{} citations written ({})\n"_format(result.requests, result.toolCalls, result.tokens, result.accepted,
                          result.rejected, result.citationsWritten, result.stoppedBy);
         maintenance_log::end(session, { .outcome = result.stoppedBy });
-        return result.stoppedBy == "model-error" ? 1 : 0;
+        return result.completed ? 0 : 1;
     } catch (const AException& e) {
         maintenance_log::end(session, { .outcome = "failed", .error = e.getMessage() });
         std::cerr << "pages-organize failed: " << e.getMessage().toStdString() << '\n';

@@ -107,6 +107,18 @@ class ReportTest(unittest.TestCase):
     def by_id(self, session_id):
         return next(s for s in self.report["sessions"] if s["id"] == session_id)
 
+    def test_page_editor_pending_is_reported_separately(self):
+        run = "20261211-024012"
+        report = mr.build_report([
+            ev("2026-12-11T02:40:12.000Z", run, "sleep", "session.begin"),
+            ev("2026-12-11T02:42:00.000Z", run, "sleep", "organizer.done",
+               outcome="pending", stopped_by="no-progress", tokens=4300),
+            ev("2026-12-11T10:46:00.000Z", run, "sleep", "session.end", outcome="pending",
+               organizer_stopped_by="no-progress", organizer_completed=False),
+        ])
+        self.assertIn("page editor left work pending (no-progress), 4300 tokens", mr.render_text(report))
+        self.assertTrue(any("page editor left work pending (no-progress)" in note for note in report["anomalies"]))
+
     # 1 the clean sleep: outcome, duration, and the dumps that followed the sleep counted on the row
     def test_clean_sleep(self):
         s = self.by_id("20261211-024012")

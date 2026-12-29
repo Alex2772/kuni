@@ -127,6 +127,7 @@ def _new_session(row):
                     "links_model": 0, "links_code": 0, "stopped_by": ""},
         "linkify": {},
         "sleep": {},
+        "organizer": {},
         "pages_lists": [],
         "dumps_after_sleep": {"created": [], "updated": []},
     }
@@ -152,6 +153,8 @@ def build_report(events):
                 seconds = fields.get("seconds")
                 if isinstance(seconds, (int, float)):
                     session["seconds"] = seconds
+                if reason := _as_str(fields, "organizer_stopped_by"):
+                    session["organizer"].update(stopped_by=reason, completed=fields.get("organizer_completed"))
             elif event == "pyramid.plan":
                 session["pyramid"]["plan"] = {
                     "entries_used": _as_int(fields, "entries_used"),
@@ -204,6 +207,17 @@ def build_report(events):
                                 _as_int(fields, "links_digests")),
                     "pages": (_as_int(fields, "scanned_pages"), _as_int(fields, "changed_pages"),
                               _as_int(fields, "links_pages")),
+                }
+            elif event == "organizer.done":
+                outcome = _as_str(fields, "outcome")
+                reason = _as_str(fields, "stopped_by")
+                completed = {"done": True, "pending": False}.get(outcome)
+                if completed is None and reason in ("complete", "no-work"):
+                    completed = True
+                session["organizer"] = {
+                    "stopped_by": reason,
+                    "completed": completed,
+                    "tokens": _as_int(fields, "tokens"),
                 }
             elif event in ("sleep.begin", "sleep.end", "sleep.extended"):
                 if event == "sleep.begin":
@@ -259,6 +273,8 @@ def build_report(events):
         elif session["outcome"] in ("failed", "aborted"):
             error = f": {session['error']}" if session["error"] else ""
             anomalies.append(f"{label}: {session['outcome']}{error}")
+        if session["organizer"].get("completed") is False:
+            anomalies.append(f"{label}: page editor left work pending ({session['organizer']['stopped_by']})")
         if session["pyramid"]["failed"]:
             message = f"{label}: {session['pyramid']['failed']} digest(s) failed"
             if session["pyramid"]["failed_transport"]:
@@ -352,6 +368,12 @@ def session_lines(session, verbose):
         lines.append("    sleep: planned {} min, slept {} min, extended {} min".format(
             *("" if sleep.get(key) is None else sleep.get(key)
               for key in ("sleep_minutes", "slept_minutes", "extended_minutes"))))
+    organizer = session["organizer"]
+    if organizer:
+        state = {True: "finished", False: "left work pending"}.get(organizer.get("completed"), "stopped")
+        tokens = organizer.get("tokens")
+        usage = f", {tokens} tokens" if tokens is not None else ""
+        lines.append(f"    page editor {state} ({organizer['stopped_by']}){usage}")
     for item in session["pages_lists"]:
         bits = []
         if item.get("entries_scanned") is not None:

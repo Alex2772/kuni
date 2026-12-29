@@ -157,7 +157,7 @@ TEST(PageViewUnit, SeeAlsoListsTheLevelBelow) {
 }
 
 TEST(PageViewUnit, EntriesWhenNoDigestNamesTheSubject) {
-    // nothing in the top layers names Лиса: the see-also falls back to the entries naming her
+    // Nothing in the digests names Лиса: an original entry supplies the introduction.
     page_view::Digests digests;
     digests.digests << digest(4, "digest-L4-0020 Верх", "- Белка воровала корм");
     digests.entries << entry("2026-12-11 09-00-00 Лиса у окна", "Лиса сидела у окна весь день");
@@ -165,10 +165,20 @@ TEST(PageViewUnit, EntriesWhenNoDigestNamesTheSubject) {
 
     const auto body = page_view::build(subject("Лиса"), {}, digests);
 
-    EXPECT_EQ(body.find("- Лиса"), AString::NPOS);   // an empty body: no units
+    EXPECT_TRUE(body.startsWith("Лиса сидела у окна весь день"));
     EXPECT_NE(body.find("[[2026-12-11 09-00-00 Лиса у окна]]"), AString::NPOS);
     EXPECT_NE(body.find("[[2026-12-11 10-00-00 Лиса у ветеринара]]"), AString::NPOS);
     EXPECT_TRUE(body.contains("записей: 2"));
+}
+
+TEST(PageViewUnit, UsesLowerDigestTextAndSkipsReferenceOnlyUnits) {
+    page_view::Digests sources;
+    sources.digests << digest(4, "digest-L4-0020 Ссылки", "- [[Лиса]]");
+    EXPECT_TRUE(page_view::build(subject("Лиса"), {}, sources).empty());
+
+    sources.digests << digest(1, "digest-L1-0001 Мастерская", "- [[Лиса]] ремонтирует телескопы в мастерской.");
+    const auto body = page_view::build(subject("Лиса"), {}, sources);
+    EXPECT_TRUE(body.startsWith("[[Лиса]] ремонтирует телескопы в мастерской. ([[digest-L1-0001 Мастерская]])"));
 }
 
 TEST(PageViewUnit, SeeAlsoIsCappedAtFifteen) {

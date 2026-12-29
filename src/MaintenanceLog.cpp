@@ -198,6 +198,8 @@ AJson Fields::toJson() const {
     put("accepted", accepted);
     put("rejected", rejected);
     put("citations_written", citationsWritten);
+    put("organizer_stopped_by", organizerStoppedBy);
+    put("organizer_completed", organizerCompleted);
     put("seconds", seconds);
     return AJson(std::move(o));
 }

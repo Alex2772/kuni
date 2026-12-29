@@ -540,18 +540,22 @@ AOptional<AVector<EntityItem>> parseEntities(AStringView raw) {
 }
 
 struct EntryRow {
-    const Diary::EntryEx* entry;
     AString noteName;
+    AString body;
     std::int64_t date = 0;   ///< unix seconds; 0 when the note carries no date (it never counts as new for a page).
+    bool memoryUpdate = false;
 };
 
 /**
- * @brief The entries in note-name order, oldest first — the same order the pyramid builder feeds its sources in.
+ * @brief An owned pass snapshot in note-name order. The diary cache can change while extraction awaits the model.
  */
-AVector<EntryRow> orderedEntries(Diary& diary) {
+AVector<EntryRow> snapshotEntries(const Diary& diary) {
+    const auto& entries = diary.list();
     AVector<EntryRow> rows;
-    for (const auto& entry : diary.list()) {
-        rows << EntryRow { .entry = &entry, .noteName = entry.fileStemOrId(), .date = entryDateUnix(entry).valueOr(0) };
+    rows.reserve(entries.size());
+    for (const auto& entry : entries) {
+        rows << EntryRow { .noteName = entry.fileStemOrId(), .body = entry.freeformBody,
+                           .date = entryDateUnix(entry).valueOr(0), .memoryUpdate = page_tools::isMemoryUpdate(entry) };
     }
     std::sort(rows.begin(), rows.end(), [](const EntryRow& a, const EntryRow& b) { return a.noteName < b.noteName; });
     return rows;
@@ -797,9 +801,8 @@ AOptional<std::int64_t> entryDateUnix(const Diary::EntryEx& entry) {
 
 BootstrapResult bootstrap(Diary& diary, const APath& diaryDir, bool dryRun) {
     State state;
-    const auto rows = orderedEntries(diary);
-    for (const auto& row : rows) {
-        state.scanned << row.noteName;
+    for (const auto& entry : diary.list()) {
+        state.scanned << entry.fileStemOrId();
     }
     for (const auto& page : diary.pages().list()) {
         state.pages[foldSpelling(page.title)] =
@@ -865,7 +868,7 @@ AFuture<PassResult> runPass(PassOptions options, Diary& diary) {
     };
 
     auto state = readState(options.diaryDir);
-    const auto rows = orderedEntries(diary);
+    auto rows = snapshotEntries(diary);
     const auto pages = diary.pages().list();
     auto folds = pageFoldsOf(pages);
 
@@ -952,7 +955,7 @@ AFuture<PassResult> runPass(PassOptions options, Diary& diary) {
 
     const auto extractPrompt = [&](const EntryRow& row) {
         return "### запись {}\n\n{}"_format(
-            row.noteName, truncateCodepoints(util::trimAscii(AStringView(row.entry->freeformBody)), EXTRACT_BODY_CODEPOINTS));
+            row.noteName, truncateCodepoints(util::trimAscii(AStringView(row.body)), EXTRACT_BODY_CODEPOINTS));
     };
 
     std::size_t next = 0;
@@ -1041,7 +1044,7 @@ AFuture<PassResult> runPass(PassOptions options, Diary& diary) {
     }
     for (const auto* row : todo) {
         ASet<AString> countedFor;
-        for (const auto& target : linkTargets(row->entry->freeformBody)) {
+        for (const auto& target : linkTargets(row->body)) {
             if (auto it = folds.find(foldSpelling(target)); it != folds.end()) {
                 countedFor << it->second;
             }
@@ -1116,9 +1119,9 @@ AFuture<PassResult> runPass(PassOptions options, Diary& diary) {
             .text = pendingDigests.contains(digest.fileName) ? AString() : digest.text,
             .revision = digest.appliedUpdates.join(" ") };
     }
-    for (const auto& row : rows) {
-        if (!page_tools::isMemoryUpdate(*row.entry)) {
-            sources.entries << page_view::Source { .note = row.noteName, .level = 0, .text = row.entry->freeformBody };
+    for (auto& row : rows) {
+        if (!row.memoryUpdate) {
+            sources.entries << page_view::Source { .note = row.noteName, .level = 0, .text = std::move(row.body) };
         }
     }
 
@@ -1155,11 +1158,14 @@ AFuture<PassResult> runPass(PassOptions options, Diary& diary) {
             aliases << spelling;
         }
 
-        // the body: verbatim units of the top digest layers that name the subject, then `## See also` — a subject
-        // the top layers never name gets an empty body and only the see-also section, which is a valid page. No
-        // model is asked, no draft is validated, nothing is linkified: the units go out byte for byte.
+        // The body quotes the sources that name the subject. When the upper layers are sparse the builder
+        // uses a lower digest or an original entry for the introduction.
         const page_view::Subject subject { .title = title, .aliases = aliases };
         auto body = page_view::build(subject, pages, sources);
+        if (body.empty()) {
+            maintenance_log::log(session, "page.write_rejected", { .reason = "page-without-overview", .title = title });
+            continue;
+        }
 
         Pages::Page page { .title = title, .aliases = std::move(aliases), .note = normalizedNote(body) };
         if (Pages::bodySize(page.note) > Pages::MAX_BODY_CODEPOINTS) {
@@ -1345,11 +1351,12 @@ AFuture<RefreshResult> refreshPages(RefreshOptions options, Diary& diary) {
             .revision = digest.appliedUpdates.join(" "),
             .links = digest.links };
     }
-    for (const auto& row : orderedEntries(diary)) {
-        if (!page_tools::isMemoryUpdate(*row.entry) && !updates.entryAnchors.contains(row.entry->id)) {
-            sources.entries << page_view::Source { .note = row.noteName, .level = 0, .text = row.entry->freeformBody };
+    for (const auto& entry : diary.list()) {
+        if (!page_tools::isMemoryUpdate(entry) && !updates.entryAnchors.contains(entry.id)) {
+            sources.entries << page_view::Source { .note = entry.fileStemOrId(), .level = 0, .text = entry.freeformBody };
         }
     }
+    std::ranges::sort(sources.entries, std::less {}, &page_view::Source::note);
 
     AVector<AString> foldedDigests;
     foldedDigests.reserve(sources.digests.size());
@@ -1413,7 +1420,8 @@ AFuture<RefreshResult> refreshPages(RefreshOptions options, Diary& diary) {
         const page_view::Subject subject { .title = onDisk.title, .aliases = onDisk.aliases };
         const auto digestFp = digestSetFingerprint(subject, sources.digests, foldedDigests);
         const auto digestChanged = record.ownedDigestsFp.empty() || digestFp != record.ownedDigestsFp;
-        if (!evidenceIndex && !options.force && !digestChanged) {
+        const auto missingOverview = onDisk.note.trim().startsWith("## See also\n");
+        if (!evidenceIndex && !options.force && !digestChanged && !missingOverview) {
             maintenance_log::log(session, "page.rebuild", { .reason = AString("digest-set-unchanged"), .title = page.title });
             continue;
         }
@@ -1424,7 +1432,8 @@ AFuture<RefreshResult> refreshPages(RefreshOptions options, Diary& diary) {
         page_view::Overview overview;
         if (evidenceIndex) {
             constexpr auto OVERVIEW_BUDGET = page_view::PAGE_VIEW_BODY_CODEPOINTS - EVIDENCE_BODY_BUDGET;
-            overview = page_view::overview(subject, sources.digests, OVERVIEW_BUDGET, foldedDigests);
+            // Evidence selection must see the lower-layer passages that are still missing from the upper overview.
+            overview = page_view::overview(subject, sources, OVERVIEW_BUDGET, foldedDigests, false);
             auto modelPage = onDisk;
             modelPage.note = overview.body;
             references = record.ownedEvidenceFp.empty() || options.force
@@ -1434,13 +1443,14 @@ AFuture<RefreshResult> refreshPages(RefreshOptions options, Diary& diary) {
                                      evidenceIndex->select(modelPage, pages, references + overview.body),
                                      evidencePrompt);
             evidenceFp = bodyFingerprint(evidencePrompt + "\n" + evidence.json);
-            if (!options.force && !digestChanged && evidenceFp == record.ownedEvidenceFp) {
+            if (!options.force && !digestChanged && !missingOverview && evidenceFp == record.ownedEvidenceFp) {
                 maintenance_log::log(session, "page.rebuild", { .reason = AString("evidence-unchanged"), .title = page.title });
                 continue;
             }
         }
 
-        const AString reason = digestChanged ? "digest-set-changed" : "evidence-changed";
+        const AString reason = missingOverview ? "missing-overview" : digestChanged ? "digest-set-changed"
+                                                                                    : "evidence-changed";
         if (!options.apply) {
             ++result.wouldRebuild;
             maintenance_log::log(session, "page.rebuild", { .reason = reason, .title = page.title, .applied = false });
@@ -1472,6 +1482,10 @@ AFuture<RefreshResult> refreshPages(RefreshOptions options, Diary& diary) {
         }
         if (body.empty()) {
             body = page_view::build(subject, pages, sources);
+        }
+        if (body.empty()) {
+            maintenance_log::log(session, "page.rebuild", { .reason = "page-without-overview", .title = page.title });
+            continue;
         }
         body = AString(body.trim());
         const auto nextFp = bodyFingerprint(body);

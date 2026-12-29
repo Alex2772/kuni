@@ -189,7 +189,8 @@ Two more kinds of notes live in the same vault, both written outside the diary e
   once, see **Sleeping**).
 
 Pages grow while Kuni sleeps. The overview keeps verbatim excerpts from levels 4, 3 and 2, each linked to its
-digest. The refresh also searches raw entries and all digest levels for excerpts that name the page by a
+digest. When the upper layers have no usable excerpt, an L1 digest or an original entry supplies a cited
+prose introduction. The refresh also searches raw entries and all digest levels for excerpts that name the page by a
 canonical wikilink, an unambiguous title or a unique alias. The diary model selects up to four numbered passages.
 The kernel verifies that the passages still exist in their source files and writes them with citations under
 `## Details`. The overview and details share a codepoint budget. `## See also` and the source counts follow.
@@ -205,25 +206,29 @@ The branch uses the existing memory budget and makes no additional model call.
 set of pages and source notes. The agent uses `list_new`, `diary_read`, `diary_grep`, and `propose_updates`. The
 kernel checks the page revision, subject and verbatim source, then appends the citation within the page budget.
 Search and reading use the same tools as the main conversation. Organizer reads leave source files and their
-usage counters intact. The pass is scoped to two pages and 20 recent entries, with up to eight model requests.
+usage counters intact. The citation pass is scoped to two pages and 20 recent entries, with 150 seconds for model calls.
 The maintenance journal records `organizer.tool`, `organizer.proposal`, and `organizer.done`. Enabling
 `misc.diary_page_organizer` selects the organizer for the page stage of sleep. A pass with no eligible pages
-ends without a model call.
+ends without a model call. The wake-up result and `session.end` record the editor's stop reason separately.
 
 Page writes have a 5,000-character body limit. A dump that would exceed it stays in the page draft queue.
 The night organizer prioritizes one large page, reads its block catalog with `diary_read` and `next_blocks`,
 and assigns the blocks to thematic pages with `move_blocks` and `finish_structure`. Each child has a backlink,
-and the original keeps short links
+and the original keeps its opening prose followed by short links. For a page without opening prose, the editor
+provides a factual introduction in `finish_structure`. Links are grouped
 under the relevant year, period, or topic. Several phases can share one topic index. The kernel checks the
 original revision and every output size before publishing the details and finally updating the overview.
+The structural pass has 280 seconds for model calls. It stops repeated tool batches against the same plan
+and repeated output exhaustion without progress. The nightly queue records the last attempt per page revision
+in `.kuni/structure_attempts.json`. A new revision can enter immediately, failed revisions go to the back of
+the queue, and a successfully published revision leaves it. Plans live in memory during the pass.
 `pages-organize --title <title> --focus <text>` can replay a specific structure problem on a vault copy.
 
 Every night the entity pass reads the entries it has not seen yet (one diary-endpoint request per entry) and the
 model lists the named entities worth a page; code compares them with the existing pages by folded spelling —
 case- and whitespace-folded, never merged by similarity or containment («Пётр Смирнов» and «Пётр» stay two names):
 a miss costs a missing page, a false merge would put one person's facts on another's page. A name that three or
-more entries mention and that has no page gets one, built by the builder from the pyramid — the page may end up
-with an empty body and only `## See also` when the top layers never name the subject yet; that is a valid page.
+more entries mention and that has no page gets one when its sources can supply a factual body.
 The harness owns the bodies it writes. State records their fingerprints, the digest set and the current evidence
 input. On sleep, refresh follows the pyramid step and reconsiders owned pages when those inputs change. The file
 name and frontmatter stay. If the file changed during the request or the answer fails validation, the current page

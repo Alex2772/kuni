@@ -52,6 +52,10 @@ AString renderWakeMemory(const Outcome& outcome, std::chrono::minutes slept) {
     if (!digestCounts.empty()) {
         summary += " Digest levels: {}."_format(digestCounts.join(", "));
     }
+    if (outcome.organizerStoppedBy) {
+        const auto status = outcome.organizerCompleted ? "finished" : "left work pending";
+        summary += " Page editor {} ({})."_format(status, *outcome.organizerStoppedBy);
+    }
     if (memory.empty()) {
         return text + "No dream notes were recorded.\n\n" + summary;
     }
@@ -147,6 +151,9 @@ AFuture<AString> sleep(SleepParams params, Consolidator consolidator) {
     maintenance_log::end(session, { .outcome = outcome.journalOutcome,
                                     .error = outcome.error.empty() ? AOptional<AString> {}
                                                                    : AOptional<AString> { outcome.error },
+                                    .organizerStoppedBy = outcome.organizerStoppedBy,
+                                    .organizerCompleted = outcome.organizerStoppedBy
+                                        ? AOptional<bool>(outcome.organizerCompleted) : AOptional<bool> {},
                                     .seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() -
                                                                              startedAt)
                                                .count() });
@@ -197,15 +204,19 @@ AFuture<Outcome> consolidateDiary(Diary& diary, _<IOpenAIChat> openAI, maintenan
         diary.invalidateLinkIndex();
         // Alex2772 (13 Dec 2026): the refresh runs after the pyramid, over the digests this night wrote; a
         // refresh that fails does not fail the sleep.
+        const auto useOrganizer = config().diaryPageOrganizer;
         try {
-            if (config().diaryPageOrganizer) {
+            if (useOrganizer) {
                 const auto organized = co_await diary_organizer::run(diary, diary_organizer::Options {
                     .openAI = openAI,
                     .session = session,
                     .apply = true,
+                    .scheduleStructures = true,
                 });
                 outcome.memory.createdPages << pageFileStems(organized.createdTitles);
                 outcome.memory.rebuiltPages = pageFileStems(organized.updatedTitles);
+                outcome.organizerStoppedBy = organized.stoppedBy;
+                outcome.organizerCompleted = organized.completed;
             } else {
                 const auto refresh = co_await page_lifecycle::refreshPages(
                   page_lifecycle::RefreshOptions { .diaryDir = diaryDir,
@@ -217,12 +228,16 @@ AFuture<Outcome> consolidateDiary(Diary& diary, _<IOpenAIChat> openAI, maintenan
                 outcome.memory.rebuiltPages = pageFileStems(refresh.rebuiltTitles);
             }
         } catch (const AException& e) {
+            if (useOrganizer) {
+                outcome.organizerStoppedBy = "error";
+                outcome.organizerCompleted = false;
+            }
             maintenance_log::log(session, "maintenance.error",
                                  { .stage = "pages.refresh", .what = e.getMessage() });
         }
         outcome.journalOutcome = result.abortedAfterFailures > 0 ? "aborted"
-                                 : result.pendingUpdates > 0    ? "pending"
-                                                               : "done";
+                                 : result.pendingUpdates > 0 || !outcome.organizerCompleted ? "pending"
+                                                                                           : "done";
     } catch (const AException& e) {
         outcome.journalOutcome = "failed";
         outcome.error = e.getMessage();

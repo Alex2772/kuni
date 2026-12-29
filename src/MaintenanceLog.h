@@ -221,6 +221,8 @@ struct Fields {
     AOptional<int> accepted;
     AOptional<int> rejected;
     AOptional<int> citationsWritten;
+    AOptional<AString> organizerStoppedBy;   ///< session.end: reason the page editor stopped.
+    AOptional<bool> organizerCompleted;     ///< session.end: the editor had no work or finished its assigned work.
 
     AOptional<double> seconds;   ///< how long the digest / run / dump took.
 

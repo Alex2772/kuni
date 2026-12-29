@@ -42,6 +42,8 @@ struct Outcome {
     AString journalOutcome;
     AString error;
     MemoryIndex memory;
+    AOptional<AString> organizerStoppedBy;
+    bool organizerCompleted = true;
 };
 
 /**

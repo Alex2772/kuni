@@ -4,6 +4,7 @@
 #include <Digests.h>
 #include <tools/page_common.h>
 #include <Pages.h>
+#include <util/page_sections.h>
 
 #include <AUI/Common/AOptional.h>
 #include <AUI/Common/AString.h>
@@ -194,8 +195,8 @@ AVector<AString> unitsOf(AStringView text) {
  * pages of the people named in the body, each once (a page does not link itself); the last line carries
  * the counts — digests per level and entries naming the subject.
  *
- * A subject the top layers never name gets an empty body and only the see-also section: that is a valid
- * page.
+ * If the upper layers contain no usable units, a sourced prose introduction comes from a level-1 digest
+ * or an original entry. The references still follow the text.
  */
 struct Overview {
     AString body;
@@ -203,47 +204,72 @@ struct Overview {
 };
 
 inline Overview overview(const Subject& subject,
-                         const AVector<Source>& digests,
+                         const Digests& sources,
                          std::size_t bodyBudget = PAGE_VIEW_BODY_CODEPOINTS,
-                         std::span<const AString> foldedDigests = {}) {
+                         std::span<const AString> foldedDigests = {}, bool fillMissingIntroduction = true) {
     const auto folds = subjectFolds(subject);
     Overview result;
     auto& body = result.body;
     std::size_t body_cp = 0;   // the body budget is counted in codepoints
-    bool budget_exhausted = false;
+    const auto appendSource = [&](const Source& source, bool prose, std::size_t budget) {
+        for (auto line : unitsOf(source.text)) {
+            const bool bullet = line.startsWith("- ") || line.startsWith("* ");
+            const auto proseUnit = AStringView(line).substr(bullet ? 2 : 0);
+            if (!page_sections::isProse(proseUnit) || !namesSubject(foldName(proseUnit), folds)) {
+                continue;
+            }
+            if (prose) {
+                if (bullet) {
+                    line = AString(proseUnit);
+                }
+            } else if (!bullet) {
+                line = "- " + line;
+            }
+            line += " ([[" + source.note + "]])";
+            const auto line_cp = page_tools::lengthInCodepoints(line) + 1;
+            if (body_cp + line_cp > budget) {
+                if (!body.empty()) {
+                    return false;
+                }
+                continue;
+            }
+            body += (body.empty() ? "" : prose ? "\n\n" : "\n") + line;
+            body_cp += line_cp + (prose ? 1 : 0);
+            result.lowestLevel = source.level;
+        }
+        return true;
+    };
     for (const auto level : PAGE_VIEW_LEVELS) {
-        for (std::size_t i = 0; i < digests.size(); ++i) {
-            const auto& digest = digests[i];
+        for (std::size_t i = 0; i < sources.digests.size(); ++i) {
+            const auto& digest = sources.digests[i];
             if (digest.level != level || (!foldedDigests.empty() && !namesSubject(foldedDigests[i], folds))) {
                 continue;
             }
-            for (const auto& unit : unitsOf(digest.text)) {
-                if (!namesSubject(foldName(unit), folds)) {
-                    continue;
-                }
-                auto line = unit;
-                if (!line.startsWith("- ") && !line.startsWith("* ")) {
-                    line = "- " + line;   // a prose sentence goes in as a bullet
-                }
-                line += " ([[" + digest.note + "]])";
-                const auto line_cp = page_tools::lengthInCodepoints(line) + 1;
-                if (body_cp + line_cp > bodyBudget) {
-                    budget_exhausted = true;   // the budget cuts between units, never inside one
-                    break;
-                }
-                body += (body.empty() ? "" : "\n") + line;
-                body_cp += line_cp;
-                result.lowestLevel = level;
+            if (!appendSource(digest, false, bodyBudget)) {
+                return result;
             }
-            if (budget_exhausted) {
+        }
+    }
+    if (!body.empty() || !fillMissingIntroduction) {
+        return result;
+    }
+    const auto introBudget = std::min(bodyBudget, page_sections::INTRODUCTION_CODEPOINTS);
+    for (const auto& digest : sources.digests) {
+        if (digest.level == 1 && namesSubject(foldName(digest.text), folds)) {
+            appendSource(digest, true, introBudget);
+            if (!body.empty()) {
+                return result;
+            }
+        }
+    }
+    for (const auto& entry : sources.entries) {
+        if (namesSubject(foldName(entry.text), folds)) {
+            appendSource(entry, true, introBudget);
+            if (!body.empty()) {
                 break;
             }
         }
-        if (budget_exhausted) {
-            break;
-        }
     }
-
     return result;
 }
 
@@ -253,14 +279,13 @@ inline AString buildWithOverview(const Subject& subject,
                                  Overview contents) {
     const auto folds = subjectFolds(subject);
     auto body = std::move(contents.body);
+    if (body.empty()) {
+        return {};
+    }
     const auto lowest_used = contents.lowestLevel;
     // the see-also level: one below the lowest level the body used; level 1 when nothing was used
     const auto see_level = lowest_used > 1 ? lowest_used - 1 : 1;
-    AString out;
-    if (!body.empty()) {
-        out += body + "\n";
-    }
-    out += "\n## See also\n";
+    AString out = body + "\n\n## See also\n";
     AVector<std::pair<AString, int>> see_digests;
     for (const auto& digest : digests.digests) {
         if (digest.level != see_level) {
@@ -351,7 +376,7 @@ inline AString buildWithOverview(const Subject& subject,
 }
 
 inline AString build(const Subject& subject, const AVector<Pages::Page>& pages, const Digests& digests) {
-    return buildWithOverview(subject, pages, digests, overview(subject, digests.digests));
+    return buildWithOverview(subject, pages, digests, overview(subject, digests));
 }
 
 }   // namespace page_view

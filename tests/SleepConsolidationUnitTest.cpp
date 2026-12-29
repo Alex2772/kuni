@@ -9,6 +9,7 @@
 
 #include <Diary.h>
 #include <EmbeddingStore.h>
+#include <config.h>
 #include <prompts.h>
 
 #include "OpenAIMock.h"
@@ -21,6 +22,8 @@
 #include <AUI/Thread/AThread.h>
 
 #include <gtest/gtest.h>
+
+#include <utility>
 
 using namespace std::chrono_literals;
 
@@ -527,4 +530,28 @@ TEST(SleepConsolidationTest, FailingPassDoesNotPreventThePyramid) {
     ASSERT_TRUE(pyramidIdx.hasValue());
     EXPECT_EQ(events[*errorIdx]["stage"].asString(), "pages.pass");
     EXPECT_LT(*passIdx, *pyramidIdx);
+}
+
+TEST(SleepConsolidationTest, FailedPageOrganizerLeavesTheNightPending) {
+    NightDiary f("sleep_night_organizer_failure");
+    f.diary.pages().save({ .title = "Large", .note = AString(std::string(4'900, 'a')) });
+    auto& organizerEnabled = const_cast<Config&>(config()).diaryPageOrganizer;
+    const auto previous = std::exchange(organizerEnabled, true);
+    AUI_DEFER { organizerEnabled = previous; };
+    MaintenanceJournalGuard guard("maintenance_log/sleep_organizer_failed.jsonl");
+
+    const auto wake = util::await_synchronously(sleep_consolidation::sleep(
+        { .duration = 0min, .sleeper = [](auto) { return AFuture<>::fromValue(); } },
+        [&](const maintenance_log::Session& session) {
+            return sleep_consolidation::consolidateDiary(f.diary, f.openAI, session);
+        }));
+
+    EXPECT_TRUE(wake.contains("(consolidation: pending)"));
+    EXPECT_TRUE(wake.contains("Page editor left work pending (model-error)."));
+    const auto events = journalOf(guard);
+    const auto* ending = findEvent(events, "session.end");
+    ASSERT_TRUE(ending);
+    EXPECT_EQ((*ending)["outcome"].asString(), "pending");
+    EXPECT_EQ((*ending)["organizer_stopped_by"].asString(), "model-error");
+    EXPECT_FALSE((*ending)["organizer_completed"].asBool());
 }

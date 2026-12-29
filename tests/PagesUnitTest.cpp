@@ -78,13 +78,16 @@ TEST(PagesUnit, OrganizingPagesRetainsSourceBlocksAndLinksPhasesThroughOneTopic)
         { .title = "Discussion - beginning", .topic = "December discussion", .period = "2026",
           .summary = "How the disagreement started.", .blocks = { 1 } },
         { .title = "Discussion - resolution", .topic = "December discussion", .period = "2026",
-          .summary = "How they reached agreement.", .blocks = { 2 } },
+          .summary = "How they reached agreement.",
+          .topicSummary = "Ira and Eve disagreed about the lab schedule and later reached an agreement.",
+          .blocks = { 2 } },
     };
     const auto result = page_structure::prepare(source, parts, moves, {});
     ASSERT_TRUE(std::holds_alternative<page_structure::Plan>(result));
     const auto& plan = std::get<page_structure::Plan>(result);
     EXPECT_TRUE(plan.overview.contains("Ira studies optics."));
-    EXPECT_TRUE(plan.overview.contains("## 2026\n- [[December discussion]]"));
+    EXPECT_TRUE(plan.overview.contains("## 2026\n- [[December discussion]] — "
+                                       "Ira and Eve disagreed about the lab schedule and later reached an agreement."));
     EXPECT_FALSE(plan.overview.contains("Page: Alex"));
     EXPECT_FALSE(plan.overview.contains("First event"));
     ASSERT_EQ(plan.details.size(), 3);
@@ -104,6 +107,16 @@ TEST(PagesUnit, OrganizingPagesRetainsSourceBlocksAndLinksPhasesThroughOneTopic)
     EXPECT_EQ(split.details.size(), 2);
     EXPECT_TRUE(split.overview.contains("[[Discussion - beginning]]"));
     EXPECT_TRUE(split.overview.contains("[[Discussion - resolution]]"));
+
+    const Pages::Page withLead { .title = "Ira", .note = "Ira studies optics.\n\n"
+        "Her work is based in the observatory.\n\n## December\nFirst event [[Original A]].", .fileName = "Ira" };
+    const auto leadParts = page_structure::blocks(withLead.note);
+    ASSERT_EQ(page_structure::introductionBlocks(leadParts), 2);
+    auto moveLead = moves;
+    moveLead.front().blocks = { 0 };
+    const auto rejected = page_structure::prepare(withLead, leadParts, moveLead, {}, page_structure::Validation::DRAFT);
+    ASSERT_TRUE(std::holds_alternative<AString>(rejected));
+    EXPECT_TRUE(std::get<AString>(rejected).startsWith("introduction-must-stay"));
 }
 
 TEST(PagesUnit, PagePieceParsed) {

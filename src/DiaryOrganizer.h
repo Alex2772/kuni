@@ -11,6 +11,7 @@ struct Options {
     _<IOpenAIChat> openAI;
     maintenance_log::Session session;
     bool apply = false;
+    bool scheduleStructures = false;
     AStringVector titles;
     AStringVector entries;
     AString focus;
@@ -18,6 +19,7 @@ struct Options {
 
 struct Result {
     AString stoppedBy;
+    bool completed = false;
     int requests = 0;
     int toolCalls = 0;
     std::int64_t tokens = 0;

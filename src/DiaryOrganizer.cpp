@@ -12,10 +12,15 @@
 #include "tools/entry_common.h"
 #include "tools/page_common.h"
 #include "util/context_dedup.h"
+#include "util/page_sections.h"
+#include "util/publish_file.h"
+
+#include <AUI/IO/AFileInputStream.h>
 
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <limits>
 #include <tuple>
 
 namespace diary_organizer {
@@ -28,11 +33,8 @@ constexpr std::size_t MAX_ENTRIES = 20;
 constexpr std::size_t MAX_PAGES = 2;
 constexpr std::size_t MAX_CITATIONS_PER_PAGE = 3;
 constexpr std::size_t MAX_READ_CODEPOINTS = 1'600;
-constexpr int MAX_REQUESTS = 8;
-constexpr int MAX_TOOL_CALLS = 24;
-constexpr std::int64_t MAX_TOKENS = 24'000;
-constexpr std::int64_t STRUCTURE_TOKEN_LIMIT = 50'000;
 constexpr auto WALL_LIMIT = 150s;
+constexpr auto STRUCTURE_WALL_LIMIT = 280s;
 constexpr std::size_t STRUCTURE_BLOCK_WINDOW = 10;
 
 AString json(AJson::Object value) { return AJson::toString(AJson(std::move(value))); }
@@ -46,9 +48,77 @@ struct Target {
     AVector<page_evidence::Passage> proposed;
     AVector<AString> blocks;
     AVector<page_structure::Move> moves;
+    AString introduction;
     std::size_t visibleBlocks = 0;
+    bool introductionOnly = false;
     bool structureReady = false;
 };
+
+struct StructureAttempt {
+    AString revision;
+    std::int64_t order = 0;
+    bool completed = false;
+};
+
+using StructureAttempts = AMap<AString, StructureAttempt>;
+
+StructureAttempts readStructureAttempts(const APath& path, const AVector<Pages::Page>& pages,
+                                        const maintenance_log::Session& session) {
+    StructureAttempts attempts;
+    if (!path.isRegularFileExists()) {
+        return attempts;
+    }
+    try {
+        auto data = AJson::fromStream(AFileInputStream(path));
+        for (const auto& page : pages) {
+            const auto value = data.containsOpt(page.fileName);
+            if (!value || !value->isObject()) {
+                continue;
+            }
+            const auto order = (*value)["order"].asLongIntOpt().valueOr(0);
+            if ((*value)["revision"].asStringOpt().valueOr("") == page.revision && order > 0 &&
+                order < std::numeric_limits<std::int64_t>::max()) {
+                attempts.emplace(page.fileName, StructureAttempt { .revision = page.revision, .order = order,
+                                 .completed = (*value)["completed"].asBoolOpt().valueOr(false) });
+            }
+        }
+    } catch (const AException& e) {
+        maintenance_log::log(session, "maintenance.error", { .stage = "organizer.schedule", .what = e.getMessage() });
+    }
+    return attempts;
+}
+
+void writeStructureAttempts(const APath& path, const StructureAttempts& attempts,
+                            const maintenance_log::Session& session) {
+    AJson::Object data;
+    for (const auto& [name, attempt] : attempts) {
+        data.emplace_back(name, AJson::Object { { "revision", attempt.revision }, { "order", attempt.order },
+                                               { "completed", attempt.completed } });
+    }
+    try {
+        path.parent().makeDirs();
+        util::publishFile(path, json(std::move(data)));
+    } catch (const AException& e) {
+        maintenance_log::log(session, "maintenance.error", { .stage = "organizer.schedule", .what = e.getMessage() });
+    }
+}
+
+void completeStructureAttempt(const APath& path, StructureAttempts& attempts, const Pages& pages,
+                              const Pages::Page& source, AStringView overview, const maintenance_log::Session& session) {
+    try {
+        const auto text = AString::fromUtf8(AByteBuffer::fromStream(
+            AFileInputStream(pages.directory() / (source.fileName + ".md"))));
+        const auto published = Pages::parseFile(source.fileName, text);
+        if (published.note.trim() == overview.trim()) {
+            auto& attempt = attempts.at(source.fileName);
+            attempt.revision = published.revision;
+            attempt.completed = true;
+            writeStructureAttempts(path, attempts, session);
+        }
+    } catch (const AException& e) {
+        maintenance_log::log(session, "maintenance.error", { .stage = "organizer.schedule", .what = e.getMessage() });
+    }
+}
 
 const Diary::EntryEx* resolveEntry(Diary& diary, AStringView name) {
     if (const auto* byName = diary.entryByNoteName(name)) {
@@ -155,8 +225,12 @@ AVector<Target> selectTargets(const AVector<Pages::Page>& pages,
     return selected;
 }
 
-AVector<Target> selectStructureTargets(const AVector<Pages::Page>& pages, const AStringVector& titles) {
+AVector<Target> selectStructureTargets(const AVector<Pages::Page>& pages, const AStringVector& titles,
+                                       const StructureAttempts& attempts) {
     const Pages::Page* selected = nullptr;
+    bool selectedRepair = false;
+    std::int64_t selectedOrder = 0;
+    std::size_t selectedSize = 0;
     for (const auto& page : pages) {
         if (!titles.empty() && !std::ranges::any_of(titles, [&](const auto& title) {
                 return page_lifecycle::foldSpelling(title) == page_lifecycle::foldSpelling(page.title);
@@ -164,19 +238,90 @@ AVector<Target> selectStructureTargets(const AVector<Pages::Page>& pages, const 
             continue;
         }
         const auto size = Pages::bodySize(page.note);
-        if (size < page_structure::REORGANIZE_AT && Pages::stripWriteHeaders(page.note) == page.note) {
+        if (page.note.trim().empty()) {
             continue;
         }
-        if (!selected || size > Pages::bodySize(selected->note)) {
+        std::int64_t order = 0;
+        const auto attempt = attempts.find(page.fileName);
+        const bool tried = attempt != attempts.end() && attempt->second.revision == page.revision;
+        const bool needsIntro = (!titles.empty() || tried) &&
+            page_structure::introductionBlocks(page_structure::blocks(page.note)) == 0;
+        if (!needsIntro && size < page_structure::REORGANIZE_AT && Pages::stripWriteHeaders(page.note) == page.note) {
+            continue;
+        }
+        if (tried) {
+            if (attempt->second.completed && !needsIntro) {
+                continue;
+            }
+            order = attempt->second.order;
+        }
+        const bool repair = needsIntro && tried && attempt->second.completed;
+        if (!selected || (repair && !selectedRepair) ||
+            (repair == selectedRepair && (order < selectedOrder || (order == selectedOrder && size > selectedSize)))) {
             selected = &page;
+            selectedRepair = repair;
+            selectedOrder = order;
+            selectedSize = size;
         }
     }
     if (!selected) {
         return {};
     }
+    auto blocks = page_structure::blocks(selected->note);
+    const bool introductionOnly = selectedSize + page_sections::INTRODUCTION_CODEPOINTS + 2 <=
+                                      Pages::MAX_BODY_CODEPOINTS && page_structure::introductionBlocks(blocks) == 0;
     return { Target { .page = std::cref(*selected), .key = "pages/" + selected->fileName,
-                      .blocks = page_structure::blocks(selected->note) } };
+                      .blocks = std::move(blocks), .introductionOnly = introductionOnly } };
 }
+
+class RepeatedSteps {
+public:
+    bool record(const AVector<Target>& targets, const AVector<IOpenAIChat::Message::ToolCall>& calls) {
+        AJson::Array steps;
+        for (const auto& call : calls) {
+            const auto& name = call.function.name;
+            const auto args = context_dedup::parseArguments(call.function.arguments);
+            const auto key = args ? context_dedup::canonicalCallKey(name, *args)
+                                  : "{}({})"_format(name, call.function.arguments);
+            if ((name == "diary_read" || name == "diary_grep") && mInspected.insert(key).second) {
+                mSteps.clear();
+            }
+            steps << AJson(key);
+        }
+        return record(targets, std::move(steps));
+    }
+
+    bool recordOutputLimit(const AVector<Target>& targets) { return record(targets, AJson::Array {}); }
+
+private:
+    bool record(const AVector<Target>& targets, AJson::Array steps) {
+        AJson::Array progress;
+        for (const auto& target : targets) {
+            AJson::Object moves;
+            for (const auto& move : target.moves) {
+                AJson::Array blocks;
+                for (const auto index : move.blocks) {
+                    blocks << AJson(static_cast<std::int64_t>(index));
+                }
+                moves.emplace_back(move.title, AJson::Object { { "topic", move.topic }, { "period", move.period },
+                    { "summary", move.summary }, { "topic_summary", move.topicSummary },
+                    { "blocks", std::move(blocks) } });
+            }
+            AJson::Array proposed;
+            for (const auto& source : target.proposed) {
+                proposed << AJson::Array { AJson(source.note), AJson(source.text) };
+            }
+            progress << AJson::Object { { "read", target.read },
+                { "visible_blocks", static_cast<std::int64_t>(target.visibleBlocks) },
+                { "moves", context_dedup::canonicalJson(AJson(std::move(moves))) },
+                { "proposed", std::move(proposed) } };
+        }
+        return !mSteps.insert(json({ { "progress", std::move(progress) }, { "steps", std::move(steps) } })).second;
+    }
+
+    ASet<AString> mSteps;
+    ASet<AString> mInspected;
+};
 
 struct Run {
     Diary& diary;
@@ -195,12 +340,19 @@ struct Run {
         }
         auto text = "Page: {}\nRevision: {}\nBlocks {}-{} of {}. Sizes are in characters.\n"_format(
           target.key, target.page.get().revision, start + 1, end, target.blocks.size());
+        if (first) {
+            const auto intro = page_structure::introductionBlocks(target.blocks);
+            text += intro > 0 ? "Keep blocks 1-{} as the introduction on this page.\n"_format(intro)
+                              : AString("This page has no short prose introduction. Write one in finish_structure.\n");
+        }
         for (auto i = start; i < end; ++i) {
             const auto& block = target.blocks[i];
             text += "{} [{}]: {}\n"_format(i + 1, Pages::bodySize(block),
                      entry_tools::excerpt(block, 140).replaceAll("\n", " "));
         }
-        text += "Use move_blocks for a coherent group you can already see. Use next_blocks to continue the catalog.";
+        text += target.introductionOnly
+            ? "Keep all existing sections and links. Read the sources and use finish_structure to add the introduction."
+            : "Use move_blocks for a coherent group you can already see. Use next_blocks to continue the catalog.";
         return text;
     }
 
@@ -222,13 +374,24 @@ struct Run {
             if (target->visibleBlocks != target->blocks.size()) {
                 return reject("read-the-remaining-blocks-first");
             }
-            if (target->moves.empty() && Pages::stripWriteHeaders(target->page.get().note) == target->page.get().note) {
+            if (target->moves.empty() && page_structure::introductionBlocks(target->blocks) != 0 &&
+                Pages::stripWriteHeaders(target->page.get().note) == target->page.get().note) {
                 return reject("no-blocks-moved");
             }
-            const auto planned = page_structure::prepare(target->page.get(), target->blocks, target->moves, pages);
+            auto introduction = AString(args["introduction"].asStringOpt().valueOr("").trim());
+            if (target->introductionOnly && !introduction.empty() &&
+                !std::ranges::any_of(Diary::foldedLinkTargets(introduction), [&](const auto& name) {
+                    const auto* entry = resolveEntry(diary, name);
+                    return entry && shownEntries.contains(entry->id);
+                })) {
+                return reject("introduction-needs-source: read and link an original diary entry supporting the introduction");
+            }
+            const auto planned = page_structure::prepare(target->page.get(), target->blocks, target->moves, pages,
+                                                          page_structure::Validation::COMPLETE, introduction);
             if (const auto* reason = std::get_if<AString>(&planned)) {
                 return reject(*reason);
             }
+            target->introduction = std::move(introduction);
             target->structureReady = true;
             ++result.accepted;
             maintenance_log::log(session, "organizer.structure", { .outcome = "staged", .title = target->page.get().title });
@@ -250,25 +413,25 @@ struct Run {
         if (next.blocks.last() >= target->visibleBlocks) {
             return reject("unread-blocks");
         }
-        std::size_t nextSize = 0;
-        for (const auto block : next.blocks) {
-            nextSize += Pages::bodySize(target->blocks.at(block)) + 2;
-        }
-        if (nextSize > Pages::MAX_BODY_CODEPOINTS) {
-            return reject("selected-blocks-exceed-detail-budget");
-        }
-        const auto overlaps = std::ranges::any_of(target->moves, [&](const auto& assigned) {
-            return &assigned != (existing == target->moves.end() ? nullptr : &*existing) &&
+        const auto conflict = std::ranges::find_if(target->moves, [&](const auto& assigned) {
+            return assigned.title != title &&
                 std::ranges::any_of(next.blocks, [&](auto index) { return std::ranges::binary_search(assigned.blocks, index); });
         });
-        if (overlaps) {
-            return reject("block-already-assigned-to-another-page");
+        if (conflict != target->moves.end()) {
+            return reject("block-already-assigned-to-another-page: {}"_format(conflict->title));
         }
+        auto proposal = target->moves;
         if (existing == target->moves.end()) {
-            target->moves << std::move(next);
+            proposal << std::move(next);
         } else {
-            *existing = std::move(next);
+            proposal[existing - target->moves.begin()] = std::move(next);
         }
+        const auto planned = page_structure::prepare(target->page.get(), target->blocks, proposal, pages,
+                                                      page_structure::Validation::DRAFT);
+        if (const auto* reason = std::get_if<AString>(&planned)) {
+            return reject(*reason);
+        }
+        target->moves = std::move(proposal);
         target->structureReady = false;
         ASet<std::size_t> moved;
         for (const auto& assigned : target->moves) {
@@ -392,7 +555,7 @@ OpenAITools registerTools(Run& run) {
         co_return entry_tools::excerpt(co_await handler(std::move(ctx)), MAX_READ_CODEPOINTS);
     };
     if (std::ranges::any_of(run.targets, [](const auto& target) { return !target.blocks.empty(); })) {
-        return OpenAITools {
+        OpenAITools tools {
           std::move(read), std::move(grep),
           { .name = "next_blocks", .description = "Continue the assigned page catalog from the last visible block.",
             .parameters = { .properties = { { "page", { .description = "Assigned pages/ path opened with diary_read." } },
@@ -407,22 +570,27 @@ OpenAITools registerTools(Run& run) {
                 }
                 co_return run.readStructureBlocks(*target, false);
             } },
-          { .name = "move_blocks", .description = "Assign source blocks to one thematic detail page. Repeating its title replaces the assignment. An empty block string removes it.",
+          { .name = "finish_structure", .description = "Validate and stage the completed plan. Unassigned blocks stay on the original page.",
+            .parameters = { .properties = { { "page", { .description = "Assigned pages/ path." } },
+                                            { "revision", { .description = "Revision from diary_read." } },
+                                            { "introduction", { .description = "Null when the catalog marks an existing introduction. Otherwise, a short self-contained paragraph on the subject and key facts. For an introduction-only repair, read an original diary entry and include its wikilink in the paragraph.", .nullable = true } } },
+                            .required = { "page", "revision", "introduction" } },
+            .handler = [&run](OpenAITools::Ctx ctx) -> AFuture<AString> { co_return run.structure(ctx.args, true); } },
+        };
+        if (!run.targets.front().introductionOnly) {
+            tools.insert({ .name = "move_blocks", .description = "Assign source blocks to one thematic detail page. Repeating its title replaces the assignment. An empty block string removes it.",
             .parameters = { .properties = { { "page", { .description = "Assigned pages/ path." } },
                                             { "revision", { .description = "Revision from diary_read." } },
                                             { "title", { .description = "Canonical title of the detail page." } },
                                             { "topic", { .description = "Shared index title for several phases, or null.", .nullable = true } },
                                             { "period", { .description = "Short heading for the overview, e.g. 2026 or December 2026." } },
-                                            { "summary", { .description = "One sentence guiding the reader to these details, up to 240 characters." } },
+                                            { "summary", { .description = "One factual sentence about this phase (or the entire standalone event), up to 240 characters." } },
+                                            { "topic_summary", { .description = "For a shared topic, one sentence about the whole episode for the parent overview. Use the source language, name the main participants, state what happened and how it developed or ended. Set it on one phase, with the whole episode's period. Null on other moves.", .nullable = true } },
                                             { "blocks", { .description = "Comma-separated block numbers and compact ranges, e.g. 1-4,9,12-15." } } },
-                            .required = { "page", "revision", "title", "topic", "period", "summary", "blocks" } },
-            .handler = [&run](OpenAITools::Ctx ctx) -> AFuture<AString> { co_return run.structure(ctx.args, false); } },
-          { .name = "finish_structure", .description = "Validate and stage the completed plan. Unassigned blocks stay on the original page.",
-            .parameters = { .properties = { { "page", { .description = "Assigned pages/ path." } },
-                                            { "revision", { .description = "Revision from diary_read." } } },
-                            .required = { "page", "revision" } },
-            .handler = [&run](OpenAITools::Ctx ctx) -> AFuture<AString> { co_return run.structure(ctx.args, true); } },
-        };
+                            .required = { "page", "revision", "title", "topic", "period", "summary", "topic_summary", "blocks" } },
+            .handler = [&run](OpenAITools::Ctx ctx) -> AFuture<AString> { co_return run.structure(ctx.args, false); } });
+        }
+        return tools;
     }
     return OpenAITools {
         { .name = "list_new", .description = "List recent source candidates for each assigned page, with a short preview.",
@@ -438,20 +606,21 @@ OpenAITools registerTools(Run& run) {
     };
 }
 
-bool publishStructure(Run& run, const Target& target) {
+AOptional<AString> publishStructure(Run& run, const Target& target) {
     const auto& parent = target.page.get();
     const auto pages = run.diary.pages().list();
     const auto current = std::ranges::find(pages, parent.fileName, &Pages::Page::fileName);
     if (current == pages.end() || current->revision != parent.revision) {
         maintenance_log::log(run.session, "organizer.structure", { .outcome = "rejected", .reason = "stale-revision",
                              .title = parent.title });
-        return false;
+        return {};
     }
-    auto prepared = page_structure::prepare(parent, target.blocks, target.moves, pages);
+    auto prepared = page_structure::prepare(parent, target.blocks, target.moves, pages,
+                                            page_structure::Validation::COMPLETE, target.introduction);
     if (const auto* reason = std::get_if<AString>(&prepared)) {
         maintenance_log::log(run.session, "organizer.structure", { .outcome = "rejected", .reason = *reason,
                              .title = parent.title });
-        return false;
+        return {};
     }
     auto& plan = std::get<page_structure::Plan>(prepared);
     std::ranges::stable_sort(plan.details, std::greater {}, [](const auto& page) {
@@ -491,9 +660,9 @@ bool publishStructure(Run& run, const Target& target) {
         }
     } catch (const AException& e) {
         maintenance_log::log(run.session, "maintenance.error", { .stage = "organizer-structure", .what = e.getMessage() });
-        return false;
+        return {};
     }
-    return true;
+    return std::move(plan.overview);
 }
 
 }   // namespace
@@ -504,7 +673,10 @@ AFuture<Result> run(Diary& diary, Options options) {
     }
     Result result;
     const auto pages = diary.pages().list();
-    auto targets = selectStructureTargets(pages, options.titles);
+    const bool schedule = options.scheduleStructures && options.apply && options.titles.empty();
+    const auto schedulePath = diary.directory() / ".kuni" / "structure_attempts.json";
+    auto attempts = schedule ? readStructureAttempts(schedulePath, pages, options.session) : StructureAttempts {};
+    auto targets = selectStructureTargets(pages, options.titles, attempts);
     const bool restructuring = !targets.empty();
     const auto fresh = restructuring ? AVector<page_view::Source> {} : freshSources(diary, options.entries);
     const auto prompt = restructuring ? prompts().diaryPageStructure : prompts().diaryOrganizer;
@@ -518,18 +690,30 @@ AFuture<Result> run(Diary& diary, Options options) {
     }
     if (targets.empty()) {
         result.stoppedBy = "no-work";
-        maintenance_log::log(options.session, "organizer.done", { .entries = static_cast<int>(fresh.size()),
+        result.completed = true;
+        maintenance_log::log(options.session, "organizer.done", { .outcome = "done", .entries = static_cast<int>(fresh.size()),
                              .stoppedBy = result.stoppedBy });
         co_return result;
+    }
+    if (schedule && restructuring) {
+        std::int64_t order = 0;
+        for (const auto& [name, attempt] : attempts) {
+            order = std::max(order, attempt.order);
+        }
+        const auto& page = targets.front().page.get();
+        attempts[page.fileName] = { .revision = page.revision, .order = order + 1 };
+        writeStructureAttempts(schedulePath, attempts, options.session);
     }
 
     Run turn { .diary = diary, .session = options.session, .pages = pages,
                .targets = targets, .result = result };
     const auto tools = registerTools(turn);
+    const auto reasoning = restructuring ? AOptional<AString>(targets.front().introductionOnly ? "off" : "low")
+                                         : config().llmReasoningEffort;
     const IOpenAIChat::Params params { .systemPrompt = prompt,
                                       .maxOutputTokens = restructuring ? 3'600 : 1'800,
                                       .config = config().llmDiary,
-                                      .reasoningEffort = restructuring ? AOptional<AString>("low") : config().llmReasoningEffort,
+                                      .reasoningEffort = reasoning,
                                       .temperature = 0.f,
                                       .tools = tools.asJson() };
     AJson::Array assigned;
@@ -549,23 +733,24 @@ AFuture<Result> run(Diary& diary, Options options) {
     }
     IOpenAIChat::Session messages { { .role = IOpenAIChat::Message::Role::USER,
                                     .content = json(std::move(assignment)) } };
-    const auto start = std::chrono::steady_clock::now();
-    const auto wallLimit = restructuring ? 280s : WALL_LIMIT;
-    const auto requestLimit = restructuring ? 120'000ms : 60'000ms;
-    const auto requestCount = restructuring ? 16 : MAX_REQUESTS;
-    const auto tokenLimit = restructuring ? STRUCTURE_TOKEN_LIMIT : MAX_TOKENS;
+    const auto deadline = std::chrono::steady_clock::now() + (restructuring ? STRUCTURE_WALL_LIMIT : WALL_LIMIT);
     int structureRetries = 0;
-    result.stoppedBy = "request-budget";
+    RepeatedSteps repeatedSteps;
+    const auto stalled = [&](AStringView reason) {
+        result.stoppedBy = "no-progress";
+        maintenance_log::log(options.session, "organizer.stalled", { .reason = AString(reason),
+                             .title = targets.front().page.get().title });
+    };
     try {
-        for (; result.requests < requestCount;) {
-            const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
-                start + wallLimit - std::chrono::steady_clock::now());
+        for (;;) {
+            const auto remaining =
+                std::chrono::ceil<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
             if (remaining <= 0ms) {
                 result.stoppedBy = "time-budget";
                 break;
             }
             ++result.requests;
-            auto response = co_await options.openAI->chat(params, messages).withTimeout(std::min(remaining, requestLimit));
+            auto response = co_await options.openAI->chat(params, messages).withTimeout(remaining);
             result.tokens += response.usage.total_tokens;
             if (response.choices.empty()) {
                 result.stoppedBy = "empty-response";
@@ -574,11 +759,16 @@ AFuture<Result> run(Diary& diary, Options options) {
             auto& choice = response.choices.front();
             const auto calls = static_cast<int>(choice.message.tool_calls.size());
             if (calls == 0) {
-                if (restructuring && structureRetries < 2 &&
-                    result.requests < requestCount && result.tokens < tokenLimit) {
+                if (restructuring && choice.finish_reason == "length" && repeatedSteps.recordOutputLimit(targets)) {
+                    stalled("repeated-output-limit");
+                    break;
+                }
+                if (restructuring && structureRetries < 2) {
                     ++structureRetries;
                     messages << IOpenAIChat::Message { .role = IOpenAIChat::Message::Role::USER,
-                      .content = "The structure plan is still open. Move one topic from the visible blocks with move_blocks, "
+                      .content = targets.front().introductionOnly
+                        ? "Read the relevant sources and use finish_structure to submit the missing introduction."
+                        : "The structure plan is still open. Move one topic from the visible blocks with move_blocks, "
                                  "or get the next catalog window with next_blocks. When the complete catalog has been reviewed "
                                  "and the overview fits, call finish_structure." };
                     continue;
@@ -588,8 +778,8 @@ AFuture<Result> run(Diary& diary, Options options) {
                     choice.finish_reason == "stop" && result.toolCalls ? "complete" : "incomplete";
                 break;
             }
-            if (calls > MAX_TOOL_CALLS - result.toolCalls) {
-                result.stoppedBy = "tool-budget";
+            if (repeatedSteps.record(targets, choice.message.tool_calls)) {
+                stalled("repeated-tool-calls");
                 break;
             }
             result.toolCalls += calls;
@@ -604,16 +794,18 @@ AFuture<Result> run(Diary& diary, Options options) {
                 result.stoppedBy = "complete";
                 break;
             }
-            if (result.tokens >= tokenLimit) {
-                result.stoppedBy = "token-budget";
-                break;
-            }
         }
     } catch (const AException& e) {
-        result.stoppedBy = "model-error";
-        maintenance_log::log(options.session, "maintenance.error", { .stage = "organizer", .what = e.getMessage() });
+        if (std::chrono::steady_clock::now() >= deadline) {
+            result.stoppedBy = "time-budget";
+        } else {
+            result.stoppedBy = "model-error";
+            maintenance_log::log(options.session, "maintenance.error",
+                                 { .stage = "organizer", .what = e.getMessage() });
+        }
     }
 
+    result.completed = !restructuring && result.stoppedBy == "complete";
     for (auto& target : targets) {
         if (restructuring) {
             if (!target.structureReady && !target.moves.empty() && target.visibleBlocks == target.blocks.size() &&
@@ -624,7 +816,20 @@ AFuture<Result> run(Diary& diary, Options options) {
                 maintenance_log::log(options.session, "organizer.structure", { .outcome = "staged",
                                      .reason = "validated-on-stop", .title = target.page.get().title });
             }
-            if (target.structureReady && options.apply && !publishStructure(turn, target)) {
+            if (!target.structureReady) {
+                continue;
+            }
+            if (!options.apply) {
+                result.completed = true;
+                continue;
+            }
+            if (const auto overview = publishStructure(turn, target)) {
+                result.completed = true;
+                if (schedule) {
+                    completeStructureAttempt(schedulePath, attempts, diary.pages(), target.page.get(), *overview,
+                                             options.session);
+                }
+            } else {
                 result.stoppedBy = "structure-write-failed";
             }
             continue;
@@ -635,6 +840,7 @@ AFuture<Result> run(Diary& diary, Options options) {
         const auto& page = target.page.get();
         const auto body = page_lifecycle::appendOrganizerEvidence(diary.directory(), page, target.proposed);
         if (!body) {
+            result.completed = false;
             maintenance_log::log(options.session, "organizer.page", { .reason = "source-changed", .title = page.title });
             continue;
         }
@@ -648,11 +854,16 @@ AFuture<Result> run(Diary& diary, Options options) {
                                  .bodyAfter = static_cast<int>(page_tools::lengthInCodepoints(*body)),
                                  .citationsWritten = static_cast<int>(target.proposed.size()) });
         } else if (written == Pages::WriteBodyResult::STALE || written == Pages::WriteBodyResult::TOO_LARGE) {
+            result.completed = false;
             maintenance_log::log(options.session, "organizer.page", { .reason = written == Pages::WriteBodyResult::STALE
                 ? AString("stale-revision") : AString("page-body-too-large"), .title = page.title });
         }
     }
-    maintenance_log::log(options.session, "organizer.done", { .attempts = result.requests,
+    if (!result.completed && result.stoppedBy == "complete") {
+        result.stoppedBy = "page-write-failed";
+    }
+    maintenance_log::log(options.session, "organizer.done", { .outcome = result.completed ? "done" : "pending",
+                         .attempts = result.requests,
                          .entries = static_cast<int>(fresh.size()), .pagesCreated = static_cast<int>(result.createdTitles.size()),
                          .pagesUpdated = static_cast<int>(result.updatedTitles.size()),
                          .applied = options.apply, .stoppedBy = result.stoppedBy, .toolCalls = result.toolCalls,
