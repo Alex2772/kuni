@@ -616,7 +616,7 @@ TEST_F(WorkerDiaryInjectionTest, StreamingReasoningReplaysBeforeDispatchingActio
             if (mCaptured.size() == 1) {
                 auto stream = makeToolCallResponse("draft_action", "{}");
                 auto finalResponse = *stream->response;
-                stream->response = {};
+                stream->response = IOpenAIChat::Response{};
                 auto completed = ManualFuture<>::create();
                 stream->completed = completed.future;
                 AThread::current()->enqueue([&, stream, completed = std::move(completed),
