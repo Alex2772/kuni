@@ -609,7 +609,8 @@ static int pagesPassCmd(AStringVector args) {
                                               .openAI = _<IOpenAIChat>(openAI),
                                               .session = session,
                                               .dryRun = dryRun,
-                                              .limit = limit };
+                                              .limit = limit,
+                                              .draftWithOrganizer = config().diaryPageOrganizer };
         auto future = page_lifecycle::runPass(std::move(options), diary);
         while (!future.hasResult()) {
             gEventLoop.iteration();

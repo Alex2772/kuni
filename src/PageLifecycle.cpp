@@ -7,6 +7,7 @@
 
 #include "PageEvidence.h"
 #include "PageResolver.h"
+#include "DiaryOrganizer.h"
 #include "PageView.h"
 #include "config.h"
 #include "prompts.h"
@@ -47,7 +48,8 @@ AJSON_FIELDS(
 
 AJSON_FIELDS(
     page_lifecycle::State::Name,
-    AJSON_FIELDS_ENTRY(spellings) AJSON_FIELDS_ENTRY(spellingCounts) AJSON_FIELDS_ENTRY(entries) AJSON_FIELDS_ENTRY(lastListed))
+    AJSON_FIELDS_ENTRY(spellings) AJSON_FIELDS_ENTRY(spellingCounts) AJSON_FIELDS_ENTRY(entries) AJSON_FIELDS_ENTRY(lastListed)(
+        lastDraftAttempt, "lastDraftAttempt", AJsonFieldFlags::OPTIONAL))
 
 // the ownership fingerprints ride with the OPTIONAL flag: a state file written before they existed must keep
 // reading (a missing field leaves the record empty, and an empty record counts as hand-made)
@@ -1103,9 +1105,21 @@ AFuture<PassResult> runPass(PassOptions options, Diary& diary) {
         }
     }
 
+    // -------- scanned: everything processed this run, the given-up entries included; --discover leaves the
+    // entries it could not extract unscanned, so the nightly pass retries them
+    for (const auto& extraction : extracted) {
+        state.scanned << extraction.row->noteName;
+    }
+    if (options.discover) {
+        for (const auto& row : rows) {
+            if (!state.entryFailures.contains(row.noteName)) {
+                state.scanned << row.noteName;
+            }
+        }
+    }
+
     // -------- page creation: unmatched names that PAGE_ENTRIES_MIN or more entries mention and that no page
-    // covers. The page is built by code from the digest pyramid (page_view::build) — no model writes a page, and
-    // nothing here writes into the digests folder: the pyramid is only read.
+    // covers. In organizer mode these groups stay queued until an overview has been validated.
     AVector<std::pair<AString, AString>> creations;   // (folded key, display title)
     for (auto& [folded, group] : state.names) {
         if (static_cast<int>(group.entries.size()) >= PAGE_ENTRIES_MIN) {
@@ -1113,6 +1127,9 @@ AFuture<PassResult> runPass(PassOptions options, Diary& diary) {
         }
     }
     std::sort(creations.begin(), creations.end(), [&](const auto& a, const auto& b) {
+        if (options.draftWithOrganizer && state.names.at(a.first).lastDraftAttempt != state.names.at(b.first).lastDraftAttempt) {
+            return state.names.at(a.first).lastDraftAttempt < state.names.at(b.first).lastDraftAttempt;
+        }
         const auto entriesOf = [&](const AString& key) {
             return state.names.contains(key) ? state.names.at(key).entries.size() : std::size_t { 0 };
         };
@@ -1122,20 +1139,26 @@ AFuture<PassResult> runPass(PassOptions options, Diary& diary) {
         return a.first < b.first;
     });
 
-    // what the builder draws from: the whole pyramid and every entry, all read-only
+    // The local fallback renders the digest pyramid. The organizer reads originals on demand.
     page_view::Digests sources;
-    const auto& pendingDigests = diary.memoryUpdates().pendingNoteNames;
-    for (const auto& digest : Digests(Digests::Init { .diaryDir = options.diaryDir }).list()) {
-        sources.digests << page_view::Source { .note = digest.fileName, .level = digest.level,
-            .text = pendingDigests.contains(digest.fileName) ? AString() : digest.text,
-            .revision = digest.appliedUpdates.join(" ") };
-    }
-    for (auto& row : rows) {
-        if (!row.memoryUpdate) {
-            sources.entries << page_view::Source { .note = row.noteName, .level = 0, .text = std::move(row.body) };
+    if (!options.draftWithOrganizer) {
+        const auto& pendingDigests = diary.memoryUpdates().pendingNoteNames;
+        for (const auto& digest : Digests(Digests::Init { .diaryDir = options.diaryDir }).list()) {
+            sources.digests << page_view::Source { .note = digest.fileName, .level = digest.level,
+                .text = pendingDigests.contains(digest.fileName) ? AString() : digest.text,
+                .revision = digest.appliedUpdates.join(" ") };
+        }
+        for (auto& row : rows) {
+            if (!row.memoryUpdate) {
+                sources.entries << page_view::Source { .note = row.noteName, .level = 0, .text = std::move(row.body) };
+            }
         }
     }
 
+    if (options.draftWithOrganizer && !creations.empty()) {
+        saveState(options.diaryDir, state);
+    }
+    const auto draftDeadline = std::chrono::steady_clock::now() + 10min;
     int created = 0;
     for (const auto& [folded, title] : creations) {
         if (created >= static_cast<int>(MAX_PAGES_PER_PASS)) {
@@ -1149,7 +1172,7 @@ AFuture<PassResult> runPass(PassOptions options, Diary& diary) {
         if (!state.names.contains(folded)) {
             continue;   // the group dissolved: a page created above claimed one of its spellings
         }
-        if (resolver.ambiguous(title)) {
+        if (resolver.ambiguous(title) || resolver.hasQualifiedName(title)) {
             continue;
         }
         if (folds.contains(folded) || folds.contains(titleFold)) {
@@ -1172,10 +1195,46 @@ AFuture<PassResult> runPass(PassOptions options, Diary& diary) {
             aliases << spelling;
         }
 
-        // The body quotes the sources that name the subject. When the upper layers are sparse the builder
-        // uses a lower digest or an original entry for the introduction.
         const page_view::Subject subject { .title = title, .aliases = aliases };
-        auto body = page_view::build(subject, pages, sources);
+        AString body;
+        if (options.draftWithOrganizer) {
+            if (std::chrono::steady_clock::now() >= draftDeadline) {
+                ++result.draftsPending;
+                break;
+            }
+            const auto file = Diary::sanitizeFileName(title);
+            if (file.empty() || resolver.resolve(file) || resolver.ambiguous(file)) {
+                continue;
+            }
+            // The assignment is deliberately conservative. An extracted synonym on its
+            // own is only a search hint, never proof that two subjects coincide.
+            AStringVector notes(group.entries.begin(), group.entries.end());
+            std::ranges::sort(notes, std::greater {});
+            state.names.at(folded).lastDraftAttempt = now;
+            auto draft = co_await diary_organizer::run(diary, diary_organizer::Options {
+                .openAI = options.openAI, .session = session, .entries = std::move(notes),
+                .candidate = Pages::Page { .title = title, .fileName = file, .revision = "new" },
+            });
+            result.requests += draft.requests;
+            if (draft.draft.empty()) {
+                ++result.draftsPending;
+                if (draft.stoppedBy == "model-error" || draft.stoppedBy == "time-budget") {
+                    break;
+                }
+                continue;
+            }
+            body = std::move(draft.draft);
+            // Keep only aliases explicitly attested as labels of this subject.
+            aliases.erase(std::remove_if(aliases.begin(), aliases.end(), [&](const auto& alias) {
+                const auto link = "[[{}|{}]]"_format(title, alias);
+                return std::ranges::none_of(group.entries, [&](const auto& note) {
+                    const auto* entry = diary.entryByNoteName(note);
+                    return entry && entry->freeformBody.contains(link);
+                });
+            }), aliases.end());
+        } else {
+            body = page_view::build(subject, pages, sources);
+        }
         if (body.empty()) {
             maintenance_log::log(session, "page.write_rejected", { .reason = "page-without-overview", .title = title });
             continue;
@@ -1188,7 +1247,14 @@ AFuture<PassResult> runPass(PassOptions options, Diary& diary) {
         }
         // the harness writes a page only at creation, and only where no page stands: the title was resolved as
         // unmatched above, so a hand-edited page file stays byte-identical
-        diary.pages().save(page);
+        if (options.draftWithOrganizer) {
+            const auto current = diary.pages().list();
+            const PageResolver latest(current);
+            if (latest.resolve(title) || latest.ambiguous(title) || latest.hasQualifiedName(title)) {
+                continue;
+            }
+        }
+        diary.pages().create(page);
         ++created;
         ++result.pagesCreated;
         result.createdTitles << page.title;
@@ -1217,6 +1283,9 @@ AFuture<PassResult> runPass(PassOptions options, Diary& diary) {
         }
         state.names.erase(folded);
         dissolveResolvedNames(state, folds, page.title);
+        if (options.draftWithOrganizer) {
+            saveState(options.diaryDir, state);
+        }
     }
 
     // -------- the list for the next dump: grown pages and candidates she has not heard from in time
@@ -1298,19 +1367,6 @@ AFuture<PassResult> runPass(PassOptions options, Diary& diary) {
         result.candidatesTitles = state.pending.candidateNames();
         maintenance_log::log(
             session, "pages.list_enqueued", { .grownTitles = result.grownTitles, .candidatesTitles = result.candidatesTitles });
-    }
-
-    // -------- scanned: everything processed this run, the given-up entries included; --discover leaves the
-    // entries it could not extract unscanned, so the nightly pass retries them
-    for (const auto& extraction : extracted) {
-        state.scanned << extraction.row->noteName;
-    }
-    if (options.discover) {
-        for (const auto& row : rows) {
-            if (!state.entryFailures.contains(row.noteName)) {
-                state.scanned << row.noteName;
-            }
-        }
     }
 
     // the entries left for the next pass: the extraction failed (transport or unparsable) or the failure guard

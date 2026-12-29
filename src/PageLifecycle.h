@@ -157,6 +157,7 @@ struct State {
         AVector<int> spellingCounts;   ///< occurrences, parallel to `spellings`.
         ASet<AString> entries;         ///< note names mentioning the name.
         std::int64_t lastListed = 0;   ///< unix seconds it was last listed as a candidate; 0 = never.
+        std::int64_t lastDraftAttempt = 0;
     };
 
     struct Page {
@@ -264,6 +265,7 @@ struct PassOptions {
      *       failed extraction stay unscanned, so the nightly pass retries them.
      */
     bool discover = false;
+    bool draftWithOrganizer = false;
 
     /**
      * @brief Failed requests in a row that stop the pass (0 = {@link MAX_CONSECUTIVE_FAILURES}).
@@ -283,6 +285,7 @@ struct PassResult {
     int entriesScanned = 0;   ///< entries the pass processed (extracted or given up).
     int requests = 0;         ///< chat requests the pass made (extraction and drafts).
     int pagesCreated = 0;     ///< pages the harness created.
+    int draftsPending = 0;
     AStringVector createdTitles;
     AStringVector grownTitles;        ///< pages enqueued as grown (the list, not the whole pool).
     AStringVector candidatesTitles;   ///< names enqueued as candidates (the list, not the whole pool).

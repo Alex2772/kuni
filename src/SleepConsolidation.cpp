@@ -181,9 +181,13 @@ AFuture<Outcome> consolidateDiary(Diary& diary, _<IOpenAIChat> openAI, maintenan
     // the local Clang 22 crashed on the same copy. The session is owned by this frame now.
     const auto diaryDir = diary.directory();
     Outcome outcome;
+    const auto useOrganizer = config().diaryPageOrganizer;
+    bool draftsPending = false;
     try {
         const auto pass = co_await page_lifecycle::runPass(
-          page_lifecycle::PassOptions { .diaryDir = diaryDir, .openAI = openAI, .session = session }, diary);
+          page_lifecycle::PassOptions { .diaryDir = diaryDir, .openAI = openAI, .session = session,
+                                        .draftWithOrganizer = useOrganizer }, diary);
+        draftsPending = pass.draftsPending > 0;
         outcome.memory.createdPages = pageFileStems(pass.createdTitles);
     } catch (const AException& e) {
         maintenance_log::log(session, "maintenance.error", { .stage = "pages.pass", .what = e.getMessage() });
@@ -204,7 +208,7 @@ AFuture<Outcome> consolidateDiary(Diary& diary, _<IOpenAIChat> openAI, maintenan
         diary.invalidateLinkIndex();
         // Alex2772 (13 Dec 2026): the refresh runs after the pyramid, over the digests this night wrote; a
         // refresh that fails does not fail the sleep.
-        const auto useOrganizer = config().diaryPageOrganizer;
+
         try {
             if (useOrganizer) {
                 const auto organized = co_await diary_organizer::run(diary, diary_organizer::Options {
@@ -217,6 +221,20 @@ AFuture<Outcome> consolidateDiary(Diary& diary, _<IOpenAIChat> openAI, maintenan
                 outcome.memory.rebuiltPages = pageFileStems(organized.updatedTitles);
                 outcome.organizerStoppedBy = organized.stoppedBy;
                 outcome.organizerCompleted = organized.completed;
+                if (organized.completed && !organized.createdTitles.empty()) {
+                    const auto updates = co_await diary_organizer::run(diary, diary_organizer::Options {
+                        .openAI = openAI, .session = session, .apply = true, .updatesOnly = true,
+                    });
+                    outcome.memory.rebuiltPages << pageFileStems(updates.updatedTitles);
+                    if (!updates.completed) {
+                        outcome.organizerStoppedBy = updates.stoppedBy;
+                        outcome.organizerCompleted = false;
+                    }
+                }
+                if (draftsPending && outcome.organizerCompleted) {
+                    outcome.organizerStoppedBy = "drafts-pending";
+                    outcome.organizerCompleted = false;
+                }
             } else {
                 const auto refresh = co_await page_lifecycle::refreshPages(
                   page_lifecycle::RefreshOptions { .diaryDir = diaryDir,

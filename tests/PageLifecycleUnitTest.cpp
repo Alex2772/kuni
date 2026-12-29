@@ -702,6 +702,92 @@ TEST(PageLifecycleUnit, RewrittenPageCountsFromZero) {
     EXPECT_EQ(f.state().pages.at("лиса").newEntries, 0);
 }
 
+TEST(PageLifecycleUnit, NewOverviewRequiresReadSourcesAndSurvivesRejectedDraft) {
+    MaintenanceJournalGuard guard("pages_overview.jsonl");
+    Fixture f("pages_overview_diary");
+    f.saveEntry(BASE, "Лиса собрала телескоп в обсерватории.");
+    f.saveEntry(BASE + 1, "Лиса измерила орбиту кометы в воскресенье.");
+    f.saveEntry(BASE + 2, "Лиса построила карту созвездий во вторник.");
+    auto state = f.state();
+    auto& candidate = state.names["лиса"];
+    candidate.spellings << "Лиса";
+    candidate.spellingCounts << 3;
+    for (const auto& entry : f.diary.list()) {
+        state.scanned << entry.fileStemOrId();
+        candidate.entries << entry.fileStemOrId();
+    }
+    page_lifecycle::saveState(f.diaryDir, state);
+    const auto call = [](AString id, AString name, AJson::Object args) {
+        return IOpenAIChat::Message::ToolCall {
+            .id = std::move(id), .type = "function",
+            .function = { .name = std::move(name), .arguments = AJson::toString(AJson(std::move(args))) },
+        };
+    };
+    const auto answer = [](AVector<IOpenAIChat::Message::ToolCall> calls) {
+        auto streaming = makeStreamingResponse({});
+        auto response = *streaming->response;
+        response.choices.first().message.tool_calls = std::move(calls);
+        response.choices.first().finish_reason = "tool_calls";
+        streaming->response.raw = std::move(response);
+        return streaming;
+    };
+    const auto article = [&](AString id) {
+        return call(std::move(id), "write_overview", {
+            { "page", "pages/Лиса" }, { "revision", "new" },
+            { "body", "Лиса собрала телескоп и измерила орбиту кометы." },
+            { "sources", AJson::Array { "{}"_format(BASE), "{}"_format(BASE + 1) } },
+        });
+    };
+    EXPECT_CALL(*f.openAI, chatStreaming)
+        .WillOnce([&](auto, auto) { return answer({ article("unread") }); })
+        .WillOnce([&](auto, auto messages) {
+            EXPECT_TRUE(messages.last().content.contains("read_original_source"));
+            return makeStreamingResponse({});
+        })
+        .WillOnce([&](auto, auto) {
+            return answer({ call("first", "diary_read", { { "note", "{}"_format(BASE) } }),
+                            call("second", "diary_read", { { "note", "{}"_format(BASE + 1) } }) });
+        })
+        .WillOnce([&](auto, auto) { return answer({ article("verified") }); });
+    EXPECT_EQ(f.pass({ .draftWithOrganizer = true }).draftsPending, 1);
+    EXPECT_TRUE(f.diary.pages().list().empty());
+    EXPECT_TRUE(f.state().names.contains("лиса"));
+    ASSERT_EQ(f.pass({ .draftWithOrganizer = true }).pagesCreated, 1);
+    const auto page = f.diary.pages().list().first();
+    EXPECT_TRUE(page.note.startsWith("Лиса собрала телескоп"));
+    EXPECT_EQ(Diary::foldedLinkTargets(page.note).size(), 2);
+    EXPECT_EQ(f.state().pages.at("лиса").ownedBodyFp, page_lifecycle::bodyFingerprint(page.note));
+    EXPECT_EQ(f.pass({ .draftWithOrganizer = true }).requests, 0);
+
+    const auto write = [&](AString id, AString body) {
+        return call(std::move(id), "write_overview", {
+            { "page", "pages/Лиса" }, { "revision", page.revision }, { "body", std::move(body) },
+            { "sources", AJson::Array { "{}"_format(BASE + 2) } },
+        });
+    };
+    EXPECT_CALL(*f.openAI, chatStreaming)
+        .WillOnce([&](auto, auto) {
+            return answer({ call("page", "diary_read", { { "note", "pages/Лиса" } }),
+                            call("third", "diary_read", { { "note", "{}"_format(BASE + 2) } }) });
+        })
+        .WillOnce([&](auto, auto) {
+            return answer({ write("lost", "Лиса построила карту созвездий.") });
+        })
+        .WillOnce([&](auto, auto messages) {
+            EXPECT_TRUE(messages.last().content.contains("preserve_existing_link"));
+            return answer({ write("full", page.note + "\nЛиса также построила карту созвездий.") });
+        });
+    const auto update = util::await_synchronously(diary_organizer::run(f.diary, {
+        .openAI = f.openAI, .apply = true, .titles = { "Лиса" },
+    }));
+    ASSERT_TRUE(update.completed);
+    EXPECT_EQ(update.rejected, 1);
+    EXPECT_EQ(update.updatedTitles, AStringVector({ "Лиса" }));
+    const auto updated = f.diary.pages().list().first();
+    EXPECT_TRUE(updated.note.contains("карту созвездий"));
+    EXPECT_EQ(Diary::foldedLinkTargets(updated.note).size(), 3);
+}
+
 TEST(PageLifecycleUnit, OrganizerReusesToolMessagesAndPublishesOnlyReadCitations) {
     MaintenanceJournalGuard guard("pages_organizer_tools.jsonl");
     Fixture f("pages_organizer_tools_diary");
@@ -745,7 +831,7 @@ TEST(PageLifecycleUnit, OrganizerReusesToolMessagesAndPublishesOnlyReadCitations
     {
         testing::InSequence order;
         EXPECT_CALL(*f.openAI, chatStreaming).WillOnce([&](IOpenAIChat::Params params, IOpenAIChat::Session messages) {
-            EXPECT_EQ(params.tools.asArray().size(), 4);
+            EXPECT_EQ(params.tools.asArray().size(), 5);
             EXPECT_EQ(messages.size(), 1);
             return answer({ call("list", "list_new", {}), call("page", "diary_read", { { "note", "pages/Лиса" } }),
                             call("entry", "diary_read", { { "note", "./" + sourceName } }) },
