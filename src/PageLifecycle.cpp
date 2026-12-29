@@ -6,6 +6,7 @@
 #include "PageLifecycle.h"
 
 #include "PageEvidence.h"
+#include "PageResolver.h"
 #include "PageView.h"
 #include "config.h"
 #include "prompts.h"
@@ -567,14 +568,20 @@ AVector<EntryRow> snapshotEntries(const Diary& diary) {
  */
 AMap<AString, AString> pageFoldsOf(const AVector<Pages::Page>& pages) {
     AMap<AString, AString> result;
+    const PageResolver resolver(pages);
     for (const auto& page : pages) {
         const auto titleFold = foldSpelling(page.title);
-        result.emplace(titleFold, titleFold);
-        for (const auto& alias : page.aliases) {
-            result.emplace(foldSpelling(alias), titleFold);
-        }
+        result[titleFold] = titleFold;
         if (!page.fileName.empty()) {
-            result.emplace(foldSpelling(page.fileName), titleFold);
+            result[foldSpelling(page.fileName)] = titleFold;
+        }
+    }
+    for (const auto& page : pages) {
+        for (const auto& alias : page.aliases) {
+            const auto owner = resolver.resolve(alias);
+            if (owner && &pages[*owner] == &page) {
+                result.emplace(foldSpelling(alias), foldSpelling(page.title));
+            }
         }
     }
     return result;
@@ -871,6 +878,7 @@ AFuture<PassResult> runPass(PassOptions options, Diary& diary) {
     auto rows = snapshotEntries(diary);
     const auto pages = diary.pages().list();
     auto folds = pageFoldsOf(pages);
+    const PageResolver resolver(pages);
 
     ASet<AString> existingNoteNames;
     for (const auto& row : rows) {
@@ -1075,6 +1083,9 @@ AFuture<PassResult> runPass(PassOptions options, Diary& diary) {
                         }
                     }
                 }
+                if (matched.empty() && resolver.ambiguous(item.name)) {
+                    continue;
+                }
                 if (matched.empty()) {
                     auto& group = state.names[folded.folded];
                     mergeItem(group, folded);
@@ -1137,6 +1148,9 @@ AFuture<PassResult> runPass(PassOptions options, Diary& diary) {
         const auto titleFold = foldSpelling(title);
         if (!state.names.contains(folded)) {
             continue;   // the group dissolved: a page created above claimed one of its spellings
+        }
+        if (resolver.ambiguous(title)) {
+            continue;
         }
         if (folds.contains(folded) || folds.contains(titleFold)) {
             state.names.erase(folded);

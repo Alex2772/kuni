@@ -3,6 +3,7 @@
 // replacement semantics, the Users: line validation and the entry attachment.
 //
 
+#include "PageResolver.h"
 #include "Pages.h"
 #include "Diary.h"
 #include "PageStructure.h"
@@ -1152,4 +1153,22 @@ TEST(PagesUnit, SavePathJournalsPageWrittenAndDumpSaved) {
     EXPECT_EQ(saved[1]["pages_updated"].asLongInt(), 1);
     EXPECT_EQ(saved[1]["pieces_rejected"].asLongInt(), 1);
     EXPECT_TRUE(saved[0]["seconds"].isNumber());
+}
+
+TEST(PagesUnit, AmbiguousAliasesDoNotAttachAnIdentityToAnotherPage) {
+    const AVector<Pages::Page> pages {
+        { .title = "River", .aliases = { "Painter (@brush)" } },
+        { .title = "Painter (42)", .aliases = { "Painter", "@brush" },
+          .properties = { { .key = "id", .value = "42" } } },
+        { .title = "Studio", .aliases = { "workshop" } },
+    };
+    const PageResolver resolver(pages);
+    EXPECT_TRUE(resolver.ambiguous("Painter"));
+    EXPECT_FALSE(resolver.resolve("Painter"));
+    ASSERT_TRUE(resolver.resolve("Painter", 42));
+    EXPECT_EQ(*resolver.resolve("Painter", 42), 1);
+    EXPECT_FALSE(resolver.resolve("Painter", 43));
+    const auto checked = resolver.check("[[River|Painter]] [[@brush]] [[workshop]] [[unlisted]]");
+    EXPECT_EQ(checked.conflicts.size(), 1);
+    EXPECT_EQ(checked.text, "Painter [[Painter (42)|@brush]] [[Studio|workshop]] [[unlisted]]");
 }

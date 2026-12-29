@@ -4,6 +4,7 @@
 // sidecar embedding. See PyramidBuild.h.
 //
 
+#include "PageResolver.h"
 #include "PyramidBuild.h"
 
 #include "Digests.h"
@@ -533,6 +534,7 @@ AString pagesBlock(const AVector<Pages::Page>& pages, AStringView sourcesText) {
     if (pages.empty()) {
         return {};
     }
+    const PageResolver resolver(pages);
     AVector<const Pages::Page*> ordered;
     ordered.reserve(pages.size());
     for (const auto& page : pages) {
@@ -547,11 +549,17 @@ AString pagesBlock(const AVector<Pages::Page>& pages, AStringView sourcesText) {
     std::size_t total = codepointLength(block);
     for (const auto* page : ordered) {
         AString line = "- {}"_format(page->title);
-        if (!page->aliases.empty()) {
-            const auto shown =
-              std::min(page->aliases.size(), GLOSSARY_ALIASES_SHOWN);
-            const AStringVector aliases(page->aliases.begin(),
-                                        page->aliases.begin() + static_cast<std::ptrdiff_t>(shown));
+        AStringVector aliases;
+        for (const auto& alias : page->aliases) {
+            const auto owner = resolver.resolve(alias);
+            if (owner && &pages[*owner] == page) {
+                aliases << alias;
+                if (aliases.size() == GLOSSARY_ALIASES_SHOWN) {
+                    break;
+                }
+            }
+        }
+        if (!aliases.empty()) {
             line = "- {} — {}"_format(page->title, aliases.join(", "));
         }
         const auto length = codepointLength(line);
@@ -935,6 +943,8 @@ AFuture<DigestOutcome> buildOne(Ctx& ctx, int level, int n, const AVector<Item>&
         userPrompt = "## Verified memory updates\n" + memory_updates::render(outcome.updates) + "\n" +
                      memory_update::apply(userPrompt, replacements);
     }
+    const PageResolver resolver(ctx.pages);
+    userPrompt = resolver.check(userPrompt).text;
     auto systemPrompt = systemPromptFor(level, ctx.pages, userPrompt, sources.size());
     if (!outcome.updates.empty()) {
         systemPrompt += "\nVerified memory updates take precedence for current claims. Keep the chronology of "
@@ -965,6 +975,14 @@ AFuture<DigestOutcome> buildOne(Ctx& ctx, int level, int n, const AVector<Item>&
                 continue;
             }
             break;
+        }
+        const auto checked = resolver.check(parsed->body);
+        if (!checked.conflicts.empty() && attempts < MAX_ATTEMPTS && !ctx.budget.exhausted()) {
+            userPrompt += "\nAmbiguous or contradictory links in your answer: {}. Use a verified destination "
+                          "or plain text for these mentions."_format(checked.conflicts.join(", "));
+            kept = std::move(*parsed);
+            ++outcome.linksRetried;
+            continue;
         }
         if (brokenLinks(raw.content).empty()) {
             kept = std::move(*parsed);
@@ -1054,7 +1072,7 @@ AFuture<DigestOutcome> buildOne(Ctx& ctx, int level, int n, const AVector<Item>&
     // occurrence of an existing page's title the model left bare (aliases behind misc.linkify_page_aliases) — the
     // links must not depend on the model alone. The text is applied to the body only: the title line and the
     // `## Sources` section stay as they are.
-    body = page_tools::normalizeLinks(ctx.diary, body);
+    body = resolver.check(body).text;
     const auto modelLinks = countWikilinks(title) + countWikilinks(body);
     body = page_tools::linkifyPageTitles(body, ctx.pages, config().linkifyPageAliases);
     outcome.linksModel = static_cast<int>(modelLinks);
