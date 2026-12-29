@@ -117,7 +117,7 @@ private:
     static void claim(AMap<Key, Match>& index, const Key& key, std::size_t page) {
         auto [it, inserted] = index.try_emplace(key, page);
         if (!inserted && it->second && *it->second != page) {
-            it->second = {};
+            it->second.reset();
         }
     }
 
