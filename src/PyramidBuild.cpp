@@ -18,6 +18,8 @@
 #include "util/frontmatter.h"
 #include "util/publish_file.h"
 #include "util/visible_text.h"
+#include "util/tokenize.h"
+#include "util/stop_words.h"
 
 #include <AUI/Common/AByteBuffer.h>
 #include <AUI/IO/AFileInputStream.h>
@@ -659,8 +661,16 @@ AString buildPrompt(const AVector<Item>& sources) {
     const auto per = std::min<std::size_t>(
       PER_SOURCE_CAP, std::max<std::size_t>(1200, PROMPT_CAP / std::max<std::size_t>(sources.size(), 1)));
     AString prompt;
+    AMap<AString, AString> seenDigests;
     std::size_t total = 0;
     for (const auto& source : sources) {
+        if (source.id.startsWith("digest-")) {
+            const auto [it, first] = seenDigests.try_emplace(source.body, source.id);
+            if (!first) {
+                prompt += "\n\n### источник {}\nДублирует {}."_format(source.id, it->second);
+                continue;
+            }
+        }
         auto body = truncateCodepoints(util::trimAscii(AStringView(source.body)), per);
         if (total + codepointLength(body) > PROMPT_CAP) {
             body = truncateCodepoints(body, std::max<std::size_t>(400, PROMPT_CAP - total));
@@ -1791,16 +1801,69 @@ std::size_t pickSeedIndex(std::size_t count, std::default_random_engine& random)
     return std::uniform_int_distribution<std::size_t>(0, count - 1)(random);
 }
 
+// Compute document frequency only over the uncovered batch. Repeated participants lose
+// their influence, while a shared rare term or note distinguishes close neighbours.
+class TopicSignals {
+public:
+    explicit TopicSignals(const AVector<AStringView>& texts) {
+        for (auto text : texts) {
+            ASet<AString> terms;
+            for (const auto& word : util::tokenize(text)) {
+                if (word.size() >= 3 && !util::STOP_WORDS.contains(word) &&
+                    !Digests::isAllDigits(word)) {
+                    terms << word;
+                }
+            }
+            for (const auto& link : Diary::foldedLinkTargets(text)) {
+                terms << "[[" + link;
+            }
+            for (const auto& term : terms) {
+                ++mFrequency[term];
+            }
+            mTerms << std::move(terms);
+        }
+    }
+
+    float similarity(std::size_t a, std::size_t b, float cosine) const {
+        if (cosine < MIN_NIGHTLY_PAIR_COSINE || mTerms.size() < 2 * MIN_NIGHTLY_SOURCES) {
+            return cosine;
+        }
+        const auto& left = mTerms[a];
+        const auto& right = mTerms[b];
+        float support = 0.f;
+        for (const auto& term : left) {
+            if (right.contains(term)) {
+                const auto frequency = mFrequency.at(term);
+                const auto idf = std::log(static_cast<float>(mTerms.size()) / frequency);
+                support += term.startsWith("[[") ? 2.f * idf : idf;
+            }
+        }
+        // Keep the original hard cosine floor. Weak semantic neighbours need some
+        // corroboration. A strong paraphrase can still qualify with no shared words.
+        constexpr float MAX_ADJUSTMENT = 0.06f;
+        return cosine + MAX_ADJUSTMENT * std::clamp(support - 1.f, -1.f, 1.f);
+    }
+
+private:
+    AVector<ASet<AString>> mTerms;
+    AMap<AString, std::size_t> mFrequency;
+};
+
 AVector<AVector<std::size_t>> coherentClusters(const pyramid_cluster::VectorMatrix& vectors,
-                                              const SeedPicker& picksSeed, int target) {
+                                              const SeedPicker& picksSeed, int target,
+                                              const AVector<AStringView>& texts) {
     AVector<AVector<std::size_t>> clusters;
     if (target < MIN_NIGHTLY_SOURCES) {
         return clusters;
     }
     const auto count = vectors.rowCount();
+    if (!texts.empty() && texts.size() != count) {
+        throw AException("One topic text is required per embedding");
+    }
+    const TopicSignals topics(texts);
     const auto cosine = [&](std::size_t a, std::size_t b) {
         const auto row = vectors.row(a);
-        return std::inner_product(row.begin(), row.end(), vectors.row(b).begin(), 0.f);
+        return topics.similarity(a, b, std::inner_product(row.begin(), row.end(), vectors.row(b).begin(), 0.f));
     };
     AVector<bool> taken(count, false);
     AVector<std::size_t> remaining(count);
@@ -1934,8 +1997,12 @@ AFuture<BuildResult> buildIncremental(BuildOptions options, Diary& diary) {
     // runs on the thread pool, and only the digests are built from the coroutine, exactly as build() builds them —
     // the chat requests go through the same client on the same thread its curl multi runs on
     auto selectionTask = AUI_THREADPOOL_X [&] {
+        AVector<AStringView> texts;
+        for (const auto& row : clusterable) {
+            texts << AStringView(row.body);
+        }
         return coherentClusters(matrix, [](std::size_t count) { return pickSeedIndex(count, gRandomEngine); },
-                                options.target);
+                                options.target, texts);
     };
     const auto clusters = co_await selectionTask;
 
@@ -2115,9 +2182,13 @@ AFuture<BuildResult> buildIncremental(BuildOptions options, Diary& diary) {
         }
 
         auto levelTask = AUI_THREADPOOL_X [&] {
+            AVector<AStringView> texts;
+            for (const auto& row : clusterableRows) {
+                texts << AStringView(row.text);
+            }
             return coherentClusters(levelMatrix,
                                     [](std::size_t count) { return pickSeedIndex(count, gRandomEngine); },
-                                    options.target);
+                                    options.target, texts);
         };
         const auto levelClusters = co_await levelTask;
 

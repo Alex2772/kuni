@@ -2044,3 +2044,18 @@ TEST(PyramidBuildTest, NoLlmClientThrows) {
     EXPECT_THROW(util::await_synchronously(pyramid::buildIncremental(std::move(incremental), f.diary)), AException);
     EXPECT_EQ(f.noteCount(), 0);
 }
+
+TEST(PyramidIncrementalTest, CommonParticipantDoesNotOutrankSharedTopics) {
+    const pyramid_cluster::VectorMatrix matrix {
+        .dimension = 2,
+        .cells = { 1.f, 0.f, 1.f, 0.f, 1.f, 0.f, 1.f, 0.f, 1.f, 0.f, 1.f, 0.f },
+    };
+    const AVector<AStringView> texts {
+        "[[Host]] [[optics]]", "[[Host]] [[garden]]", "[[Host]] [[optics]]",
+        "[[Host]] [[garden]]", "[[Host]] [[optics]]", "[[Host]] [[garden]]",
+    };
+    const auto groups = pyramid::coherentClusters(matrix, [](auto) { return std::size_t { 0 }; }, 3, texts);
+    ASSERT_EQ(groups.size(), 2);
+    EXPECT_THAT(groups[0], testing::ElementsAre(0, 2, 4));
+    EXPECT_THAT(groups[1], testing::ElementsAre(1, 3, 5));
+}
