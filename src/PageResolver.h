@@ -16,18 +16,11 @@ public:
             const auto& page = pages[i];
             if (const auto id = page.id()) {
                 claim(mIds, *id, i);
-                const auto suffix = " ({})"_format(*id);
-                if (page.title.endsWith(suffix)) {
-                    mQualifiedNames << base(page.title);
-                }
             }
-            for (const auto& name : { page.title, page.fileName }) {
-                if (!name.empty()) {
-                    claim(mTitles, Diary::foldedNoteName(name), i);
-                }
-            }
+            registerName(page.title, i);
+            registerName(page.fileName, i);
             for (const auto& alias : page.aliases) {
-                claim(mAliases, base(alias), i);
+                registerName(alias, i);
             }
         }
     }
@@ -37,34 +30,22 @@ public:
             const auto it = mIds.find(*id);
             return it == mIds.end() ? Match {} : it->second;
         }
-        if (const auto it = mTitles.find(Diary::foldedNoteName(name)); it != mTitles.end()) {
-            return it->second;
-        }
-        const auto it = mAliases.find(base(name));
-        if (it == mAliases.end() || !it->second) {
-            return {};
-        }
-        const auto& page = mPages[*it->second];
-        if (std::ranges::any_of(page.aliases, [&](const auto& alias) {
-                return Diary::foldedNoteName(alias) == Diary::foldedNoteName(name);
-            })) {
-            return it->second;
-        }
-        return {};
+        const auto key = Diary::foldedNoteName(name);
+        const auto it = mNames.find(key);
+        return it == mNames.end() || mAmbiguous.contains(key) ? Match {} : it->second;
     }
 
-    // A qualified page may already cover this spelling. The bare name alone carries
-    // no proof of identity, so defer creation instead of implicitly attaching facts.
+    // A qualified spelling reserves its base but never makes it an implicit alias.
     bool hasQualifiedName(AStringView name) const {
         return mQualifiedNames.contains(Diary::foldedNoteName(name));
     }
 
     bool ambiguous(AStringView name) const {
-        if (const auto it = mTitles.find(Diary::foldedNoteName(name)); it != mTitles.end()) {
-            return !it->second;
-        }
-        const auto it = mAliases.find(base(name));
-        return it != mAliases.end() && !it->second;
+        return mAmbiguous.contains(Diary::foldedNoteName(name));
+    }
+
+    const auto& ambiguousNames() const {
+        return mAmbiguous;
     }
 
     // Unknown targets may be original notes, digests or future pages. Leave those intact.
@@ -90,7 +71,7 @@ public:
             const auto named = resolve(label);
             result.text += AString(bytes.substr(copied, pos - copied));
             if (ambiguous(target) || (page && named && *page != *named) ||
-                (page && ambiguous(label) && !mPages[*page].id())) {
+                (page && ambiguous(label) && !claimsLabel(mPages[*page], label))) {
                 result.conflicts << link;
                 result.text += label;
             } else if (page) {
@@ -109,8 +90,35 @@ public:
     }
 
 private:
-    static AString base(AStringView alias) {
-        return Diary::foldedNoteName(alias.substr(0, alias.find(" (")));
+    // A display label may be shared if this specific destination actually uses it.
+    // An annotated alias alone is only a warning against guessing from the bare name.
+    static bool claimsLabel(const Pages::Page& page, AStringView label) {
+        const auto key = Diary::foldedNoteName(label);
+        return Diary::foldedNoteName(AStringView(page.title).substr(0, page.title.find(" ("))) == key ||
+               std::ranges::any_of(page.aliases, [&](const auto& alias) {
+                   return Diary::foldedNoteName(alias) == key;
+               });
+    }
+
+    void registerName(AStringView name, std::size_t page) {
+        const auto key = Diary::foldedNoteName(name);
+        if (key.empty()) {
+            return;
+        }
+        claim(mNames, key, page);
+        registerCandidate(key, page);
+        if (const auto pos = key.find(" ("); pos != AString::NPOS) {
+            const auto base = key.substr(0, pos);
+            mQualifiedNames << base;
+            registerCandidate(base, page);
+        }
+    }
+
+    void registerCandidate(const AString& key, std::size_t page) {
+        const auto [it, inserted] = mFirst.try_emplace(key, page);
+        if (!inserted && it->second != page) {
+            mAmbiguous[key] << it->second << page;
+        }
     }
 
     template<typename Key>
@@ -122,8 +130,9 @@ private:
     }
 
     const AVector<Pages::Page>& mPages;
-    AMap<AString, Match> mTitles;
-    AMap<AString, Match> mAliases;
+    AMap<AString, Match> mNames;
+    AMap<AString, std::size_t> mFirst;
+    AMap<AString, ASet<std::size_t>> mAmbiguous;
     ASet<AString> mQualifiedNames;
     AMap<std::int64_t, Match> mIds;
 };

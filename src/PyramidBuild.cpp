@@ -514,47 +514,36 @@ AOptional<DigestAnswer> conservativeAnswer(AStringView raw) {
 
 // ---------------------------------------------------------------- the prompts
 
-bool isMentioned(AStringView haystack, const Pages::Page& page) {
-    const auto folded = AString(haystack).lowercase();
-    if (folded.contains(AString(page.title).lowercase())) {
-        return true;
-    }
-    for (const auto& alias : page.aliases) {
-        if (folded.contains(AString(alias).lowercase())) {
-            return true;
-        }
-    }
-    return false;
-}
-
-/**
- * @brief The glossary block of a prompt: one line per page, up to a few aliases. Pages named in the sources come
- *       first; the block is capped, the rest is dropped (the model falls back to the ordinary name, which the
- *       link rules allow).
- */
-AString pagesBlock(const AVector<Pages::Page>& pages, AStringView sourcesText) {
+// Prefer pages mentioned in the sources. The same glossary budget also covers disambiguation hints.
+AString pagesBlock(const AVector<Pages::Page>& pages, const PageResolver& resolver, AStringView sourcesText,
+                   std::size_t budget) {
     if (pages.empty()) {
         return {};
     }
-    const PageResolver resolver(pages);
-    AVector<const Pages::Page*> ordered;
-    ordered.reserve(pages.size());
-    for (const auto& page : pages) {
-        ordered << &page;
+    const auto folded = Diary::foldedNoteName(sourcesText);
+    const auto mentioned = [&](AStringView name) {
+        return !name.empty() && page_tools::mentionsWholeName(folded.bytes(), Diary::foldedNoteName(name).bytes());
+    };
+    AVector<std::size_t> ordered;
+    for (std::size_t i = 0; i < pages.size(); ++i) {
+        if (!resolver.ambiguous(pages[i].title)) {
+            ordered << i;
+        }
     }
-    std::stable_sort(ordered.begin(), ordered.end(),
-                     [&](const Pages::Page* a, const Pages::Page* b) {
-                         return isMentioned(sourcesText, *a) > isMentioned(sourcesText, *b);
-                     });
+    std::stable_partition(ordered.begin(), ordered.end(), [&](std::size_t index) {
+        const auto& page = pages[index];
+        return mentioned(page.title) || std::ranges::any_of(page.aliases, mentioned);
+    });
     AString block =
       "Страницы, которые уже есть (название страницы — другие имена). Для них ставь в ссылке точно название страницы:";
     std::size_t total = codepointLength(block);
-    for (const auto* page : ordered) {
-        AString line = "- {}"_format(page->title);
+    for (const auto index : ordered) {
+        const auto& page = pages[index];
+        AString line = "- {}"_format(page.title);
         AStringVector aliases;
-        for (const auto& alias : page->aliases) {
+        for (const auto& alias : page.aliases) {
             const auto owner = resolver.resolve(alias);
-            if (owner && &pages[*owner] == page) {
+            if (owner && *owner == index) {
                 aliases << alias;
                 if (aliases.size() == GLOSSARY_ALIASES_SHOWN) {
                     break;
@@ -562,10 +551,10 @@ AString pagesBlock(const AVector<Pages::Page>& pages, AStringView sourcesText) {
             }
         }
         if (!aliases.empty()) {
-            line = "- {} — {}"_format(page->title, aliases.join(", "));
+            line = "- {} — {}"_format(page.title, aliases.join(", "));
         }
         const auto length = codepointLength(line);
-        if (total + length + 1 > GLOSSARY_CAP) {
+        if (total + length + 1 > budget) {
             break;
         }
         block += '\n';
@@ -579,11 +568,10 @@ AString pagesBlock(const AVector<Pages::Page>& pages, AStringView sourcesText) {
  * @brief The system prompt of a digest: the level picks the prompt file, the glossary of pages is inserted before
  *       the answer format (the link rules send the model to that list for exact titles).
  */
-AString systemPromptFor(int level, const AVector<Pages::Page>& pages, AStringView sourcesText,
-                        std::size_t sourceCount) {
+AString systemPromptFor(int level, const AString& block, std::size_t sourceCount) {
     const auto& base = level <= 1 ? prompts().pyramidBuild : prompts().pyramidBuildHigher;
     AString result = base;
-    if (const auto block = pagesBlock(pages, sourcesText); !block.empty()) {
+    if (!block.empty()) {
         auto anchorPos = base.bytes().find("\n\nOutput format:");
         if (anchorPos == std::string_view::npos) {
             anchorPos = base.bytes().find("\n\nФормат ответа:");
@@ -955,7 +943,10 @@ AFuture<DigestOutcome> buildOne(Ctx& ctx, int level, int n, const AVector<Item>&
     }
     const PageResolver resolver(ctx.pages);
     userPrompt = resolver.check(userPrompt).text;
-    auto systemPrompt = systemPromptFor(level, ctx.pages, userPrompt, sources.size());
+    const auto hints = page_tools::ambiguityHints(ctx.pages, resolver, userPrompt);
+    const auto glossary = pagesBlock(ctx.pages, resolver, userPrompt, GLOSSARY_CAP - codepointLength(hints));
+    auto systemPrompt = systemPromptFor(level, glossary, sources.size());
+    userPrompt += hints;
     if (!outcome.updates.empty()) {
         systemPrompt += "\nVerified memory updates take precedence for current claims. Keep the chronology of "
                         "the earlier events and include their verified updates.";

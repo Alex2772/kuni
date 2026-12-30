@@ -564,26 +564,20 @@ AVector<EntryRow> snapshotEntries(const Diary& diary) {
     return rows;
 }
 
-/**
- * @brief Folds of every name an existing page answers to: its title, its aliases and its file name. The first
- *       page in the listing wins a fold, the way {@link page_tools::findPage} resolves.
- */
-AMap<AString, AString> pageFoldsOf(const AVector<Pages::Page>& pages) {
+// A bare title may also be another page's alias. Only unique names count toward page growth.
+AMap<AString, AString> pageFoldsOf(const AVector<Pages::Page>& pages, const PageResolver& resolver) {
     AMap<AString, AString> result;
-    const PageResolver resolver(pages);
     for (const auto& page : pages) {
         const auto titleFold = foldSpelling(page.title);
-        result[titleFold] = titleFold;
-        if (!page.fileName.empty()) {
-            result[foldSpelling(page.fileName)] = titleFold;
-        }
-    }
-    for (const auto& page : pages) {
-        for (const auto& alias : page.aliases) {
-            const auto owner = resolver.resolve(alias);
-            if (owner && &pages[*owner] == &page) {
-                result.emplace(foldSpelling(alias), foldSpelling(page.title));
+        const auto add = [&](AStringView name) {
+            if (!name.empty() && !resolver.ambiguous(name)) {
+                result.emplace(foldSpelling(name), titleFold);
             }
+        };
+        add(page.title);
+        add(page.fileName);
+        for (const auto& alias : page.aliases) {
+            add(alias);
         }
     }
     return result;
@@ -879,8 +873,8 @@ AFuture<PassResult> runPass(PassOptions options, Diary& diary) {
     auto state = readState(options.diaryDir);
     auto rows = snapshotEntries(diary);
     const auto pages = diary.pages().list();
-    auto folds = pageFoldsOf(pages);
     const PageResolver resolver(pages);
+    auto folds = pageFoldsOf(pages, resolver);
 
     ASet<AString> existingNoteNames;
     for (const auto& row : rows) {
@@ -1065,7 +1059,9 @@ AFuture<PassResult> runPass(PassOptions options, Diary& diary) {
                     .folded = foldSpelling(item.name), .name = SpellingCount { .original = item.name, .count = 1 }
                 };
                 for (const auto& spelling : item.also) {
-                    folded.also << SpellingCount { .original = spelling, .count = 1 };
+                    if (!resolver.ambiguous(spelling)) {
+                        folded.also << SpellingCount { .original = spelling, .count = 1 };
+                    }
                 }
                 // the name first, then its other spellings; the first page match wins and only one page is counted
                 AString matched;
@@ -1189,7 +1185,8 @@ AFuture<PassResult> runPass(PassOptions options, Diary& diary) {
             const auto spellingFold = foldSpelling(spelling);
             const bool claimedByOtherGroup =
                 spellingFold != folded && (folds.contains(spellingFold) || state.names.contains(spellingFold));
-            if (spellingFold == titleFold || codepointLength(spelling) < MIN_ALIAS_CODEPOINTS || claimedByOtherGroup) {
+            if (spellingFold == titleFold || codepointLength(spelling) < MIN_ALIAS_CODEPOINTS ||
+                claimedByOtherGroup || resolver.ambiguous(spelling)) {
                 continue;   // the title itself, too short, claimed by another page, or another group's name
             }
             aliases << spelling;

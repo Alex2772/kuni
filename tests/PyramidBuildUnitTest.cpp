@@ -531,6 +531,79 @@ TEST(PyramidBuildTest, OutputDirOverride) {
     EXPECT_FALSE((f.diaryDir / "digests").isDirectoryExists());
 }
 
+TEST(PageResolverUnit, SharedNamesNeverOverrideQualifiedLinks) {
+    const AVector<Pages::Page> pages {
+        { .title = "Лис (42)", .aliases = { "Лис", "Лиса", "@fox" }, .properties = { { "id", "42" } } },
+        { .title = "Лиса (проект)", .aliases = { "Лиса", "Лис (архив)" } },
+        { .title = "Лис" },
+        { .title = "Маяк", .properties = { { "id", "99" } } },
+    };
+    const PageResolver resolver(pages);
+    EXPECT_FALSE(resolver.resolve("Лис"));
+    EXPECT_FALSE(resolver.resolve("лиса"));
+    ASSERT_TRUE(resolver.resolve("Лис", 42));
+    EXPECT_EQ(*resolver.resolve("Лис", 42), 0);
+    ASSERT_TRUE(resolver.resolve("Лис (архив)"));
+    EXPECT_EQ(*resolver.resolve("Лис (архив)"), 1);
+    const auto checked = resolver.check("[[Лис]] [[Лиса]] [[Маяк|Лиса]] [[Лиса (проект)|@fox]]");
+    EXPECT_EQ(checked.conflicts.size(), 4);
+    EXPECT_EQ(checked.text, "Лис Лиса Лиса @fox");
+    const AString text = "Лис и Лиса. [[Лис (42)|Лиса]] и [[Лиса (проект)|Лиса]].";
+    EXPECT_EQ(resolver.check(text).text, text);
+    EXPECT_EQ(page_tools::linkifyPageTitles(text, pages, true), text);
+    EXPECT_EQ(page_tools::linkifyPageOwnNote(text, pages, pages[0], true), text);
+}
+
+TEST(PageResolverUnit, CandidateGroupRequiresAWholeNameAndFitsAsAUnit) {
+    const AVector<Pages::Page> pages {
+        { .title = "Лиса (архив)", .note = "Студия [[Кисть|живописи]].\nЛишняя строка." },
+        { .title = "Лиса (журнал)", .note = "Издание о спорте." },
+    };
+    const PageResolver resolver(pages);
+    EXPECT_TRUE(resolver.ambiguous("Лиса"));
+    EXPECT_TRUE(page_tools::ambiguityHints(pages, resolver, "Лисаведение @лиса").empty());
+    const auto hints = page_tools::ambiguityHints(pages, resolver, "Открылась «ЛИСА».");
+    ASSERT_TRUE(hints.contains("[[Лиса (архив)]] — Студия живописи.")) << hints;
+    EXPECT_TRUE(hints.contains("[[Лиса (журнал)]] — Издание о спорте.")) << hints;
+    EXPECT_FALSE(hints.contains("Лишняя"));
+    const auto length = entry_tools::codepointLength(hints);
+    EXPECT_TRUE(page_tools::ambiguityHints(pages, resolver, "Лиса", length - 1).empty());
+}
+
+TEST(PyramidBuildTest, GivesTheModelBothCandidatesAndRejectsSharedTargets) {
+    Fixture f("pyramid_disambiguation_diary");
+    f.saveEntries();
+    f.diary.pages().save({ .title = "Лиса (42)", .aliases = { "Лиса" }, .note = "Соседка сверху." });
+    f.diary.pages().save({ .title = "Лиса (команда)", .aliases = { "Лиса" }, .note = "Футболистки." });
+    int named = 0;
+    EXPECT_CALL(*f.openAI, chatStreaming(testing::_, testing::_)).WillRepeatedly(Invoke(
+        [&](auto, IOpenAIChat::Session messages) {
+            const auto& prompt = messages.last().content;
+            if (!prompt.contains("гуляла")) {
+                EXPECT_FALSE(prompt.contains("Соседка сверху."));
+                return makeStreamingResponse(digestAnswerFor(messages));
+            }
+            ++named;
+            EXPECT_TRUE(prompt.contains("[[Лиса (42)]] — Соседка сверху."));
+            EXPECT_TRUE(prompt.contains("[[Лиса (команда)]] — Футболистки."));
+            if (named == 1) {
+                return makeStreamingResponse("# Парк\n- [[Лиса]] гуляла.\n- Все отдыхали в парке.");
+            }
+            EXPECT_TRUE(prompt.contains("Ambiguous or contradictory links"));
+            return makeStreamingResponse("# Парк\n- [[Лиса (42)|Лиса]] гуляла.\n- Все отдыхали в парке.");
+        }));
+    EXPECT_CALL(*f.openAI, embedding(testing::_, testing::_)).WillRepeatedly(Invoke([](auto&&...) {
+        return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0 });
+    }));
+    const auto result = f.run({});
+    EXPECT_EQ(result.built, 2);
+    EXPECT_EQ(named, 2);
+    Digests digests({ .diaryDir = f.diaryDir });
+    EXPECT_TRUE(std::ranges::any_of(digests.list(), [](const auto& digest) {
+        return digest.text.contains("[[Лиса (42)|Лиса]] гуляла");
+    }));
+}
+
 // Code links every occurrence of an existing page's title the model left bare (aliases behind
 // misc.linkify_page_aliases).
 TEST(PyramidBuildTest, RealLoopLinksAPageTheModelLeftUnlinked) {
