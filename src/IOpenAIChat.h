@@ -1,5 +1,6 @@
 #pragma once
 #include <valarray>
+#include <algorithm>
 
 #include "AUI/Image/AImage.h"
 #include "AUI/Json/AJson.h"
@@ -26,11 +27,15 @@ struct IOpenAIChat {
         int maxOutputTokens = 8192;
         EndpointAndModel config = ::config().llm;
         AOptional<int64_t> seed;
+        AOptional<AString> reasoningEffort = ::config().llmReasoningEffort;
+        AOptional<float> temperature = ::config().llmTemperature;
         AJson tools = AJson::Array{};
+        AOptional<AJson> responseFormat;
     };
 
     static constexpr auto EMBEDDING_TAG = "kuni_embedding";
     static AString embedImage(AImageView image);
+    static AString embedBinary(AStringView mimeType, AByteBufferView data);
 
     struct String: AString {
         using AString::AString;
@@ -76,10 +81,14 @@ struct IOpenAIChat {
             reasoning_content += other.reasoning_content;
 
             for (const auto& toolCall : other.tool_calls) {
-                while (tool_calls.size() <= toolCall.index) {
-                    tool_calls.emplace_back();
+                // Streaming tool-call indices need not be contiguous.
+                const auto it = std::lower_bound(tool_calls.begin(), tool_calls.end(), toolCall.index,
+                    [](const ToolCall& call, int64_t index) { return call.index < index; });
+                if (it != tool_calls.end() && it->index == toolCall.index) {
+                    *it += toolCall;
+                } else {
+                    tool_calls.insert(it, toolCall);
                 }
-                tool_calls[toolCall.index] += toolCall;
             }
             return *this;
         }
@@ -112,13 +121,15 @@ struct IOpenAIChat {
 
     struct StreamingResponse {
         AProperty<Response> response = Response{};
-        AFuture<> completed{};
+        AFuture<> completed = nullptr;
     };
 
     struct Session: AVector<Message> {
     public:
         using AVector<Message>::AVector;
         AString sessionId = nextSessionId();
+
+        bool isTooLarge() const;
 
     private:
         static AString nextSessionId();
@@ -127,6 +138,7 @@ struct IOpenAIChat {
     AFuture<Response> chat(Params params, IOpenAIChat::Session messages);
     virtual _<StreamingResponse> chatStreaming(Params params, IOpenAIChat::Session messages) = 0;
     virtual AFuture<std::valarray<double>> embedding(Params params, AString input) = 0;
+    virtual AFuture<AVector<std::valarray<double>>> embeddings(Params params, AVector<AString> inputs);
 
     
     struct AudioTranscription {
@@ -278,12 +290,12 @@ AJSON_FIELDS(IOpenAIChat::AudioTranscription::Segment,
              )
 
 AJSON_FIELDS(IOpenAIChat::AudioTranscription,
-             AJSON_FIELDS_ENTRY(task)
-             AJSON_FIELDS_ENTRY(language)
-             AJSON_FIELDS_ENTRY(language_probability)
-             AJSON_FIELDS_ENTRY(duration)
-             AJSON_FIELDS_ENTRY(duration_after_vad)
-             AJSON_FIELDS_ENTRY(text)
-             AJSON_FIELDS_ENTRY(segments)
+             (task, "task", AJsonFieldFlags::OPTIONAL)
+             (language, "language", AJsonFieldFlags::OPTIONAL)
+             (language_probability, "language_probability", AJsonFieldFlags::OPTIONAL)
+             (duration, "duration", AJsonFieldFlags::OPTIONAL)
+             (duration_after_vad, "duration_after_vad", AJsonFieldFlags::OPTIONAL)
+             (text, "text", AJsonFieldFlags::OPTIONAL)
+             (segments, "segments", AJsonFieldFlags::OPTIONAL)
              )
 

@@ -42,9 +42,6 @@ deserialization path is needed.
 
 ### Tool-by-tool fixes
 
-- **`src/tools/ask.cpp`** — `include_web_search_results` was optional-by-omission; added it to
-  `required` (it already defaults sensibly in the handler, so no nullable needed — the LLM is
-  simply now forced to state it explicitly).
 - **`src/tools/forward_message.cpp`** — `message_ids` is an array; added `.items` typed as
   `integer` (previously undeclared, which is invalid under strict mode for array types). `comment`
   is genuinely optional, so it's now `.nullable = true` and moved into `required`.

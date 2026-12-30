@@ -8,14 +8,14 @@
 
 static constexpr auto LOG_TAG = "tools::joinChat";
 
-OpenAITools::Tool tools::joinChat(_<ITelegramClient> telegram, _<td::td_api::chat> chat) {
+OpenAITools::Tool tools::joinChat(_<ITelegramClient> telegram, ChatTarget target) {
     return {
         .name = "join_chat",
-        .description = "Joins the group chat/channel \"{}\", becoming a member. You are currently NOT a member "
-                       "of this chat - that's why you can't send messages here yet, only react to them with "
-                       "#react_with_emoji. Join if the chat looks interesting/relevant to you."_format(chat->title_),
+        .description = "Joins the current group chat or channel if you are not already a member. "
+                       "Join if the chat looks interesting or relevant to you.",
         .parameters = {},
-        .handler = [telegram, chat](OpenAITools::Ctx ctx) -> AFuture<AString> {
+        .handler = [telegram, target = std::move(target)](OpenAITools::Ctx ctx) -> AFuture<AString> {
+            const auto chat = target();
             switch (chat->type_->get_id()) {
                 case td::td_api::chatTypeBasicGroup::ID:
                 case td::td_api::chatTypeSupergroup::ID:

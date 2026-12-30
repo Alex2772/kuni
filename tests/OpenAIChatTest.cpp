@@ -7,6 +7,19 @@
 #include "AUI/Thread/AEventLoop.h"
 #include "config.h"
 #include "util/cosine_similarity.h"
+#include "util/openai_streaming.h"
+
+TEST(OpenAIChat, RepeatedStreamingFinishReasonStaysCanonical) {
+    using util::openai_streaming::StreamingChunk;
+    const StreamingChunk chunk { .choices = { { .finish_reason = "tool_calls" } } };
+    AVector<IOpenAIChat::Response::Choice> choices;
+
+    chunk.collectTo(choices);
+    chunk.collectTo(choices);
+
+    ASSERT_EQ(choices.size(), 1u);
+    EXPECT_EQ(choices.front().finish_reason, "tool_calls");
+}
 
 
 TEST(OpenAIChat, ParseResponseOpenRouter1) {
@@ -306,6 +319,23 @@ TEST(OpenAIChat, StreamingToolCallMultipleIndices) {
     EXPECT_EQ(base.tool_calls[1].function.name, "fn2");
 }
 
+TEST(OpenAIChat, StreamingToolCallSparseIndices) {
+    IOpenAIChat::Message base {};
+    base += IOpenAIChat::Message {
+      .tool_calls = { { .id = "call_3", .index = 3, .function = { .name = "reply", .arguments = "{" } } },
+    };
+    base += IOpenAIChat::Message {
+      .tool_calls = { { .index = 3, .function = { .arguments = "}" } },
+                      { .id = "call_1", .index = 1, .function = { .name = "read", .arguments = "{}" } } },
+    };
+    ASSERT_EQ(base.tool_calls.size(), 2u);
+    EXPECT_EQ(base.tool_calls[0].index, 1);
+    EXPECT_EQ(base.tool_calls[0].function.name, "read");
+    EXPECT_EQ(base.tool_calls[1].index, 3);
+    EXPECT_EQ(base.tool_calls[1].function.name, "reply");
+    EXPECT_EQ(base.tool_calls[1].function.arguments, "{}");
+}
+
 TEST(OpenAIChat, StreamingMergePreservesRole) {
     IOpenAIChat::Message base{
         .role = IOpenAIChat::Message::Role::ASSISTANT,
@@ -336,6 +366,28 @@ TEST(OpenAIChat, RoleJsonRoundtrip) {
     testRole(IOpenAIChat::Message::Role::ASSISTANT, "assistant");
     testRole(IOpenAIChat::Message::Role::SYSTEM_PROMPT, "system");
     testRole(IOpenAIChat::Message::Role::TOOL, "tool");
+}
+
+// A request as the proxy receives it: the roles and the tool call ids must survive the parsing.
+TEST(OpenAIChat, SessionFromJsonPreservesRoles) {
+    static constexpr auto R = R"([
+        {"role": "system", "content": "You are a test assistant."},
+        {"role": "user", "content": "кто такая лиса?"},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "call_1", "type": "function", "function": {"name": "diary_read", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "call_1", "content": "entry body"}
+    ])";
+    const auto session = aui::from_json<IOpenAIChat::Session>(AJson::fromString(R));
+
+    ASSERT_EQ(session.size(), 4u);
+    EXPECT_EQ(session.at(0).role, IOpenAIChat::Message::Role::SYSTEM_PROMPT);
+    EXPECT_EQ(session.at(0).content, "You are a test assistant.");
+    EXPECT_EQ(session.at(1).role, IOpenAIChat::Message::Role::USER);
+    EXPECT_EQ(session.at(1).content, "кто такая лиса?");
+    EXPECT_EQ(session.at(2).role, IOpenAIChat::Message::Role::ASSISTANT);
+    EXPECT_EQ(session.at(2).tool_calls.first().id, "call_1");
+    EXPECT_EQ(session.at(3).role, IOpenAIChat::Message::Role::TOOL);
+    EXPECT_EQ(session.at(3).tool_call_id, "call_1");
 }
 
 // =====================================================================

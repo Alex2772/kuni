@@ -21,10 +21,9 @@ public:
     MOCK_METHOD(AFuture<Object>, sendQuery, (td::td_api::object_ptr<td::td_api::Function> f), (override));
     MOCK_METHOD(const AFuture<>&, waitForConnection, (), (const, noexcept, override));
     MOCK_METHOD(int64_t, myId, (), (const, override));
-    AFuture<> ready;
+    AFuture<> ready = AFuture<>::fromValue();
 
     TelegramMock() {
-        ready.supplyValue();
         ON_CALL(*this, waitForConnection).WillByDefault([this]() -> const AFuture<>& {
             return ready;
         });
@@ -84,15 +83,14 @@ TEST(GetChatPhotoTest, NoPhoto) {
     EXPECT_CALL(*telegram, sendQuery(testing::_)).Times(0);
     EXPECT_CALL(*openAI, chatStreaming(testing::_, testing::_)).Times(0);
 
-    IOpenAIChat::Session temporaryContext;
-    auto tool = tools::getChatPhoto(std::move(telegram), std::move(openAI), std::move(chat), temporaryContext);
+    auto tool = tools::getChatPhoto(std::move(telegram), std::move(openAI), std::move(chat));
 
     OpenAITools tools{};
     auto result = util::await_synchronously(tool.handler({
         .tools = tools,
         .args = AJson::Object{},
-        .temporaryContext = {},
-        .allToolCalls = {},
+        .temporaryContext = emptySession(),
+        .allToolCalls = noToolCalls(),
     }));
 
     EXPECT_TRUE(result.contains("has no photo")) << "result = " << result;
@@ -141,21 +139,20 @@ TEST(GetChatPhotoTest, HasPhotoSuccess) {
         },
         .usage = { .prompt_tokens = 10, .completion_tokens = 5, .total_tokens = 15 },
     };
-    fakeStreaming->completed.supplyValue();
+    fakeStreaming->completed = AFuture<>::fromValue();
 
     EXPECT_CALL(*openAI, chatStreaming(testing::_, testing::_))
         .Times(1)
         .WillOnce(testing::Return(std::move(fakeStreaming)));
 
-    IOpenAIChat::Session temporaryContext;
-    auto tool = tools::getChatPhoto(std::move(telegram), std::move(openAI), std::move(chat), temporaryContext);
+    auto tool = tools::getChatPhoto(std::move(telegram), std::move(openAI), std::move(chat));
 
     OpenAITools tools{};
     auto result = util::await_synchronously(tool.handler({
         .tools = tools,
         .args = AJson::Object{},
-        .temporaryContext = {},
-        .allToolCalls = {},
+        .temporaryContext = emptySession(),
+        .allToolCalls = noToolCalls(),
     }));
 
     EXPECT_TRUE(result.contains("Photo Chat")) << "result = " << result;

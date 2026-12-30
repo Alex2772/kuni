@@ -4,10 +4,12 @@
 #include "IOpenAIChat.h"
 #include "NotificationManager.h"
 #include "Diary.h"
+#include "util/diary_injection.h"
 
 #include <memory>
 
 class AppBase;
+struct OpenAITools;
 
 class Worker: public AObject {
 public:
@@ -28,11 +30,23 @@ private:
     ALogger mLogger{"kuni_worker{}.log"_format(mName)};
     AppBase& mApp;
     ASet<AString> mWorkerPins;
-    AFuture<> mCoroutine;
     std::shared_ptr<bool> mAliveToken = std::make_shared<bool>(true);
     bool mWakeUp = false;
-    bool mAskCalledThisTurn = false;
-    aui::float_within_0_1 mRelevanceThreshold = 0.5f;
+    bool mPauseRequested = false;
+
+    /**
+     * @brief The cooldown ring of the mandatory diary injection lives here: one per conversation.
+     */
+    DiaryInjection mDiaryInjection;
+
+    /**
+     * @brief The exact diary cards text prepended to the context's message this turn; empty when
+     *        nothing was injected.
+     * @details
+     * A diary card lives exactly one turn: the text is kept so the cards are removed as the exact
+     * inverse of what was prepended - before the next turn's injection and before every dump.
+     */
+    AString mInjectedCards;
 
     IOpenAIChat::Session mTemporaryContext = [this] {
         IOpenAIChat::Session s;
@@ -40,9 +54,31 @@ private:
         return s;
     }();
 
-    AFuture<> handleNotification(std::shared_ptr<bool> alive, NotificationManager::Notification notification);
+    // the worker's coroutine. Declared last: AAsyncHolder cancels and waits for it before the members above die.
+    AAsyncHolder mAsync;
 
-    AString takeDiaryEntry(const Diary::EntryExAndRelatedness& i);
+    AFuture<> handleNotification(std::shared_ptr<bool> alive,
+                                 NotificationManager::Notification notification,
+                                 const OpenAITools& tools,
+                                 const AJson& toolSchema);
 
-    void updateTools(OpenAITools& tools);
+    /**
+     * @brief Mandatory compact diary injection ("what she suddenly remembers").
+     * @details
+     * Delegates to DiaryInjection. Returns an empty string when there is nothing to inject
+     * (injection disabled, no related entries above the minimum relatedness, etc). The caller
+     * prepends the result to the content of the last message.
+     */
+    AFuture<AString> buildDiaryInjection(AVector<page_injection::RecallMessage> recallHistory);
+
+    /**
+     * @brief Removes the injected cards (mInjectedCards) from the context.
+     * @details
+     * Only a message whose content still starts with the exact injected text is touched: a message
+     * typed by a human that merely looks like a card is never modified.
+     */
+    void stripDiaryCards();
+
+    OpenAITools makeTools();
+    AFuture<AString> pause();
 };

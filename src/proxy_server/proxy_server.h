@@ -2,6 +2,7 @@
 #include "IOpenAIChat.h"
 #include "OpenAITools.h"
 #include "Endpoint.h"
+#include "Diary.h"
 
 #include <memory>
 #include <functional>
@@ -12,8 +13,22 @@ using ToolFactory = std::function<OpenAITools(IOpenAIChat::Session messages)>;
 
 struct Config {
     Endpoint upstreamEndpoint;
-    int port = 10434;
+    int port = 10'434;
+    AString host = "0.0.0.0";
     ToolFactory toolsFactory;
+
+    /**
+     * @brief Diary and embedding provider for the mandatory compact diary injection ("what she
+     *        suddenly remembers").
+     * @details
+     * When both are set, before the first upstream request of every client request the proxy queries
+     * the diary and prepends the found cards to the content of the last user message sent upstream.
+     * The injection never runs between the tool-call rounds of the same client request, and one
+     * cooldown ring per proxy instance prevents repeats across consecutive requests. When either is
+     * unset, the injection is off.
+     */
+    _<Diary> diary;
+    _<IOpenAIChat> openAI;
 };
 
 class IProxyServer {

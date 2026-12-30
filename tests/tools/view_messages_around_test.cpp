@@ -24,8 +24,7 @@ public:
 
     TelegramMock() {
         ON_CALL(*this, waitForConnection).WillByDefault([]() -> const AFuture<>& {
-            static AFuture<> ready;
-            ready.supplyValue();
+            static AFuture<> ready = AFuture<>::fromValue();
             return ready;
         });
         ON_CALL(*this, myId).WillByDefault(testing::Return(0));
@@ -55,15 +54,14 @@ TEST(ViewMessagesAroundTest, LockdownBlocksInaccessibleChat) {
 
     EXPECT_CALL(*telegram, sendQuery(testing::_)).Times(0);
 
-    IOpenAIChat::Session temporaryContext;
-    auto tool = tools::viewMessagesAround(telegram, openAI, temporaryContext);
+    auto tool = tools::viewMessagesAround(telegram, openAI);
 
     OpenAITools tools{};
     auto result = util::await_synchronously(tool.handler({
         .tools = tools,
         .args = AJson::Object{{"chat_id", config().papikChatId + 1}, {"message_id", 1}},
-        .temporaryContext = {},
-        .allToolCalls = {},
+        .temporaryContext = emptySession(),
+        .allToolCalls = noToolCalls(),
     }));
 
     EXPECT_TRUE(result.contains("not accessible")) << "result = " << result;
@@ -84,15 +82,14 @@ TEST(ViewMessagesAroundTest, MessageNotFound) {
             throw AException("Message not found");
         });
 
-    IOpenAIChat::Session temporaryContext;
-    auto tool = tools::viewMessagesAround(telegram, openAI, temporaryContext);
+    auto tool = tools::viewMessagesAround(telegram, openAI);
 
     OpenAITools tools{};
     auto result = util::await_synchronously(tool.handler({
         .tools = tools,
         .args = AJson::Object{{"chat_id", chatId}, {"message_id", 42}},
-        .temporaryContext = {},
-        .allToolCalls = {},
+        .temporaryContext = emptySession(),
+        .allToolCalls = noToolCalls(),
     }));
 
     EXPECT_TRUE(result.contains("not found")) << "result = " << result;
@@ -136,15 +133,14 @@ TEST(ViewMessagesAroundTest, ReturnsSurroundingMessages) {
             co_return chat;
         });
 
-    IOpenAIChat::Session temporaryContext;
-    auto tool = tools::viewMessagesAround(telegram, openAI, temporaryContext);
+    auto tool = tools::viewMessagesAround(telegram, openAI);
 
     OpenAITools tools{};
     auto result = util::await_synchronously(tool.handler({
         .tools = tools,
         .args = AJson::Object{{"chat_id", chatId}, {"message_id", targetId}, {"before", 1}, {"after", 1}},
-        .temporaryContext = {},
-        .allToolCalls = {},
+        .temporaryContext = emptySession(),
+        .allToolCalls = noToolCalls(),
     }));
 
     EXPECT_TRUE(result.contains("before")) << "result = " << result;

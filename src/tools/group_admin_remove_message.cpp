@@ -6,18 +6,24 @@
 
 #include "util/json_utils.h"
 
-OpenAITools::Tool tools::groupAdminRemoveMessage(_<ITelegramClient> telegram, _<td::td_api::chat> chat) {
+OpenAITools::Tool tools::groupAdminRemoveMessage(_<ITelegramClient> telegram, ChatTarget target) {
     return {
         .name = "group_admin_remove_message",
-        .description = "Administrative tool for \"{}\" chat. Deletes specified message for both you and participant(s).\n"
-                       "You should use this to remove spam/inappropriate message(s) in group chats."_format(chat->title_),
+        .description = "Deletes specified messages for everyone in the current chat using administrator permissions.\n"
+                       "You should use this to remove spam/inappropriate message(s) in group chats.",
         .parameters = {
             .properties = {
-                {"message_id", {.type = "integer|array", .description = "ID(s) of the message(s) to delete. Taken from message_id attribute in <message> tag."}},
+                {"message_id", {
+                    .type = "integer",
+                    .description = "One message ID or an array of IDs from message_id attributes in <message> tags.",
+                    .orArray = true,
+                    .items = OpenAITools::Tool::Parameters::Property::make({ .type = "integer" }),
+                }},
             },
-            .required = {"message_id" },
+            .required = {"message_id"},
         },
-        .handler = [telegram = std::move(telegram), chat = std::move(chat)](OpenAITools::Ctx ctx) -> AFuture<AString> {
+        .handler = [telegram = std::move(telegram), target = std::move(target)](OpenAITools::Ctx ctx) -> AFuture<AString> {
+            const auto chat = target();
             if (ctx.args.contains("chat_id")) {
                 if (ctx.args["chat_id"].asLongInt() != chat->id_) {
                     co_return "Error: you can't remove messages from other chats. Open them first. You are currently in chat \"{}\""_format(chat->title_);

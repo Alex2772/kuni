@@ -6,11 +6,11 @@
 
 #include "util/json_utils.h"
 
-OpenAITools::Tool tools::removeMessage(_<ITelegramClient> telegram, _<td::td_api::chat> chat) {
+OpenAITools::Tool tools::removeMessage(_<ITelegramClient> telegram, ChatTarget target) {
     return {
         .name = "remove_message",
-        .description = "Deletes specified message for both you and participant(s) in \"{}\" chat.\n"
-                       "You should use this when you mistakenly sent a message to a wrong chat."_format(chat->title_),
+        .description = "Deletes specified messages for both you and participant(s) in the current chat.\n"
+                       "You should use this when you mistakenly sent a message to a wrong chat.",
         .parameters = {
             .properties = {
                 {"message_id", {
@@ -22,7 +22,8 @@ OpenAITools::Tool tools::removeMessage(_<ITelegramClient> telegram, _<td::td_api
             },
             .required = {"message_id" },
         },
-        .handler = [telegram = std::move(telegram), chat = std::move(chat)](OpenAITools::Ctx ctx) -> AFuture<AString> {
+        .handler = [telegram = std::move(telegram), target = std::move(target)](OpenAITools::Ctx ctx) -> AFuture<AString> {
+            const auto chat = target();
             if (ctx.args.contains("chat_id")) {
                 if (ctx.args["chat_id"].asLongInt() != chat->id_) {
                     co_return "Error: you can't remove messages from other chats. Open them first. You are currently in chat \"{}\""_format(chat->title_);

@@ -1,7 +1,8 @@
 #pragma once
 #include "OpenAITools.h"
+#include "chat_target.h"
 #include "telegram/ITelegramClient.h"
 
 namespace tools {
-OpenAITools::Tool editMessageText(_<ITelegramClient> telegram, _<td::td_api::chat> chat);
+OpenAITools::Tool editMessageText(_<ITelegramClient> telegram, ChatTarget target);
 }

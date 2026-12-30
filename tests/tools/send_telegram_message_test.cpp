@@ -4,6 +4,7 @@
 
 #include "tools/send_telegram_message.h"
 #include "../common.h"
+#include "AUI/IO/AFileOutputStream.h"
 #include "AUI/Thread/AAsyncHolder.h"
 #include "AUI/Thread/AEventLoop.h"
 #include "util/await_synchronously.h"
@@ -21,10 +22,9 @@ public:
     MOCK_METHOD(const AFuture<>&, waitForConnection, (), (const, noexcept, override));
     MOCK_METHOD(int64_t, myId, (), (const, override));
 
-    AFuture<> ready;
+    AFuture<> ready = AFuture<>::fromValue();
 
     TelegramMock() {
-        ready.supplyValue();
         ON_CALL(*this, waitForConnection).WillByDefault([this]() -> const AFuture<>& {
             return ready;
         });
@@ -66,10 +66,17 @@ static _<td::td_api::array<td::td_api::object_ptr<td::td_api::message>>> makeMes
  *
  * sendChatAction -> ok
  * sendMessage    -> message (dummy)
+ * getMessage     -> message with the requested chat and message ids
  * All others     -> ok
  */
 static AFuture<ITelegramClient::Object> dispatchSendQuery(td::td_api::object_ptr<td::td_api::Function> f) {
     switch (f->get_id()) {
+    case td::td_api::getMessage::ID: {
+        const auto& query = static_cast<const td::td_api::getMessage&>(*f);
+        auto msg = makeMessage(query.message_id_, 99999, "target message");
+        msg->chat_id_ = query.chat_id_;
+        co_return msg;
+    }
     case td::td_api::sendMessage::ID: {
         auto msg = td::td_api::make_object<td::td_api::message>();
         msg->content_ = [] {
@@ -115,7 +122,7 @@ TEST(SendTelegramMessageTest, SuccessSimpleText) {
     // but since there are no Kuni's previous messages, the loop over history is skipped.
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_))
         .Times(1)
-        .WillRepeatedly(testing::Return(AFuture(std::valarray<double>{-0.2})));
+        .WillRepeatedly(testing::Return(AFuture<std::valarray<double>>::fromValue(std::valarray<double>{-0.2})));
 
     auto tool = tools::sendTelegramMessage(
         telegram, openAI, chat, std::move(messages));
@@ -124,12 +131,88 @@ TEST(SendTelegramMessageTest, SuccessSimpleText) {
     auto result = util::await_synchronously(tool.handler({
         .tools = tools,
         .args = AJson::Object{{"text", "Hello!"}},
-        .temporaryContext = {},
-        .allToolCalls = {},
+        .temporaryContext = emptySession(),
+        .allToolCalls = noToolCalls(),
     }));
 
     EXPECT_TRUE(result.contains("sent successfully")) << "result = " << result;
     EXPECT_TRUE(result.contains("Test Chat")) << "result = " << result;
+}
+
+TEST(SendTelegramMessageTest, TreatsStringNullAttachmentsAsMissingAndPreservesLiteralText) {
+    auto telegram = _new<TelegramMock>();
+    auto openAI = _new<OpenAIMock>();
+    auto chat = makeChat("Test Chat");
+    constexpr int64_t REPLY_ID = 391769777921;
+    int sends = 0;
+    EXPECT_CALL(*telegram, sendQuery(testing::_)).WillRepeatedly(
+        [&](td::td_api::object_ptr<td::td_api::Function> query) -> AFuture<ITelegramClient::Object> {
+            if (query->get_id() == td::td_api::sendMessage::ID) {
+                ++sends;
+                const auto& sent = static_cast<const td::td_api::sendMessage&>(*query);
+                EXPECT_EQ(sent.chat_id_, chat->id_);
+                EXPECT_EQ(sent.reply_to_->get_id(), td::td_api::inputMessageReplyToMessage::ID);
+                EXPECT_EQ(static_cast<const td::td_api::inputMessageReplyToMessage&>(*sent.reply_to_).message_id_, REPLY_ID);
+                EXPECT_EQ(sent.input_message_content_->get_id(), td::td_api::inputMessageText::ID);
+                EXPECT_EQ(static_cast<const td::td_api::inputMessageText&>(*sent.input_message_content_).text_->text_,
+                          "null");
+            }
+            co_return co_await dispatchSendQuery(std::move(query));
+        });
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).WillRepeatedly([] {
+        return AFuture<std::valarray<double>>::fromValue(std::valarray<double> { -0.2 });
+    });
+
+    auto messages = makeMessages();
+    messages->push_back(makeMessage(REPLY_ID, 99999, "Question"));
+    auto tool = tools::sendTelegramMessage(telegram, openAI, chat, std::move(messages));
+    OpenAITools tools {};
+    const auto result = util::await_synchronously(tool.handler({
+        .tools = tools,
+        .args = AJson::Object { { "text", "null" }, { "photo_filename", "null" }, { "audio_filename", "null" },
+                                { "reply_to_message_id", REPLY_ID }, { "allow_typos", false } },
+        .temporaryContext = emptySession(),
+        .allToolCalls = noToolCalls(),
+    }));
+    EXPECT_EQ(sends, 1);
+    EXPECT_TRUE(result.contains("sent successfully")) << result;
+}
+
+TEST(SendTelegramMessageTest, SendsVoiceNoteWithStringNullTextAndPhoto) {
+    auto telegram = _new<TelegramMock>();
+    auto openAI = _new<OpenAIMock>();
+    auto chat = makeChat("Test Chat");
+    const AString filename = "nullable-voice-{}.ogg"_format(std::chrono::steady_clock::now().time_since_epoch().count());
+    const APath dir("data/voice_messages");
+    dir.makeDirs();
+    const auto voice = dir / filename;
+    AFileOutputStream(voice) << AString("TDLib mock fixture");
+    AUI_DEFER { voice.removeFile(); };
+
+    int sends = 0;
+    EXPECT_CALL(*telegram, sendQuery(testing::_)).WillRepeatedly(
+        [&](td::td_api::object_ptr<td::td_api::Function> query) -> AFuture<ITelegramClient::Object> {
+            if (query->get_id() == td::td_api::sendMessage::ID) {
+                ++sends;
+                const auto& sent = static_cast<const td::td_api::sendMessage&>(*query);
+                EXPECT_EQ(sent.chat_id_, chat->id_);
+                EXPECT_EQ(sent.input_message_content_->get_id(), td::td_api::inputMessageVoiceNote::ID);
+            }
+            co_return co_await dispatchSendQuery(std::move(query));
+        });
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
+
+    auto tool = tools::sendTelegramMessage(telegram, openAI, chat, makeMessages());
+    OpenAITools tools {};
+    const auto result = util::await_synchronously(tool.handler({
+        .tools = tools,
+        .args = AJson::Object { { "text", "null" }, { "photo_filename", "null" }, { "audio_filename", filename },
+                                { "reply_to_message_id", nullptr } },
+        .temporaryContext = emptySession(),
+        .allToolCalls = noToolCalls(),
+    }));
+    EXPECT_EQ(sends, 1);
+    EXPECT_TRUE(result.contains("sent successfully")) << result;
 }
 
 // ===========================================================================
@@ -158,8 +241,8 @@ TEST(SendTelegramMessageTest, WrongChatId) {
     auto result = util::await_synchronously(tool.handler({
         .tools = tools,
         .args = AJson::Object{{"text", "Hello!"}, {"chat_id", 99999}},
-        .temporaryContext = {},
-        .allToolCalls = {},
+        .temporaryContext = emptySession(),
+        .allToolCalls = noToolCalls(),
     }));
 
     EXPECT_TRUE(result.contains("Error")) << "result = " << result;
@@ -194,8 +277,8 @@ TEST(SendTelegramMessageTest, MissingAllContent) {
     auto result = util::await_synchronously(tool.handler({
         .tools = tools,
         .args = AJson::Object{},  // empty args
-        .temporaryContext = {},
-        .allToolCalls = {},
+        .temporaryContext = emptySession(),
+        .allToolCalls = noToolCalls(),
     }));
 
     EXPECT_TRUE(result.contains("Error")) << "result = " << result;
@@ -234,8 +317,8 @@ TEST(SendTelegramMessageTest, BothPhotoAndAudioError) {
             {"photo_filename", "photo.jpg"},
             {"audio_filename", "audio.ogg"},
         },
-        .temporaryContext = {},
-        .allToolCalls = {},
+        .temporaryContext = emptySession(),
+        .allToolCalls = noToolCalls(),
     }));
 
     EXPECT_TRUE(result.contains("Error")) << "result = " << result;
@@ -243,9 +326,9 @@ TEST(SendTelegramMessageTest, BothPhotoAndAudioError) {
 }
 
 // ===========================================================================
-// sendTelegramMessage – Reply to message from another chat throws
+// sendTelegramMessage – Reply to message from another chat returns an error
 // ===========================================================================
-TEST(SendTelegramMessageTest, ReplyToMessageFromAnotherChatThrows) {
+TEST(SendTelegramMessageTest, ReplyToMessageFromAnotherChatReturnsError) {
     auto telegram = _new<TelegramMock>();
     auto openAI = _new<OpenAIMock>();
     auto chat = makeChat("Test Chat");
@@ -255,12 +338,14 @@ TEST(SendTelegramMessageTest, ReplyToMessageFromAnotherChatThrows) {
     messages->push_back(makeMessage(10, 99999, "msg1"));
     messages->push_back(makeMessage(11, 99999, "msg2"));
 
+    // TDLib answers getMessage with an error: message 42 does not belong to this chat
     EXPECT_CALL(*telegram, sendQuery(testing::_))
-        .Times(1)
+        .Times(testing::AtLeast(1))
         .WillRepeatedly([](td::td_api::object_ptr<td::td_api::Function> f) -> AFuture<ITelegramClient::Object> {
-            // Verify that at least one call is chatActionTyping
-            EXPECT_TRUE(f->get_id() == td::td_api::sendChatAction::ID ||
-                        f->get_id() == td::td_api::sendMessage::ID);
+            EXPECT_NE(f->get_id(), td::td_api::sendMessage::ID) << "the message must not be sent";
+            if (f->get_id() == td::td_api::getMessage::ID) {
+                co_return td::td_api::make_object<td::td_api::error>(404, "Message not found");
+            }
             co_return co_await dispatchSendQuery(std::move(f));
         });
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).Times(0);
@@ -269,18 +354,17 @@ TEST(SendTelegramMessageTest, ReplyToMessageFromAnotherChatThrows) {
         telegram, openAI, chat, std::move(messages));
 
     OpenAITools tools{};
-    EXPECT_THROW(
-        util::await_synchronously(tool.handler({
-            .tools = tools,
-            .args = AJson::Object{
-                {"text", "Hello!"},
-                {"reply_to_message_id", 42},
-            },
-            .temporaryContext = {},
-            .allToolCalls = {},
-        })),
-        AException
-    );
+    auto result = util::await_synchronously(tool.handler({
+        .tools = tools,
+        .args = AJson::Object{
+            {"text", "Hello!"},
+            {"reply_to_message_id", 42},
+        },
+        .temporaryContext = emptySession(),
+        .allToolCalls = noToolCalls(),
+    }));
+
+    EXPECT_TRUE(result.contains("another chat")) << "result = " << result;
 }
 
 // ===========================================================================
@@ -303,7 +387,7 @@ TEST(SendTelegramMessageTest, ReplyToExistingMessage) {
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_))
         .Times(1)
-        .WillRepeatedly(testing::Return(AFuture(std::valarray<double>{-0.2})));
+        .WillRepeatedly(testing::Return(AFuture<std::valarray<double>>::fromValue(std::valarray<double>{-0.2})));
 
     auto tool = tools::sendTelegramMessage(
         telegram, openAI, chat, std::move(messages));
@@ -315,8 +399,8 @@ TEST(SendTelegramMessageTest, ReplyToExistingMessage) {
             {"text", "Hello!"},
             {"reply_to_message_id", 42},
         },
-        .temporaryContext = {},
-        .allToolCalls = {},
+        .temporaryContext = emptySession(),
+        .allToolCalls = noToolCalls(),
     }));
 
     EXPECT_TRUE(result.contains("sent successfully")) << "result = " << result;
@@ -340,7 +424,7 @@ TEST(SendTelegramMessageTest, TooManyMessagesInRowThrows) {
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_))
         .Times(testing::AtLeast(1))
-        .WillRepeatedly(testing::Return(AFuture(std::valarray<double>{-0.2})));
+        .WillRepeatedly(testing::Return(AFuture<std::valarray<double>>::fromValue(std::valarray<double>{-0.2})));
 
     auto tool = tools::sendTelegramMessage(
         telegram, openAI, chat, std::move(messages));
@@ -352,8 +436,8 @@ TEST(SendTelegramMessageTest, TooManyMessagesInRowThrows) {
             auto result = util::await_synchronously(tool.handler({
                 .tools = tools,
                 .args = AJson::Object{{"text", "msg{}"_format(i)}},
-                .temporaryContext = {},
-                .allToolCalls = {},
+                .temporaryContext = emptySession(),
+                .allToolCalls = noToolCalls(),
             }));
             EXPECT_TRUE(result.contains("sent successfully")) << "at iteration " << i << ": " << result;
         }
@@ -382,7 +466,7 @@ TEST(SendTelegramMessageTest, MultiLineMessageGetsSplit) {
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_))
         .Times(testing::AtLeast(1))
-        .WillRepeatedly(testing::Return(AFuture(std::valarray<double>{-0.2})));
+        .WillRepeatedly(testing::Return(AFuture<std::valarray<double>>::fromValue(std::valarray<double>{-0.2})));
 
     auto tool = tools::sendTelegramMessage(
         telegram, openAI, chat, std::move(messages));
@@ -391,8 +475,8 @@ TEST(SendTelegramMessageTest, MultiLineMessageGetsSplit) {
     auto result = util::await_synchronously(tool.handler({
         .tools = tools,
         .args = AJson::Object{{"text", "line1\nline2\nline3"}},
-        .temporaryContext = {},
-        .allToolCalls = {},
+        .temporaryContext = emptySession(),
+        .allToolCalls = noToolCalls(),
     }));
 
     EXPECT_TRUE(result.contains("sent successfully")) << "result = " << result;
@@ -415,7 +499,7 @@ TEST(SendTelegramMessageTest, InvalidPhotoFilenameSlash) {
         });
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_))
         .Times(0)
-        .WillRepeatedly(testing::Return(AFuture(std::valarray<double>{-0.2})));
+        .WillRepeatedly(testing::Return(AFuture<std::valarray<double>>::fromValue(std::valarray<double>{-0.2})));
 
     auto tool = tools::sendTelegramMessage(
         telegram, openAI, chat, std::move(messages));
@@ -428,8 +512,8 @@ TEST(SendTelegramMessageTest, InvalidPhotoFilenameSlash) {
                 {"text", "hello"},
                 {"photo_filename", "subdir/photo.jpg"},
             },
-            .temporaryContext = {},
-            .allToolCalls = {},
+            .temporaryContext = emptySession(),
+            .allToolCalls = noToolCalls(),
         })),
         AException
     );
@@ -452,7 +536,7 @@ TEST(SendTelegramMessageTest, InvalidPhotoFilenameDotDot) {
         });
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_))
         .Times(0)
-        .WillRepeatedly(testing::Return(AFuture(std::valarray<double>{-0.2})));
+        .WillRepeatedly(testing::Return(AFuture<std::valarray<double>>::fromValue(std::valarray<double>{-0.2})));
 
     auto tool = tools::sendTelegramMessage(
         telegram, openAI, chat, std::move(messages));
@@ -465,8 +549,8 @@ TEST(SendTelegramMessageTest, InvalidPhotoFilenameDotDot) {
                 {"text", "hello"},
                 {"photo_filename", "../photo.jpg"},
             },
-            .temporaryContext = {},
-            .allToolCalls = {},
+            .temporaryContext = emptySession(),
+            .allToolCalls = noToolCalls(),
         })),
         AException
     );
@@ -489,7 +573,7 @@ TEST(SendTelegramMessageTest, InvalidAudioFilenameSlash) {
         });
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_))
         .Times(0)
-        .WillRepeatedly(testing::Return(AFuture(std::valarray<double>{-0.2})));
+        .WillRepeatedly(testing::Return(AFuture<std::valarray<double>>::fromValue(std::valarray<double>{-0.2})));
 
     auto tool = tools::sendTelegramMessage(
         telegram, openAI, chat, std::move(messages));
@@ -501,8 +585,8 @@ TEST(SendTelegramMessageTest, InvalidAudioFilenameSlash) {
             .args = AJson::Object{
                 {"audio_filename", "subdir/audio.ogg"},
             },
-            .temporaryContext = {},
-            .allToolCalls = {},
+            .temporaryContext = emptySession(),
+            .allToolCalls = noToolCalls(),
         })),
         AException
     );
@@ -536,8 +620,8 @@ TEST(SendTelegramMessageTest, InvalidAudioFilenameDotDot) {
             .args = AJson::Object{
                 {"audio_filename", "../audio.ogg"},
             },
-            .temporaryContext = {},
-            .allToolCalls = {},
+            .temporaryContext = emptySession(),
+            .allToolCalls = noToolCalls(),
         })),
         AException
     );
@@ -565,7 +649,7 @@ TEST(SendTelegramMessageTest, RepeatDetectionThrows) {
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_))
         .Times(testing::AtLeast(2))
-        .WillRepeatedly(testing::Return(AFuture(embeddingVec)));
+        .WillRepeatedly(testing::Return(AFuture<std::valarray<double>>::fromValue(embeddingVec)));
 
     // sendQuery may be called for typing action before the throw
     EXPECT_CALL(*telegram, sendQuery(testing::_))
@@ -582,8 +666,8 @@ TEST(SendTelegramMessageTest, RepeatDetectionThrows) {
         util::await_synchronously(tool.handler({
             .tools = tools,
             .args = AJson::Object{{"text", "Hello there!"}},
-            .temporaryContext = {},
-            .allToolCalls = {},
+            .temporaryContext = emptySession(),
+            .allToolCalls = noToolCalls(),
         })),
         AException
     );
@@ -607,7 +691,7 @@ TEST(SendTelegramMessageTest, FirstMessageEncouragesFollowUp) {
 
     EXPECT_CALL(*openAI, embedding(testing::_, testing::_))
         .Times(1)
-        .WillRepeatedly(testing::Return(AFuture(std::valarray<double>{-0.2})));
+        .WillRepeatedly(testing::Return(AFuture<std::valarray<double>>::fromValue(std::valarray<double>{-0.2})));
 
     auto tool = tools::sendTelegramMessage(
         telegram, openAI, chat, std::move(messages));
@@ -616,8 +700,8 @@ TEST(SendTelegramMessageTest, FirstMessageEncouragesFollowUp) {
     auto result = util::await_synchronously(tool.handler({
         .tools = tools,
         .args = AJson::Object{{"text", "Hi!"}},
-        .temporaryContext = {},
-        .allToolCalls = {},
+        .temporaryContext = emptySession(),
+        .allToolCalls = noToolCalls(),
     }));
 
     EXPECT_TRUE(result.contains("follow-up")) << "result = " << result;

@@ -8,19 +8,23 @@
 
 static constexpr auto LOG_TAG = "tools::forwardMessage";
 
-OpenAITools::Tool tools::forwardMessage(_<ITelegramClient> telegram, _<td::td_api::chat> fromChat) {
+OpenAITools::Tool tools::forwardMessage(_<ITelegramClient> telegram, ChatTarget target) {
     return {
         .name = "forward_message",
-        .description = "Forwards one or more messages from \"{}\" to another chat (e.g., to a friend, "
-                       "a group, or to Saved Messages). Use this when you find a post in a channel/a message in PM "
-                       "interesting enough to share. You can optionally add a comment that will be sent as a separate "
-                       "interesting after the forward."_format(fromChat->title_),
+        .description = "Forwards one or more messages from the current or specified chat to another chat. "
+                       "Use this when you find a post or message worth sharing. An optional comment is sent "
+                       "as a separate message after the forward.",
         .parameters = {
             .properties = {
+                {"from_chat_id", {
+                    .type = "integer",
+                    .description = "ID of the source chat. Pass null to use the current chat.",
+                    .nullable = true,
+                }},
                 {"message_ids", {
                     .type = "array",
                     .description = "IDs of the messages to forward. Taken from message_id attributes in <message> tags. "
-                                   "Pass a single-element array to forward just one message.",
+                                   "Pass a single-element array to forward just one message. These message_ids must belong to from_chat_id.",
                     .items = OpenAITools::Tool::Parameters::Property::make({.type = "integer"}),
                 }},
                 {"to_chat_id", {
@@ -36,9 +40,16 @@ OpenAITools::Tool tools::forwardMessage(_<ITelegramClient> telegram, _<td::td_ap
                     .nullable = true,
                 }},
             },
-            .required = {"message_ids", "to_chat_id", "comment"},
+            .required = {"from_chat_id", "message_ids", "to_chat_id", "comment"},
         },
-        .handler = [telegram, fromChat](OpenAITools::Ctx ctx) -> AFuture<AString> {
+        .handler = [telegram = std::move(telegram), target = std::move(target)](OpenAITools::Ctx ctx) -> AFuture<AString> {
+            auto fromChat = co_await [&]() -> AFuture<_<td::td_api::chat>> {
+                auto fromChatId = util::jsonAsLongInt(ctx.args["from_chat_id"]);
+                if (!fromChatId) {
+                    co_return target();
+                }
+                co_return co_await telegram->getChat(*fromChatId);
+            }();
             auto toChatId  = util::jsonAsLongInt(ctx.args["to_chat_id"]).valueOrException("to_chat_id integer required");
             auto comment   = ctx.args["comment"].asStringOpt();
 

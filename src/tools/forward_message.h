@@ -1,5 +1,6 @@
 #pragma once
 #include "OpenAITools.h"
+#include "chat_target.h"
 #include "telegram/ITelegramClient.h"
 
 namespace tools {
@@ -12,5 +13,5 @@ namespace tools {
  * @param telegram  The Telegram client.
  * @param fromChat  The chat currently opened (source of the message).
  */
-OpenAITools::Tool forwardMessage(_<ITelegramClient> telegram, _<td::td_api::chat> fromChat);
+OpenAITools::Tool forwardMessage(_<ITelegramClient> telegram, ChatTarget target);
 }

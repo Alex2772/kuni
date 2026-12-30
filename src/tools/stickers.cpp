@@ -38,7 +38,7 @@ AFuture<AString> llmui::listFavoriteStickers(ITelegramClient& telegram, IOpenAIC
     for (auto& sticker : co_await getSavedStickers(telegram)) {
         llmui::checkForMaliciousPayloads(sticker->emoji_);
         const auto xmlTag =
-            "sticker sticker_id=\"{}\" emoji=\"{}\""_format(sticker->id_, sticker->emoji_);
+            "sticker sticker_id=\"{}\" emoji=\"{}\""_format(fmt::group_digits(sticker->id_), sticker->emoji_);
         // we rely on cache in llmui::image.
         out += co_await llmui::image({}, openAI, co_await llmui::fetchMedia(telegram, sticker->sticker_), xmlTag);
         out += "\n";
@@ -63,7 +63,7 @@ OpenAITools::Tool tools::stickers::save(_<ITelegramClient> telegram) {
         .description = "Saves sticker so you can use them later. Use this if you liked a sticker",
         .parameters = {
             .properties = {
-                {"sticker_id", {.type = "integer", .description = "sticker_id of the sticker you would like to save"}},
+                {"sticker_id", {.type = "string", .description = "sticker_id of the sticker you would like to save"}},
             },
             .required = {"sticker_id"},
         },
@@ -86,13 +86,13 @@ OpenAITools::Tool tools::stickers::save(_<ITelegramClient> telegram) {
     };
 }
 
-OpenAITools::Tool tools::stickers::send(_<ITelegramClient> telegram, _<td::td_api::chat> chat) {
+OpenAITools::Tool tools::stickers::send(_<ITelegramClient> telegram, ChatTarget target) {
     return {
         .name = "sticker_send",
-        .description = "Sends specified sticker to \"{}\" chat"_format(chat->title_),
+        .description = "Sends the specified sticker to the current chat.",
         .parameters = {
             .properties = {
-                {"sticker_id", {.type = "integer", .description = "sticker_id of the sticker you would like to send"}},
+                {"sticker_id", {.type = "string", .description = "sticker_id of the sticker you would like to send"}},
                 {"reply_to_message_id", {
                     .type = "integer",
                     .description = "If specified, the message will be rendered as a reply to the "
@@ -103,7 +103,8 @@ OpenAITools::Tool tools::stickers::send(_<ITelegramClient> telegram, _<td::td_ap
             },
             .required = {"sticker_id", "reply_to_message_id"},
         },
-        .handler = [telegram = std::move(telegram), chat = std::move(chat)](OpenAITools::Ctx ctx) -> AFuture<AString> {
+        .handler = [telegram = std::move(telegram), target = std::move(target)](OpenAITools::Ctx ctx) -> AFuture<AString> {
+            const auto chat = target();
             const auto stickerId = util::jsonAsLongInt(ctx.args["sticker_id"]).valueOrException("sticker_id integer required");
             const auto replyTo = util::jsonAsLongInt(ctx.args["reply_to_message_id"]).valueOr(0);
             if (stickerId == 0) {

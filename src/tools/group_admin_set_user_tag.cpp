@@ -6,17 +6,17 @@
 
 #include "util/json_utils.h"
 
-OpenAITools::Tool tools::groupAdminSetUserTag(_<ITelegramClient> telegram, _<td::td_api::chat> chat) {
+OpenAITools::Tool tools::groupAdminSetUserTag(_<ITelegramClient> telegram, ChatTarget target) {
     return {
         .name = "group_admin_set_user_tag",
-        .description = "Administrative tool for \"{}\" chat. Sets (or clears) the member tag shown next to a "
+        .description = "Uses administrator permissions to set or clear the member tag shown next to a "
                        "user's name on every message they send in this group. Telegram member tags are normally "
                        "used to pin a short label to someone — their role, what they're into, a running joke, or "
                        "just a nickname that sticks. Unlike a one-off insult in chat, a tag is persistent and "
                        "visible on literally everything that person says afterwards, so this is a real vibe-check: "
                        "only tag someone if you've actually formed an opinion about them worth broadcasting "
-                       "permanently, not on a whim. Set a tag based on your perception of the user (use #ask). Max 16"
-                       "characters, no emoji. Pass an empty tag to remove an existing one."_format(chat->title_),
+                       "permanently, not on a whim. Set a tag based on your perception of the user (use #diary_search). Max 16"
+                       "characters, no emoji. Pass an empty tag to remove an existing one.",
         .parameters = {
             .properties = {
                 {"user_id", {.type = "integer", .description = "ID of the user to tag. Can be acquired from sender_id."}},
@@ -24,7 +24,8 @@ OpenAITools::Tool tools::groupAdminSetUserTag(_<ITelegramClient> telegram, _<td:
             },
             .required = {"user_id", "tag"},
         },
-        .handler = [telegram = std::move(telegram), chat = std::move(chat)](OpenAITools::Ctx ctx) -> AFuture<AString> {
+        .handler = [telegram = std::move(telegram), target = std::move(target)](OpenAITools::Ctx ctx) -> AFuture<AString> {
+            const auto chat = target();
             if (ctx.args.contains("chat_id")) {
                 if (ctx.args["chat_id"].asLongInt() != chat->id_) {
                     co_return "Error: you can't tag users from other chats. Open them first. You are currently in chat \"{}\""_format(chat->title_);

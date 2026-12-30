@@ -10,7 +10,10 @@
 #include "NotificationManager.h"
 #include "AppBase.h"
 #include "IOpenAIChat.h"
+#include "prompts.h"
+#include "util/page_injection.h"
 
+#include <algorithm>
 #include <random>
 
 static constexpr auto LOG_TAG = "Worker";
@@ -19,67 +22,53 @@ using namespace std::chrono_literals;
 
 extern std::default_random_engine gRandomEngine;
 
+namespace {
+/**
+ * @brief RAII scoped timer that reports elapsed wall-clock time to AppBase::reportPhaseTiming on
+ * destruction.
+ * @details
+ * Used to break down a single Worker::handleNotification iteration into named phases (e.g.
+ * "thinking", "diary_lookup") so Grafana can render a per-iteration breakdown of where time went.
+ */
+struct ScopedPhaseTimer: aui::noncopyable {
+    ScopedPhaseTimer(AppBase& app, AString phase): mApp(app), mPhase(std::move(phase)), mStartedAt(std::chrono::steady_clock::now()) {}
 
-AFuture<std::valarray<double>> contextEmbedding(ALogger& logger, IOpenAIChat& openAI, ranges::range auto&& rng) {
-    logger.trace(LOG_TAG) << "contextEmbedding";
-    AString basePrompt;
-    AUI_ASSERT(!ranges::empty(rng));
-    for (const IOpenAIChat::Message& message : rng) {
-        if (!message.reasoning.empty()) {
-            basePrompt += message.reasoning;
-            basePrompt += "\n\n";
-        }
-        if (!message.reasoning_content.empty()) {
-            basePrompt += message.reasoning_content;
-            basePrompt += "\n\n";
-        }
-        basePrompt += message.content;
-        basePrompt += "\n\n---\n\n";
+    ~ScopedPhaseTimer() {
+        const auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - mStartedAt);
+        mApp.reportPhaseTiming(mPhase, duration);
     }
-    co_return co_await openAI.embedding({ .config = config().embedding }, basePrompt);
-}
+
+private:
+    AppBase& mApp;
+    AString mPhase;
+    std::chrono::steady_clock::time_point mStartedAt;
+};
+
+struct ReasoningDraft {
+    IOpenAIChat::Response answer;
+    _<ReasoningRecall> recall;
+};
+}   // namespace
+
 
 [[nodiscard]]
 static AFuture<> processRandomlyGoSleep(ALogger& logger, bool& wakeUp) {
-    if (config().randomlyGoSleep) {
-        if (std::uniform_real_distribution(0.0, 1.0)(gRandomEngine) < 0.01) {
-            // 1. randomly go afk is humane
-            // 2. reduce resource usage:
-            //    - less conversations would be made
-            //    - in case of group chats and telegram channels, messages would be processed in batches
-            const auto duration = std::chrono::minutes(std::uniform_int_distribution(15, 120)(gRandomEngine));
-            logger.info(LOG_TAG)
-                << "Going to sleep for " << std::chrono::duration_cast<std::chrono::minutes>(duration).count() << " minutes";
-            wakeUp = false;
-            for (int i = 0; i < std::chrono::duration_cast<std::chrono::seconds>(duration).count(); ++i) {
-                // костыль ну да сойдёт
-                if (wakeUp) {
-                    logger.info(LOG_TAG) << "Early wake up";
-                    break;
-                }
-                co_await AThread::asyncSleep(1s);
+    if (std::uniform_real_distribution(0.0, 1.0)(gRandomEngine) < config().randomlyGoSleepChance) {
+        // 1. randomly go afk is humane
+        // 2. reduce resource usage:
+        //    - less conversations would be made
+        //    - in case of group chats and telegram channels, messages would be processed in batches
+        const auto duration = std::chrono::minutes(std::uniform_int_distribution(15, 120)(gRandomEngine));
+        logger.info(LOG_TAG)
+            << "Going to sleep for " << std::chrono::duration_cast<std::chrono::minutes>(duration).count() << " minutes";
+        wakeUp = false;
+        for (int i = 0; i < std::chrono::duration_cast<std::chrono::seconds>(duration).count(); ++i) {
+            // костыль ну да сойдёт
+            if (wakeUp) {
+                logger.info(LOG_TAG) << "Early wake up";
+                break;
             }
-        }
-    }
-}
-
-[[nodiscard]]
-static AFuture<> processShortcutOpen(NotificationManager::Notification& notification, const IOpenAIChat::Session& temporaryContext) {
-    if (notification.actions.handlers().size() == 1) {
-        const auto& action = notification.actions.handlers().begin()->second;
-        if (action.name == "open" && action.parameters.properties.size() == 0) {
-            // shortcut/optimization: if the notification gives the only option to open it, there's no
-            // need to ask LLM whether it wants to open the notification because it does it
-            // in 100% cases.
-            // Also, this greatly fits in the current architecture, because we can't change notification
-            // text at runtime, BUT we can provide more recent data by giving the notification code
-            // control by calling "open()".
-            notification.message = co_await action.handler({
-              .tools = notification.actions,
-              .args = AJson {},
-              .temporaryContext = temporaryContext,
-              .allToolCalls = {},
-            });
+            co_await AThread::asyncSleep(1s);
         }
     }
 }
@@ -113,17 +102,57 @@ processIgnoreChance(ALogger& logger, IOpenAIChat::Session& temporaryContext, boo
     return false;
 }
 
-AFuture<> Worker::handleNotification(std::shared_ptr<bool> alive, NotificationManager::Notification notification) {
+AFuture<> Worker::handleNotification(
+    std::shared_ptr<bool> alive, NotificationManager::Notification notification, const OpenAITools& tools, const AJson& toolSchema) {
 #ifndef AUI_TESTS_MODULE
     co_await processRandomlyGoSleep(mLogger, mWakeUp);
 #endif
     AUI_ASSERT(AThread::current() == getThread());
     AUI_DEFER { mApp.onOffline(); };
     AUI_ASSERT(*alive);
-    mAskCalledThisTurn = false;
     try {
         bool canIgnore = true;
-        co_await processShortcutOpen(notification, mTemporaryContext);
+        bool retriedWithoutAction = false;
+        mPauseRequested = false;
+
+        // Alex2772 (10 Dec 2026): a diary card lives exactly one turn. The previous turn's cards are
+        // removed here, as the exact inverse of what was prepended, so the injection query and every
+        // other consumer of the context - shortcut handlers, dumps - never sees a stale card. Tool
+        // rounds of the same turn do not strip: this is the top of a turn.
+        stripDiaryCards();
+
+        if (notification.openConversation) {
+            page_injection::OpenChatInjection opened;
+            notification.message = co_await notification.openConversation(mLogger, mTemporaryContext, opened);
+            notification.header = std::move(opened.header);
+            notification.pageReferences = std::move(opened.pageReferences);
+            notification.recallHistory = std::move(opened.recallHistory);
+        }
+
+        // Alex2772 (20 Dec 2026): the chat-open page injection lives in the notification cycle: the channel
+        // supplies the header line and the page references in the notification; the pages are loaded here by
+        // the core injector and the message is composed with the exact separators the Telegram path glued the
+        // open-chat text with before. This text is persistent context: it is not a one-turn card - no
+        // stripCards or cooldown. An unchanged page already in the context is not repeated.
+        if (notification.header || !notification.pageReferences.empty()) {
+            const auto maxChars = std::size_t(std::max(0, config().pageInjectionMaxChars));
+            AString composed;
+            if (notification.header) {
+                composed += *notification.header;
+            }
+            if (!notification.pageReferences.empty()) {
+                auto pages = page_injection::injectPages(mApp.diary().pages(), notification.pageReferences, maxChars,
+                    config().toolsDedup ? mTemporaryContext : kEmptyTemporaryContext);
+                if (!pages.empty()) {
+                    if (!composed.empty()) {
+                        composed += "\n";
+                    }
+                    composed += std::move(pages);
+                }
+            }
+            composed += std::move(notification.message);
+            notification.message = std::move(composed);
+        }
 
         mLogger.info(LOG_TAG) << "Processing notification: " << notification.message;
 
@@ -131,6 +160,14 @@ AFuture<> Worker::handleNotification(std::shared_ptr<bool> alive, NotificationMa
             .role = IOpenAIChat::Message::Role::USER,
             .content = std::move(notification.message),
         };
+
+        if (mTemporaryContext.isTooLarge()) {
+            // we are stuck; ignore the event
+            mLogger.warn("AppBase") << "Fatal overflow of context; can't recover";
+            mTemporaryContext.clear();
+            mInjectedCards.clear();   // the cards went with the context: nothing left to strip
+            co_return;
+        }
 
         // naxyi was here.
         // the reasons why I have moved it below diary lookup:
@@ -146,151 +183,226 @@ AFuture<> Worker::handleNotification(std::shared_ptr<bool> alive, NotificationMa
         //    they remember random fact from their sick brain and start yelling "DID YOU KNOW U SHOULD
         //    SHIT STANDING UPRIGHT" while didn't finish their explanation on why c++ is better than
         //    rust.
-        bool pauseFlag = false;
-    naxyi_populate_ctx:
-        if (!mApp.diary().list().empty()) {
-            AString diary;
-
-            // performs scan on diary based on entire context.
-            // this will find common cues which are related to current conversation.
-            if (config().diaryInjectionMaxLength > 0) {
-                auto currentContext =
-                    co_await contextEmbedding(mLogger, *mApp.openAI(), mTemporaryContext | ranges::view::take_last(3));
-                auto relatednesses = co_await mApp.diary().query(currentContext, { .confidenceFactor = 0.f });
-
-                for (const auto& i : relatednesses) {
-                    const auto& [entryIt, relatedness] = i;
-                    if (relatedness < mRelevanceThreshold) {
-                        if (diary.empty()) {
-                            // relax threshold for future queries.
-                            mRelevanceThreshold = glm::mix(0.5f, float(relatedness), 0.9f);
-                        }
-                        break;
-                    }
-                    if (diary.length() >= config().diaryInjectionMaxLength) {
-                        // set the minimum constraint for the future queries
-                        mRelevanceThreshold = relatedness;
-                        break;
-                    }
-                    diary += takeDiaryEntry(i);
-                }
-            }
-
-            if (!diary.empty()) {
-                diary += mTemporaryContext.last().content;
-                mTemporaryContext.last().content = std::move(diary);
-            }
+        // Alex2772 (10 Dec 2026): the mandatory diary injection ("what she suddenly remembers") lives
+        // in code, not in a prompt: Kuni recalls without deciding to call a tool. It is compact and
+        // budgeted because injecting whole entries bloated the context, and it fires exactly once per
+        // incoming notification - never between the tool calls of one turn, for the reasons described
+        // above.
+        if (AString diaryCards = co_await buildDiaryInjection(std::move(notification.recallHistory)); !diaryCards.empty()) {
+            // into the content of the last message, never into the system prompt or earlier messages:
+            // the start of the context is never changed mid-session. The exact text is kept in
+            // mInjectedCards to be stripped back out when the turn is over.
+            mTemporaryContext.last().content =
+                DiaryInjection::prependCards(diaryCards, mTemporaryContext.last().content);
+            mInjectedCards = std::move(diaryCards);
         }
+        auto unavailable = tools.unavailableNames();
+        if (!unavailable.empty()) {
+            mTemporaryContext.last().content += "\nUnavailable tools in the current state: " + unavailable.join(", ") + ".";
+        }
+        bool inspectReasoning = true;
+        const auto continuationRounds = config().diaryInjectionReasoningContinuationRounds;
+        const auto continuationPosition = mTemporaryContext.size();
+        AVector<IOpenAIChat::Message> reasoningContinuation;
+        ASet<AString> recalledPages;
+        const auto contextWithContinuation = [&] {
+            auto session = mTemporaryContext;
+            session.insert(session.begin() + continuationPosition, reasoningContinuation.begin(), reasoningContinuation.end());
+            return session;
+        };
 
     naxyi_preserve_ctx:
-        updateTools(notification.actions);
-        if (!mAskCalledThisTurn) {
-            // remind LLM to call #ask before responding.
-            // Injected as a system-level checkpoint so LLM sees it right before generating its next
-            // action.
-            if (config().remindUseAsk) {
-                mTemporaryContext.last().content +=
-                    "\n[system] Have you called #ask yet this turn? "
-                    "If the message involves personal topics, past events, questions, or people you "
-                    "know — "
-                    "call #ask BEFORE send_telegram_message.";
-            }
+        if (mTemporaryContext.size() < continuationPosition) {
+            co_return;
         }
-        auto escape = [&](OpenAITools::Ctx ctx) -> AFuture<AString> {
-            pauseFlag = true;
-            if (mApp.isActingProactively()) {
-                // at the end of "actProactively", let's try to encourage LLM to write someone, still.
-                // if LLM's haven't written to anyone at this point, this notification will guide the
-                // LLM that dismissive action is not acceptable and LLM will try to revisit some older
-                // dialog despite no cue. if LLM actually have written to someone at this point, LLM
-                // will initiate a dialog with one more person.
-                mApp.notificationManager().passNotificationToAI({
-                    .message = "You should write someone else and be more proactive.",
-                    .pin = "<act_proactively />",
-                });
-            }
-            co_return "Success";
+        const IOpenAIChat::Params chatParams {
+            .systemPrompt = mApp.getSystemPrompt(),
+            .tools = toolSchema,
         };
-        notification.actions.insert({
-          .name = "pause",
-          .description = "Pauses the conversation",
-          .handler = escape,
-        });
-        notification.actions.insert({
-          .name = "wait",
-          .description = "Wait until further notifications",
-          .handler = escape,
-        });
-        IOpenAIChat::Response botAnswer = co_await [&]() -> AFuture<IOpenAIChat::Response> {
-            MetricsBreadcumbs::Point metric(mApp.metricBreadcumbs(), "function", "notification processing loop");
-            auto response = mApp.openAI()->chatStreaming(
-                {
-                  .systemPrompt = mApp.getSystemPrompt(),
-                  .tools = notification.actions.asJson(),
-                },
-                mTemporaryContext);
-            connect(response->response.changed, mApp, [&](IOpenAIChat::Response response) {
-                mApp.onResponseAssembling(std::move(response));
-            });
-            co_await response->completed;
-            co_return std::move(*response->response);
-        }();
-        AUI_ASSERT(AThread::current() == getThread());
-
-        if (botAnswer.choices.empty() || botAnswer.choices.at(0).message.tool_calls.empty()) {
-            // no tool calls.
-            // each LLMs turn should end with "wait" or "pause"
-            mLogger.warn(LOG_TAG) << "LLM didn't perform any action.";
-            if (!botAnswer.choices.empty()) {
-                // guiderails to make LLM tool-centric.
-                const auto& content = botAnswer.choices.at(0).message.content;
-                if (content.contains("#send_telegram_message")) {
-                    // qwen3.5 bug: misused examples
-                    mTemporaryContext << IOpenAIChat::Message {
-                        .role = IOpenAIChat::Message::Role::USER,
-                        .content =
-                            "Nice thoughts! However you should be tool-centric. Make sure you "
-                            "made tool calls. The message you provided is not visible to anyone but "
-                            "you.",
-                    };
-                    goto naxyi_preserve_ctx;
+        const auto generate = [&](const IOpenAIChat::Session& session, bool inspect) -> AFuture<ReasoningDraft> {
+            _<ReasoningRecall> recall;
+            bool recallStarted = false;
+            const auto observeReasoning = [&](const IOpenAIChat::Response& response) {
+                if (!inspect || response.choices.empty() || ReasoningRecall::textOf(response.choices.front().message).empty()) {
+                    return;
                 }
-                if (content.contains("<message") && content.contains("</message>")) {
-                    // gemma4 bug: does not perform tool calls, instead, replies with the following
-                    // content <message message_id=\"8759834210\" date=\"2026-04-16 01:56:10\"
-                    // sender=\"You (Kuni)\"> Ой, и что же ты там читаешь? Надеюсь, только самое милое!
-                    // 😼✨
-                    // </message>
-
-                    mTemporaryContext << IOpenAIChat::Message {
-                        .role = IOpenAIChat::Message::Role::USER,
-                        .content =
-                            "Nice thoughts! However you should be tool-centric. Make sure you "
-                            "made tool calls. The message you provided is not visible to anyone but "
-                            "you. Call "
-                            "#wait if you are unsure.",
-                    };
-                    goto naxyi_preserve_ctx;
+                try {
+                    if (!std::exchange(recallStarted, true)) {
+                        recall = mDiaryInjection.startReasoningRecall(mApp.openAI(), mTemporaryContext, recalledPages);
+                    }
+                    if (recall) {
+                        recall->observe(ReasoningRecall::textOf(response.choices.front().message));
+                    }
+                } catch (const AException& e) {
+                    recall = nullptr;
+                    mLogger.warn(LOG_TAG) << "Reasoning recall skipped: " << e;
                 }
-            }
-            // punish llm for not performing tool calls.
-            mTemporaryContext << IOpenAIChat::Message {
-                .role = IOpenAIChat::Message::Role::USER,
-                .content =
-                    "Nice thoughts! However you should be tool-centric. Make sure you "
-                    "made tool calls. The message you provided is not visible to anyone but you. Call "
-                    "#wait if "
-                    "you are unsure.",
             };
-            goto naxyi_preserve_ctx;
+            MetricsBreadcumbs::Point metric(mApp.metricBreadcumbs(), "function", "notification processing loop");
+            ScopedPhaseTimer phaseTimer(mApp, "thinking");
+            auto response = mApp.openAI()->chatStreaming(chatParams, session);
+            auto connection = connect(response->response.changed, mApp, [&](IOpenAIChat::Response response) {
+                observeReasoning(response);
+                mApp.onResponseAssembling(std::move(response), mTemporaryContext.sessionId);
+            });
+            AUI_DEFER { connection->disconnect(); };
+            co_await response->completed;
+            observeReasoning(*response->response);
+            co_return ReasoningDraft { .answer = std::move(*response->response), .recall = std::move(recall) };
+        };
+        const auto firstRequest = std::exchange(inspectReasoning, false);
+        const auto generateForTurn = [&]() -> AFuture<ReasoningDraft> {
+            if (reasoningContinuation.empty()) {
+                co_return co_await generate(mTemporaryContext, firstRequest);
+            }
+            const auto session = contextWithContinuation();
+            if (session.isTooLarge()) {
+                reasoningContinuation.clear();
+                mLogger.info(LOG_TAG) << "Reasoning recall continuation dropped reason=context_limit";
+                co_return co_await generate(mTemporaryContext, firstRequest);
+            }
+            co_return co_await generate(session, firstRequest);
+        };
+        auto draft = co_await generateForTurn();
+        const auto replayLimit = std::max(std::size_t(1), continuationRounds);
+        std::size_t replays = 0;
+        AStringView stopReason = "no_reasoning_or_pages";
+        while (replays < replayLimit && draft.recall && !draft.answer.choices.empty()) {
+            auto reasoning = ReasoningRecall::textOf(draft.answer.choices.front().message);
+            try {
+                stopReason = "recall_error";
+                const auto result = co_await draft.recall->finish(reasoning).withTimeout(12s);
+                if (result.windows) {
+                    mLogger.info(LOG_TAG)
+                        << "Reasoning recall windows=" << result.windows << " searched=" << result.searched << " candidates="
+                        << result.candidates << " embedding_failed=" << result.embeddingFailed << " search_timed_out="
+                        << result.searchTimedOut << " selected=" << (result.match ? result.match->fileName : AString {});
+                }
+                if (!result.match) {
+                    stopReason = result.embeddingFailed ? "embedding_failed" : "no_verified_page";
+                    break;
+                }
+                if (mTemporaryContext.size() < continuationPosition) {
+                    co_return;
+                }
+                auto cards = mDiaryInjection.reasoningCard(*result.match, mTemporaryContext);
+                if (cards.empty()) {
+                    stopReason = "card_unavailable";
+                    break;
+                }
+                const auto recollection = "<system_reminder>\n{}\n{}</system_reminder>\n"_format(
+                    AStringView(prompts().reasoningRecallReminder).trim(), cards);
+                auto session = contextWithContinuation();
+                if (continuationRounds) {
+                    session << IOpenAIChat::Message {
+                      .role = IOpenAIChat::Message::Role::ASSISTANT,
+                      .reasoning_content = reasoning,
+                    } << IOpenAIChat::Message {
+                      .role = IOpenAIChat::Message::Role::USER,
+                      .content = recollection,
+                    };
+                } else {
+                    session.last().content = DiaryInjection::prependCards(recollection, session.last().content);
+                }
+                if (session.isTooLarge()) {
+                    stopReason = "context_limit";
+                    break;
+                }
+                mLogger.info(LOG_TAG)
+                    << "Reasoning recall injected page=" << result.match->fileName << " round=" << (replays + 1) << '\n'
+                    << recollection;
+                recalledPages.insert(result.match->fileName);
+                stopReason = "replay_error";
+                auto replay = co_await generate(session, continuationRounds && replays + 1 < replayLimit);
+                const AStringView finishReason =
+                    replay.answer.choices.empty() ? AStringView {} : AStringView(replay.answer.choices.front().finish_reason);
+                if (replay.answer.choices.empty() ||
+                    (continuationRounds && finishReason != "stop" && finishReason != "tool_calls")) {
+                    stopReason = "incomplete_replay";
+                    break;
+                }
+                if (mTemporaryContext.size() < continuationPosition) {
+                    co_return;
+                }
+                if (continuationRounds) {
+                    // Alex2772 (25 Dec 2026): the draft and the technical user message belong only to the
+                    // model's request. Tool handlers and dumps need the conversation as it actually happened.
+                    reasoningContinuation << std::move(session[session.size() - 2]) << std::move(session.last());
+                } else {
+                    mTemporaryContext.last().content = std::move(session.last().content);
+                    mInjectedCards = DiaryInjection::prependCards(recollection, mInjectedCards);
+                }
+                mDiaryInjection.rememberReasoningPage(result.match->fileName);
+                draft = std::move(replay);
+                ++replays;
+                stopReason = "no_reasoning_or_pages";
+                mLogger.info(LOG_TAG) << "Reasoning recall replay page=" << result.match->fileName << " verified_by=source_and_reasoning";
+            } catch (const AException& e) {
+                const auto message = e.getMessage();
+                const auto timeout = message.find("timed out after ");
+                if (timeout != AString::NPOS) {
+                    mLogger.warn(LOG_TAG) << "Reasoning recall skipped: " << message.substr(timeout);
+                } else {
+                    mLogger.warn(LOG_TAG) << "Reasoning recall skipped: " << e;
+                }
+                break;
+            }
         }
+        if (firstRequest && continuationRounds && config().diaryInjectionStreamingReasoning && config().diaryInjectionSemanticPages) {
+            mLogger.info(LOG_TAG)
+                << "Reasoning recall continuation rounds=" << replays << " limit=" << replayLimit
+                << " stop=" << (replays == replayLimit ? "round_limit" : stopReason);
+        }
+        AUI_ASSERT(AThread::current() == getThread());
+        if (mTemporaryContext.size() < continuationPosition) {
+            co_return;
+        }
+
+        const auto hasToolCalls = [](const IOpenAIChat::Response& response) {
+            return !response.choices.empty() && !response.choices.front().message.tool_calls.empty();
+        };
+        if (!hasToolCalls(draft.answer)) {
+            if (std::exchange(retriedWithoutAction, true)) {
+                mLogger.warn(LOG_TAG) << "Tool action missing after the retry; ending notification";
+                co_return;
+            }
+            auto session = contextWithContinuation();
+            if (!draft.answer.choices.empty() && !draft.answer.choices.front().message.content.empty()) {
+                auto& message = draft.answer.choices.front().message;
+                message.role = IOpenAIChat::Message::Role::ASSISTANT;
+                session << std::move(message);
+            }
+            session << IOpenAIChat::Message {
+                .role = IOpenAIChat::Message::Role::USER,
+                .content = "<system_reminder>\n{}\n</system_reminder>"_format(
+                    AStringView(prompts().toolActionRetry).trim()),
+            };
+            if (session.isTooLarge()) {
+                mLogger.warn(LOG_TAG) << "Tool action retry skipped: context limit";
+                co_return;
+            }
+            mLogger.info(LOG_TAG) << "Retrying notification with an explicit tool action reminder";
+            // Only dispatched actions belong to the conversation and the diary.
+            draft = co_await generate(session, false);
+            if (!hasToolCalls(draft.answer)) {
+                const auto reason = draft.answer.choices.empty() ? AStringView("empty_response")
+                    : AStringView(draft.answer.choices.front().finish_reason);
+                mLogger.warn(LOG_TAG) << "Tool action retry produced no calls; ending notification finish_reason="
+                                      << reason;
+                co_return;
+            }
+            if (mTemporaryContext.size() < continuationPosition) {
+                co_return;
+            }
+        }
+        auto& botAnswer = draft.answer;
 
         if (processIgnoreChance(mLogger, mTemporaryContext, canIgnore, botAnswer.choices.at(0).message)) {
             goto naxyi_preserve_ctx;
         }
 
         {
-            auto toolCalls = co_await notification.actions.handleToolCalls(
+            auto toolCalls = co_await tools.handleToolCalls(
                 botAnswer.choices.at(0).message.tool_calls, mApp.metricBreadcumbs(), mTemporaryContext, mLogger);
             if (ranges::any_of(toolCalls, [](const IOpenAIChat::Message& msg) {
                     return msg.content.contains(IOpenAIChat::EMBEDDING_TAG);
@@ -323,34 +435,23 @@ AFuture<> Worker::handleNotification(std::shared_ptr<bool> alive, NotificationMa
             AUI_ASSERT(AThread::current() == getThread());
         }
 
-        if (pauseFlag) {
-        finish:
+        if (mPauseRequested) {
             if (botAnswer.usage.total_tokens >= config().diaryTokenCountTrigger) {
                 co_await diaryDumpMessages();
             }
             co_return;
         }
-        if (!notification.actions.handlers().empty()) {
+        mTemporaryContext.last().content += "\nWhat's your next action? Use a tool to act.";
+        if (auto nowUnavailable = tools.unavailableNames(); nowUnavailable != unavailable) {
+            unavailable = std::move(nowUnavailable);
             mTemporaryContext.last().content +=
-                "\nWhat's your next action? Use a `tool` to act. Use #ask to consult with your "
-                "knowledge database. The following tools available: " +
-                AStringVector(notification.actions.handlers().keyVector()).join(", ");
+                unavailable.empty()
+                    ? "\nAll tools are now available."
+                    : "\nUnavailable tools in the current state: " + unavailable.join(", ") + ".";
         }
-        if (ranges::any_of(botAnswer.choices.at(0).message.tool_calls, [](const IOpenAIChat::Message::ToolCall& t) {
-                return t.function.name == "send_telegram_message";
-            })) {
-            // if LLM sent a message without ever calling #ask this turn,
-            // inject a reminder into the next turn's context.
-            if (!mAskCalledThisTurn && config().remindUseAsk) {
-                mTemporaryContext.last().content +=
-                    "\n[system] Note: you sent a message without consulting #ask this turn. "
-                    "Next time, call #ask before send_telegram_message to enrich your response "
-                    "with memories and context.";
-            }
-            goto naxyi_preserve_ctx;
-        } else {
-            goto naxyi_populate_ctx;
-        }
+        // the diary injection above is deliberately skipped here: it must not run between the tool
+        // calls of one turn.
+        goto naxyi_preserve_ctx;
     } catch (const AException& e) {
         mLogger.err(LOG_TAG) << "Failed to process notification: \"" << notification.message << "\"" << e;
         if (e.getMessage().lowercase().contains("json")) {
@@ -358,56 +459,87 @@ AFuture<> Worker::handleNotification(std::shared_ptr<bool> alive, NotificationMa
             // this is to drop the temporary context entirery.
             mLogger.warn("AppBase") << "Context is damaged. Dropping context";
             mTemporaryContext.clear();
+            mInjectedCards.clear();   // the cards went with the context: nothing left to strip
         }
     }
 }
 
-Worker::Worker(size_t name, AppBase& app): mName(name), mApp(app) {
+Worker::Worker(size_t name, AppBase& app):
+    mName(name),
+    mApp(app),
+    mDiaryInjection({
+      .diary = app.diary(),
+      .openAI = *app.openAI(),
+      .logger = mLogger,
+    }) {
     mAliveToken = _new<bool>(true);
 
-    getThread()->enqueue([=, alive = mAliveToken] {
+    getThread()->enqueue([=, this, alive = mAliveToken] {
         if (!*alive)
             return;
-        mCoroutine = mApp.notificationManager().run(mWorkerPins, [=](NotificationManager::Notification notification) -> AFuture<bool> {
-            co_await handleNotification(alive, std::move(notification));
-            co_return *alive;
-        });
+        auto tools = makeTools();
+        auto schema = tools.asJson();
+        mAsync << mApp.notificationManager().run(
+            mWorkerPins,
+            [this, alive, tools = std::move(tools), schema = std::move(schema)](
+                NotificationManager::Notification notification) -> AFuture<bool> {
+                co_await handleNotification(alive, std::move(notification), tools, schema);
+                co_return *alive;
+            });
     });
 }
 
 Worker::~Worker() { *mAliveToken = false; }
 
-AString Worker::takeDiaryEntry(const Diary::EntryExAndRelatedness& i) {
-    mLogger.trace(LOG_TAG) << "takeDiaryEntry: " << i.entry->id;
-    if (ranges::any_of(mTemporaryContext, [&](const IOpenAIChat::Message& m) {
-        return m.content.contains(i.entry->freeformBody);
-    })) {
-        // if mTemporaryContext already contains this diary entry verbatim - we don't need to reinclude it - it makes
-        // no sense to consume tokens for the same thing.
-        //
-        // the copypasted diary entry would not receive score.
-        return {};
+AFuture<AString> Worker::buildDiaryInjection(AVector<page_injection::RecallMessage> recallHistory) {
+    // the enabled() guard keeps the diary_lookup phase unreported when the injection is off or the
+    // diary is empty (build() re-checks it on its own).
+    if (!mDiaryInjection.enabled()) {
+        co_return "";
     }
-
-    i.entry->metadata.score += (i.relatedness - 0.5f) * 2.f;
-    i.entry->incrementUsageCount();
-    mLogger.info("AppBase") << "Loaded into context: " << i.entry->id << ".md relatedness=" << i.relatedness << "\n" << i.entry->freeformBody;
-    auto formattedTag = "{} additional_context just_for_reasoning no_plagiarism no_copy"_format("your_diary_page");
-    AString result = "<{}>\n{}\n</{}>\n"_format(formattedTag, i.entry->freeformBody, formattedTag);
-    mApp.diary().unload(i.entry);
-    return result;
+    ScopedPhaseTimer phaseTimer(mApp, "diary_lookup");
+    co_return co_await mDiaryInjection.build(
+        mTemporaryContext, config().diaryInjectionSemanticPages ? mApp.getSystemPrompt() : AString {},
+        std::move(recallHistory));
 }
 
-void Worker::updateTools(OpenAITools& tools) {
-    mApp.updateTools(tools, mTemporaryContext);
-    tools.onAfterToolCall << [this](const AString& toolName) {
-        if (toolName == "ask") {
-            mAskCalledThisTurn = true;
+void Worker::stripDiaryCards() {
+    if (mInjectedCards.empty()) {
+        return;   // nothing was injected: nothing to remove
+    }
+    for (auto& message : mTemporaryContext) {
+        if (message.content.startsWith(mInjectedCards)) {
+            message.content = DiaryInjection::stripCards(mInjectedCards, message.content);
+            break;   // the cards were prepended to exactly one message
         }
-    };
+    }
+    mInjectedCards.clear();
+}
+
+OpenAITools Worker::makeTools() {
+    OpenAITools tools {};
+    mApp.registerTools(tools, mTemporaryContext.sessionId);
+    const auto handler = [this](OpenAITools::Ctx) { return pause(); };
+    tools.insert({ .name = "pause", .description = "Pauses the conversation", .handler = handler });
+    tools.insert({ .name = "wait", .description = "Wait until further notifications", .handler = handler });
+    return tools;
+}
+
+AFuture<AString> Worker::pause() {
+    mPauseRequested = true;
+    if (mApp.isActingProactively()) {
+        mApp.notificationManager().passNotificationToAI({
+            .message = "You should write someone else and be more proactive.",
+            .pin = "<act_proactively />",
+        });
+    }
+    co_return "Success";
 }
 
 AFuture<> Worker::diaryDumpMessages() {
     mWorkerPins.clear();
+    // the dump must never see the cards: they are this turn's scaffolding, not something that was
+    // said, and the dump would copy them back into the diary as new entries.
+    stripDiaryCards();
     co_await mApp.diaryDumpMessages(mTemporaryContext);
 }

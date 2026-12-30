@@ -4,9 +4,16 @@
 
 #include "IOpenAIChat.h"
 
+#include "AUI/Image/jpg/JpgImageLoader.h"
 #include "AUI/Util/ARandom.h"
 
 #include <range/v3/view/zip.hpp>
+#include <range/v3/numeric/accumulate.hpp>
+#include <range/v3/view/transform.hpp>
+
+static constexpr auto MAX_REQUEST_LENGTH = 400'000; // ~128k tokens
+
+static constexpr auto LOG_TAG = "IOpenAIChat";
 
 AJson AJsonConv<IOpenAIChat::Session>::toJson(const IOpenAIChat::Session& v) {
     AJson::Array result;
@@ -52,7 +59,12 @@ AJson AJsonConv<IOpenAIChat::Session>::toJson(const IOpenAIChat::Session& v) {
             }
             continue;
         }
-        result << aui::to_json(message);
+        auto encoded = aui::to_json(message);
+        if (message.role == IOpenAIChat::Message::Role::ASSISTANT && message.content.empty() &&
+            message.tool_calls.empty() && !message.reasoning_content.empty()) {
+            encoded.asObject().removeIf([](const auto& field) { return field.first == "tool_calls"; });
+        }
+        result << std::move(encoded);
     }
     return result;
 }
@@ -64,10 +76,38 @@ void AJsonConv<IOpenAIChat::Session, void>::fromJson(AJson json, IOpenAIChat::Se
         if (in["tool_calls"].isArray()) {
             aui::from_json(in["tool_calls"], out.tool_calls);
         }
+        // without the role every message of a parsed session looks like an assistant's; whatever sorts the
+        // conversation by role (the diary injection skips system prompts) then works on a wrong picture
+        if (in["role"].isString()) {
+            out.role = aui::from_json<IOpenAIChat::Message::Role>(in["role"]);
+        }
+        out.tool_call_id = in["tool_call_id"].asStringOpt().valueOr("");
         out.reasoning = in["reasoning"].asStringOpt().valueOr("");
         out.reasoning_content  = in["reasoning_content"].asStringOpt().valueOr("");
         out.content  = in["content"].asStringOpt().valueOr("");
     }
+}
+
+AString IOpenAIChat::embedImage(AImageView image) {
+    ALOG_TRACE(LOG_TAG) << "embedImage";
+    AByteBuffer jpg;
+    auto resized = image.resizedLinearDownscale({672, 672 * float(image.height()) / float(image.width())});
+    JpgImageLoader::save(jpg, resized);
+    // JpgImageLoader::save(AFileOutputStream("test.jpg"), resized);
+    return embedBinary("image/jpg", jpg);
+}
+
+AString IOpenAIChat::embedBinary(AStringView mimeType, AByteBufferView data) {
+    ALOG_TRACE(LOG_TAG) << "embedBinary";
+    return "<{}>data:{};base64,{}</{}>"_format(EMBEDDING_TAG, mimeType, data.toBase64String(), EMBEDDING_TAG);
+}
+
+bool IOpenAIChat::Session::isTooLarge() const {
+    static constexpr auto TRANSFORM_LENGTH = ranges::view::transform([](const IOpenAIChat::Message& i) {
+        return i.reasoning.utf8().length() + i.reasoning_content.utf8().length() + i.content.utf8().length();
+    });
+    const auto length = ranges::accumulate(*this | TRANSFORM_LENGTH, size_t(0));
+    return length >= MAX_REQUEST_LENGTH;
 }
 
 AString IOpenAIChat::Session::nextSessionId() {
@@ -79,6 +119,15 @@ AFuture<IOpenAIChat::Response> IOpenAIChat::chat(Params params, IOpenAIChat::Ses
     auto streaming = chatStreaming(std::move(params), std::move(messages));
     co_await streaming->completed;
     co_return *streaming->response;
+}
+
+AFuture<AVector<std::valarray<double>>> IOpenAIChat::embeddings(Params params, AVector<AString> inputs) {
+    AVector<std::valarray<double>> vectors;
+    vectors.reserve(inputs.size());
+    for (auto& input : inputs) {
+        vectors << co_await embedding(params, std::move(input));
+    }
+    co_return vectors;
 }
 
 void AJsonConv<IOpenAIChat::Response::Usage, void>::fromJson(const AJson& v, IOpenAIChat::Response::Usage& dst) {

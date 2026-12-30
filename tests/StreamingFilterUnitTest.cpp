@@ -140,6 +140,20 @@ TEST(StreamingFilter, NonInjectedToolPassesThrough) {
     EXPECT_EQ(accumulator[0].message.tool_calls[0].function.arguments, R"({"q":"test"})");
 }
 
+TEST(StreamingFilter, SparseToolIndex) {
+    StreamingFilter filter({"diary_read"});
+    auto result = run(filter, {
+        makeChunk(0, {}, {}, {}, 2, "call_2", "diary_read", ""),
+        makeChunk(0, {}, {}, {}, 2, {}, {}, R"({"note":"project"})"),
+        makeChunk(0, {}, {}, "tool_calls"),
+        "data: [DONE]",
+    });
+    ASSERT_EQ(result.toolCalls.size(), 1u);
+    EXPECT_EQ(result.toolCalls[0].index, 2);
+    EXPECT_EQ(result.toolCalls[0].function.name, "diary_read");
+    EXPECT_EQ(result.toolCalls[0].function.arguments, R"({"note":"project"})");
+}
+
 // A tool call to a NON-injected tool must pass through as-is.
 TEST(StreamingFilter, NonInjectedToolPassesThrough2) {
     StreamingFilter filter({"ask"});   // "search" is NOT injected

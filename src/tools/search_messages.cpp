@@ -44,12 +44,12 @@ AFuture<int64_t> resolveChatOrUserId(ITelegramClient& telegram, AString query) {
 }
 }   // namespace
 
-OpenAITools::Tool tools::searchMessages(_<ITelegramClient> telegram, _<IOpenAIChat> openAI, const IOpenAIChat::Session& temporaryContext) {
+OpenAITools::Tool tools::searchMessages(_<ITelegramClient> telegram, _<IOpenAIChat> openAI) {
     return {
         .name = "search_messages",
         .description =
             "Searches for messages by their verbatim text content, just like the search feature in the official "
-            "Telegram client. Unlike #ask, this does NOT use the diary/memory system - it searches the raw message "
+            "Telegram client. It searches the raw message "
             "text as stored by Telegram, so it's useful for finding an exact phrase, link, or quote that was said "
             "in a chat.\n"
             "- Omit chat_id to search across all of your chats.\n"
@@ -71,7 +71,7 @@ OpenAITools::Tool tools::searchMessages(_<ITelegramClient> telegram, _<IOpenAICh
                     },
                 .required = {"query"},
             },
-        .handler = [telegram = std::move(telegram), openAI = std::move(openAI), &temporaryContext](OpenAITools::Ctx ctx) -> AFuture<AString> {
+        .handler = [telegram = std::move(telegram), openAI = std::move(openAI)](OpenAITools::Ctx ctx) -> AFuture<AString> {
             auto query = ctx.args["query"].asStringOpt().valueOrException("query string is required");
 
             AOptional<int64_t> chatId;
@@ -164,7 +164,8 @@ OpenAITools::Tool tools::searchMessages(_<ITelegramClient> telegram, _<IOpenAICh
             AString result = "<search_results total_count=\"{}\" returned_count=\"{}\">\n"_format(totalCount, foundMessages.size());
             for (auto& msg : foundMessages) {
                 auto chat = co_await telegram->getChat(msg->chat_id_);
-                result += co_await llmui::formatChatHistoryMessage(*telegram, *msg, *chat, *openAI, temporaryContext, "message chat_id={}"_format(chat->id_));
+                // chat_id is already emitted by formatChatHistoryMessage itself.
+                result += co_await llmui::formatChatHistoryMessage(*telegram, *msg, *chat, *openAI, ctx.temporaryContext);
             }
             result += "</search_results>\n";
 

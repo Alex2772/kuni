@@ -23,23 +23,12 @@ static constexpr auto LOG_TAG = "tools::sendTelegramMessage";
 using namespace std::chrono_literals;
 extern std::default_random_engine gRandomEngine;
 
-OpenAITools::Tool tools::sendTelegramMessage(
-    _<ITelegramClient> telegram,
-    _<IOpenAIChat> openAI,
-    _<td::td_api::chat> chat,
-    _<td::td_api::array<td::td_api::object_ptr<td::td_api::message>>> messages) {
-
-    struct State {
-        int messagesInARow = 0;
-        int64_t lastReplyToMessageId = 0;
-    };
-
+OpenAITools::Tool tools::sendTelegramMessage(OpenAITools::Handler handler) {
     return {
         .name = "send_telegram_message",
-        .description = "Sends a message to the \"{}\" chat. Requirements:\n"
-           "- before asking them a question, double-check yourself with #ask_query\n"
-           "- you should send multiple small short messgaes. "
-           "Example: (1) \"hi~\", (2) \"how are you?~\". 1-5 words."_format(chat->title_),
+        .description = "Sends a message to the current chat. Requirements:\n"
+           "- you should send multiple small short messages. "
+           "Example: (1) \"hi~\", (2) \"how are you?~\". 1-5 words.",
         .parameters =
             {
                 .properties =
@@ -53,8 +42,8 @@ OpenAITools::Tool tools::sendTelegramMessage(
                         {"photo_filename", {
                             .type = "string",
                             .description = "Attaches a photo with the given filename. Filename can be "
-                            "obtained by #take_photo tool; althrough you can attach any file as soon as "
-                            "their filename is correct. Pass null if not attaching a photo.",
+                            "obtained by #take_photo or #search_photo_in_gallery. You can attach any "
+                            "file as soon as the filename is correct. Pass null if not attaching a photo.",
                             .nullable = true},
                         },
                         {"audio_filename", {
@@ -73,15 +62,44 @@ OpenAITools::Tool tools::sendTelegramMessage(
                     },
                 .required = {"text", "photo_filename", "audio_filename", "reply_to_message_id"},
             },
-        .handler = [telegram = std::move(telegram),
-                    openAI = std::move(openAI),
-                    chat = std::move(chat),
-                    state = _new<State>(0),
-                    messages = std::move(messages)
-                    ](OpenAITools::Ctx ctx) -> AFuture<AString> {
-            if (state->messagesInARow > 10) {
-                // stupid AI can't recognize it spams messages despite the warning
-                throw AException("Too many messages in a row. Don't spam!");
+        .handler = std::move(handler),
+    };
+}
+
+OpenAITools::Tool tools::sendTelegramMessage(
+    _<ITelegramClient> telegram,
+    _<IOpenAIChat> openAI,
+    _<td::td_api::chat> chat,
+    _<td::td_api::array<td::td_api::object_ptr<td::td_api::message>>> messages,
+    SendTelegramMessageOpts opts) {
+    return sendTelegramMessage(sendTelegramMessageHandler(
+        std::move(telegram), std::move(openAI), std::move(chat), std::move(messages), std::move(opts)));
+}
+
+OpenAITools::Handler tools::sendTelegramMessageHandler(
+    _<ITelegramClient> telegram,
+    _<IOpenAIChat> openAI,
+    _<td::td_api::chat> chat,
+    _<td::td_api::array<td::td_api::object_ptr<td::td_api::message>>> messages,
+    SendTelegramMessageOpts opts) {
+
+    struct State {
+        int messagesInARow = 0;
+        int64_t lastReplyToMessageId = 0;
+    };
+
+    return OpenAITools::Handler {
+        [telegram = std::move(telegram),
+         openAI = std::move(openAI),
+         chat = std::move(chat),
+         state = _new<State>(0),
+         messages = std::move(messages),
+         opts = std::move(opts)](OpenAITools::Ctx ctx) -> AFuture<AString> {
+            if (opts.maxPossibleMessagesInARow) {
+                if (state->messagesInARow >= *opts.maxPossibleMessagesInARow) {
+                    // stupid AI can't recognize it spams messages despite the warning
+                    throw AException("Too many messages in a row. Don't spam!");
+                }
             }
 
             auto isTyping = _new<std::atomic_bool>(true);
@@ -106,12 +124,27 @@ OpenAITools::Tool tools::sendTelegramMessage(
                 }
             }
             auto message = ctx.args["text"].asStringOpt().valueOr("").replaceAll("\r", "");
-            const auto photoFilename = ctx.args["photo_filename"].asStringOpt().valueOr("");
-            const auto audioFilename = ctx.args["audio_filename"].asStringOpt().valueOr("");
+            const auto attachmentName = [](const AJson& value) {
+                auto name = value.asStringOpt().valueOr("");
+                return name == "null" ? AString {} : std::move(name);
+            };
+            const auto photoFilename = attachmentName(ctx.args["photo_filename"]);
+            const auto audioFilename = attachmentName(ctx.args["audio_filename"]);
+            if (!audioFilename.empty() && message == "null") {
+                message.clear();
+            }
             // intentionally not listed in arguments, just to disable in tests
             const auto allowTypos = ctx.args["allow_typos"].asBoolOpt().valueOr(true);
             const auto replyTo = [&]() -> int64_t {
                 const auto value = util::jsonAsLongInt(ctx.args["reply_to_message_id"]).valueOr(0);
+                if (value == 0) {
+                    if (chat->type_->get_id() == td::td_api::chatTypeBasicGroup::ID
+                        || chat->type_->get_id() == td::td_api::chatTypeSupergroup::ID) {
+                        if (std::uniform_real_distribution(0.f, 1.f)(gRandomEngine) > 0.5f) {
+                            throw AException("please specify `reply_to_message_id` to address specific message in group chat");
+                        }
+                    }
+                }
                 if (state->lastReplyToMessageId == value) {
                     // we don't need to reply to the same message multiple times in a row.
                     return 0;
@@ -157,7 +190,7 @@ OpenAITools::Tool tools::sendTelegramMessage(
                     }
 
                     if (config().capabilityTakePhoto) {
-                        reminderMessage += "- Consider sending photos from your gallery or generated by #take_photo tool to make the conversation more lively and engaging!\n";
+                        reminderMessage += "- Consider sending photos from your gallery (#search_photo_in_gallery) or generated by #take_photo tool to make the conversation more lively and engaging!\n";
                     }
                     if (config().capabilityRecordVoice) {
                         reminderMessage += "- Consider recording voice notes by #record_audio tool and sending them to make the conversation more lively and engaging!\n";
@@ -199,12 +232,16 @@ OpenAITools::Tool tools::sendTelegramMessage(
             // After the introduction of reply_to_message_id, Kuni started to confuse between chats. Opening
             // a chat, it tries to reply to a message from another chat by specifying reply_to_message_id.
             if (replyTo != 0) {
-                if (!ranges::contains(messages, replyTo, [](const auto& m) { return m->id_; })) {
-                    // I'm not exactly sure how we should handle this.
-                    // first, if LLM is confused between chats, this means a high privacy violation
-                    // risk.
-                    // second, ideally, I should crash the application.
-                    throw AException("You are trying to send a message to another chat!");
+                // I'm not exactly sure how we should handle this.
+                // first, if LLM is confused between chats, this means a high privacy violation
+                // risk.
+                // second, ideally, I should crash the application.
+                try {
+                    if (co_await telegram->getMessage(chat->id_, replyTo) == nullptr) {
+                        co_return "Error: you are trying to send a message to another chat!";
+                    }
+                } catch (const AException& e) {
+                    co_return "Error: you are trying to send a message to another chat!";
                 }
             }
 

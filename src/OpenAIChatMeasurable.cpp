@@ -25,6 +25,10 @@ AFuture<std::valarray<double>> OpenAIChatMeasurable::embedding(Params params, AS
     return mWrapped->embedding(std::move(params), std::move(input));
 }
 
+AFuture<AVector<std::valarray<double>>> OpenAIChatMeasurable::embeddings(Params params, AVector<AString> inputs) {
+    return mWrapped->embeddings(std::move(params), std::move(inputs));
+}
+
 AFuture<IOpenAIChat::AudioTranscription> OpenAIChatMeasurable::transcribeAudio(AByteBufferView audio, AStringView format) {
     return mWrapped->transcribeAudio(audio, format);
 }

@@ -23,22 +23,12 @@
 #include "AUI/IO/AByteBufferInputStream.h"
 #include "AUI/Util/ATokenizer.h"
 #include "util/openai_streaming.h"
+#include "util/timeouts.h"
 #include "util/tui_streaming.h"
 
 static constexpr auto LOG_TAG = "OpenAIChat";
 
 using namespace std::chrono_literals;
-
-
-
-AString IOpenAIChat::embedImage(AImageView image) {
-    ALOG_TRACE(LOG_TAG) << "embedImage";
-    AByteBuffer jpg;
-    auto resized = image.resizedLinearDownscale({672, 672});
-    JpgImageLoader::save(jpg, resized);
-    // JpgImageLoader::save(AFileOutputStream("test.jpg"), resized);
-    return "<{}>data:image/jpg;base64,{}</{}>"_format(EMBEDDING_TAG, jpg.toBase64String(), EMBEDDING_TAG);
-}
 
 
 AJson OpenAIChatImpl::makeQueryString(Params params, const IOpenAIChat::Session& messages) {
@@ -58,8 +48,8 @@ AJson OpenAIChatImpl::makeQueryString(Params params, const IOpenAIChat::Session&
         { "session_id", messages.sessionId },
     };
 
-    if (config().llmTemperature) {
-        json["temperature"] = *config().llmTemperature;
+    if (params.temperature) {
+        json["temperature"] = *params.temperature;
     }
     if (config().llmTopP) {
         json["top_p"] = *config().llmTopP;
@@ -79,6 +69,12 @@ AJson OpenAIChatImpl::makeQueryString(Params params, const IOpenAIChat::Session&
     if (params.seed) {
         json["seed"] = *params.seed;
     }
+    if (params.reasoningEffort) {
+        json["reasoning_effort"] = params.reasoningEffort->replacedAll("off", "none");
+    }
+    if (params.responseFormat) {
+        json["response_format"] = std::move(*params.responseFormat);
+    }
     return json;
 }
 
@@ -95,7 +91,8 @@ AFuture<AJson> OpenAIChatImpl::makeHttpRequest(Endpoint endpoint, std::string qu
                                            .withTimeout(config().requestTimeoutSecs)
                                            .withHeaders(headers)
                                            .withBody(query)
-                                           .runAsync())
+                                           .runAsync()
+                                           .withTimeout(timeouts::LLM_INFERENCE))
                                           .body);
 
     if (response.contains("error")) {
@@ -116,9 +113,15 @@ AFuture<AJson> OpenAIChatImpl::makeHttpRequest(Endpoint endpoint, std::string qu
 
 _<IOpenAIChat::StreamingResponse> OpenAIChatImpl::chatStreaming(Params params, IOpenAIChat::Session messages) {
     messages.insert(messages.begin(), {Message::Role::SYSTEM_PROMPT, params.systemPrompt});
+
+    if (messages.isTooLarge()) {
+        throw AException("context is too large");
+    }
+
     AString query = [&] {
         auto json = makeQueryString(params, messages);
         json["stream"] = true;
+        json["stream_options"] = AJson::Object {{ "include_usage", true }};
         return AJson::toString(json);
     }();
     AFileOutputStream("last_query.json") << query.toStdString();
@@ -129,6 +132,11 @@ _<IOpenAIChat::StreamingResponse> OpenAIChatImpl::chatStreaming(Params params, I
 
     ALOG_TRACE(LOG_TAG) << "QueryStreaming: " << query;
     auto result = _new<IOpenAIChat::StreamingResponse>();
+    {
+        auto out = result->response.writeScope();
+        out->prompt_tokens_details = nullptr;
+        out->cost_details = nullptr;
+    }
 
     // Subscribe to response changes and print incrementally to the TUI.
     auto printer = std::make_shared<TuiStreamingPrinter>();
@@ -151,7 +159,9 @@ _<IOpenAIChat::StreamingResponse> OpenAIChatImpl::chatStreaming(Params params, I
                 out->created = chunk.created;
                 out->model = chunk.model;
                 out->system_fingerprint = chunk.system_fingerprint;
-                out->usage = chunk.usage;
+                if (json.contains("usage") && json["usage"].isObject()) {
+                    out->usage = std::move(chunk.usage);
+                }
                 chunk.collectTo(out->choices);
             });
         };
@@ -227,29 +237,27 @@ _<IOpenAIChat::StreamingResponse> OpenAIChatImpl::chatStreaming(Params params, I
     return result;
 }
 
-AFuture<std::valarray<double>> OpenAIChatImpl::embedding(Params params, AString input) {
-    ALOG_TRACE(LOG_TAG) << "embedding";
-    if (input.empty()) {
-        input = " ";
-    }
+namespace {
+AFuture<AJson> requestEmbeddings(EndpointAndModel model, AJson input, bool retryOnLoadFailure) {
     AVector<AString> headers = {"Content-Type: application/json"};
-    if (!params.config.endpoint.bearerKey.empty()) {
-        headers << "Authorization: Bearer {}"_format(params.config.endpoint.bearerKey);
+    if (!model.endpoint.bearerKey.empty()) {
+        headers << "Authorization: Bearer {}"_format(model.endpoint.bearerKey);
     }
     tryAgain:
-    auto response = AJson::fromBuffer((co_await ACurl::Builder(params.config.endpoint.baseUrl + "embeddings")
+    auto response = AJson::fromBuffer((co_await ACurl::Builder(model.endpoint.baseUrl + "embeddings")
                                            .withMethod(ACurl::Method::HTTP_POST)
                                            .withTimeout(config().requestTimeoutSecs)
                                            .withHeaders(headers)
                                            .withBody(AJson::toString(AJson::Object{
-                                               {"model", params.config.model},
+                                               {"model", model.model},
                                                {"input", input},
                                            }))
                                            .runAsync())
                                           .body);
     if (response.contains("error")) {
         auto message = AJson::toString(response["error"]);
-        if (message.contains("model failed to load, this may be due to resource limitations or an internal error")) {
+        if (retryOnLoadFailure &&
+            message.contains("model failed to load, this may be due to resource limitations or an internal error")) {
             // if vram is VERY low, ollama even fails to unload the previous model.
             // in ollama_setup.sh, we set OLLAMA_KEEP_ALIVE=1m, so we will just wait the ollama to unload the model,
             // then try again.
@@ -259,14 +267,53 @@ AFuture<std::valarray<double>> OpenAIChatImpl::embedding(Params params, AString 
         }
         throw AException("Ollama error: {}"_format(message));
     }
+    co_return response;
+}
 
-    const auto& array = response["data"][0]["embedding"].asArray();
-
+std::valarray<double> readEmbedding(const AJson& value) {
+    const auto& array = value.asArray();
     std::valarray result(0.0, array.size());
     for (const auto& [i, v]: array | ranges::view::enumerate) {
         result[i] = v.asNumber();
     }
-    co_return result;
+    return result;
+}
+}  // namespace
+
+AFuture<std::valarray<double>> OpenAIChatImpl::embedding(Params params, AString input) {
+    ALOG_TRACE(LOG_TAG) << "embedding";
+    if (input.empty()) {
+        input = " ";
+    }
+    auto response = co_await requestEmbeddings(std::move(params.config), AJson(std::move(input)), true);
+    co_return readEmbedding(response["data"][0]["embedding"]);
+}
+
+AFuture<AVector<std::valarray<double>>> OpenAIChatImpl::embeddings(Params params, AVector<AString> inputs) {
+    if (inputs.empty()) {
+        co_return AVector<std::valarray<double>> {};
+    }
+    AJson::Array texts;
+    for (auto& input : inputs) {
+        texts << AJson(input.empty() ? AString(" ") : std::move(input));
+    }
+    auto response = co_await requestEmbeddings(std::move(params.config), AJson(std::move(texts)), false);
+    AVector<std::valarray<double>> vectors(inputs.size());
+    const auto& data = response["data"].asArray();
+    if (data.size() != vectors.size()) {
+        throw AException("Embedding response has an unexpected number of vectors");
+    }
+    for (const auto& item : data) {
+        const auto index = aui::from_json<std::int64_t>(item["index"]);
+        if (index < 0 || std::size_t(index) >= vectors.size() || vectors[index].size() != 0) {
+            throw AException("Invalid embedding index");
+        }
+        vectors[index] = readEmbedding(item["embedding"]);
+        if (vectors[index].size() == 0) {
+            throw AException("Empty embedding in batch");
+        }
+    }
+    co_return vectors;
 }
 
 AFuture<IOpenAIChat::AudioTranscription> OpenAIChatImpl::transcribeAudio(AByteBufferView audio, AStringView format) {

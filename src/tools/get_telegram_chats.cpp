@@ -14,14 +14,14 @@
 
 OpenAITools::Tool tools::getTelegramChats(_<ITelegramClient> telegram,
                                           _<IOpenAIChat> openAI,
-                                          bool isActingProactively) {
+                                          std::function<bool()> isActingProactively) {
     return {
         .name = "get_telegram_chats",
         .description = "Returns a list of Telegram chats. Use this to seek chat_ids, looking for existing "
                        "chats and unread chats, or to start a new conversation.",
         .handler = [telegram = std::move(telegram),
                     openAI = std::move(openAI),
-                    isActingProactively](OpenAITools::Ctx ctx) -> AFuture<AString> {
+                    isActingProactively = std::move(isActingProactively)](OpenAITools::Ctx ctx) -> AFuture<AString> {
             co_await telegram->waitForConnection();
 
             // get chats
@@ -47,7 +47,7 @@ OpenAITools::Tool tools::getTelegramChats(_<ITelegramClient> telegram,
             // a person.
             resultChats |= ranges::actions::reverse;
 
-            if (isActingProactively) {
+            if (isActingProactively()) {
                 // the whole point of "acting proactively" is to revisit older chats with no activity (no inbox
                 // messages). LLM is likely to call get_telegram_chats during acting proactively, so we remove
                 // active chats from the output during "acting proactively" phase.

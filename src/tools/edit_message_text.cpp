@@ -6,11 +6,11 @@
 
 #include "util/json_utils.h"
 
-OpenAITools::Tool tools::editMessageText(_<ITelegramClient> telegram, _<td::td_api::chat> chat) {
+OpenAITools::Tool tools::editMessageText(_<ITelegramClient> telegram, ChatTarget target) {
     return {
         .name = "edit_message_text",
-        .description = "Edits the text (or the caption of a photo/media message) previously sent in \"{}\" chat.\n"
-                       "You should use this to fix a typo or correct a mistake in a message you already sent."_format(chat->title_),
+        .description = "Edits the text or media caption of a previously sent message in the current chat.\n"
+                       "You should use this to fix a typo or correct a mistake in a message you already sent.",
         .parameters = {
             .properties = {
                 {"message_id", {.type = "integer", .description = "ID of the message to edit. Taken from message_id attribute in <message> tag."}},
@@ -18,7 +18,8 @@ OpenAITools::Tool tools::editMessageText(_<ITelegramClient> telegram, _<td::td_a
             },
             .required = {"message_id", "text"},
         },
-        .handler = [telegram = std::move(telegram), chat = std::move(chat)](OpenAITools::Ctx ctx) -> AFuture<AString> {
+        .handler = [telegram = std::move(telegram), target = std::move(target)](OpenAITools::Ctx ctx) -> AFuture<AString> {
+            const auto chat = target();
             auto messageId = util::jsonAsLongInt(ctx.args["message_id"]).valueOrException("message_id integer is required");
             auto text = ctx.args["text"].asStringOpt().valueOrException("text string is required");
 

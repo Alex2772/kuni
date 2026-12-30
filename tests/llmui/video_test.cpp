@@ -42,7 +42,7 @@ static AArc<IOpenAIChat::StreamingResponse> makeStreamingTextResponse(AString co
         },
         .usage = { .prompt_tokens = 10, .completion_tokens = 5, .total_tokens = 15 },
     };
-    result->completed.supplyValue();
+    result->completed = AFuture<>::fromValue();
     return result;
 }
 
@@ -81,7 +81,7 @@ TEST(LlmuiVideoTest, Video) {
 
     EXPECT_CALL(*openAI, transcribeAudio(testing::_, testing::_))
         .Times(1)
-        .WillOnce(Return(AFuture(aui::from_json<IOpenAIChat::AudioTranscription>(AJson::fromString(AUDIO_TRANSCRIPTION)))));
+        .WillOnce(Return(AFuture<IOpenAIChat::AudioTranscription>::fromValue(aui::from_json<IOpenAIChat::AudioTranscription>(AJson::fromString(AUDIO_TRANSCRIPTION)))));
 
     auto videoPath = TEST_DATA / "video.mp4";
     auto frames = util::await_synchronously(llmui::videoFrames({}, *openAI, videoPath));
