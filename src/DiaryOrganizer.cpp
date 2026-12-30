@@ -513,6 +513,7 @@ struct Run {
         }
         body = std::move(checked.text);
         ASet<AString> cited;
+        ASet<AString> sourceIds;
         const auto sources = args["sources"].asArrayOpt();
         if (!sources || sources->empty()) {
             return reject("missing_sources");
@@ -535,6 +536,10 @@ struct Run {
                 page_evidence::passagesFor(page, pages, visible).empty()) {
                 return reject("source_does_not_identify_subject: " + id);
             }
+            sourceIds << id;
+            if (note != id) {
+                body.replaceAll("[[{}]]"_format(id), "[[{}]]"_format(note));
+            }
             if (cited.insert(Diary::foldedNoteName(note)).second &&
                 !Diary::foldedLinkTargets(body).contains(Diary::foldedNoteName(note))) {
                 body += "\n- [[{}]]"_format(note);
@@ -542,6 +547,25 @@ struct Run {
         }
         if (page.revision == "new" && cited.size() < 2) {
             return reject("read_two_distinct_originals_for_a_new_page");
+        }
+        const auto updates = memory_updates::parseClarifications(diary, body);
+        if (!updates.error.empty()) {
+            return reject(updates.error);
+        }
+        const auto existing = memory_updates::parseClarifications(diary, page.note);
+        for (const auto& update : existing.items) {
+            if (std::ranges::find(updates.items, update) == updates.items.end()) {
+                return reject("preserve_existing_update: " + update.newId);
+            }
+        }
+        for (const auto& update : updates.items) {
+            if (std::ranges::find(existing.items, update) != existing.items.end()) {
+                continue;
+            }
+            if (!sourceIds.contains(update.newId) ||
+                !std::ranges::all_of(update.oldIds, [&](const auto& id) { return sourceIds.contains(id); })) {
+                return reject("read_and_cite_both_sides_of_update");
+            }
         }
         const auto previous = Diary::foldedLinkTargets(resolver.check(page.note).text);
         const auto links = Diary::foldedLinkTargets(body);
@@ -846,6 +870,17 @@ AFuture<Result> run(Diary& diary, Options options) {
         assigned << std::move(item);
     }
     AJson::Object assignment { { "assigned_pages", std::move(assigned) } };
+    AString mentions;
+    for (const auto& target : targets) {
+        const auto& page = target.page.get();
+        mentions += page.title + "\n" + page.aliases.join("\n") + "\n" + page.note + "\n";
+        for (const auto& passage : target.hints) {
+            mentions += passage.text + "\n";
+        }
+    }
+    if (auto hints = page_tools::ambiguityHints(pages, PageResolver(pages), mentions); !hints.empty()) {
+        assignment.emplace_back("ambiguous_names", std::move(hints));
+    }
     if (options.candidate) {
         assignment.emplace_back("new_page_revision", "new");
         assignment.emplace_back("candidate_sources", turn.listNew());

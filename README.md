@@ -176,7 +176,7 @@ Two more kinds of notes live in the same vault, both written outside the diary e
   resolve the way Obsidian resolves links — case-insensitively, with loose whitespace — and a digest is embedded
   without the markup. The pyramid is built by the binary itself: `kuni pyramid-build` clusters the entries
   (deterministically, groups of about six) and writes one digest per cluster, level by level, through the diary LLM
-  endpoint — every occurrence of an existing page's title in a digest is linked in code, so the links never depend on
+  endpoint — unambiguous page titles in a digest are linked in code, so the links never depend on
   the model alone. It is still a cache, rebuildable from the entries: a full run (`kuni pyramid-build`) keeps the
   digests already in the output folder and builds what is missing, and a running instance is maintained
   incrementally — every night the sleep builds only what the existing digests do not cover yet (see
@@ -206,6 +206,24 @@ The branch uses the existing memory budget and makes no additional model call.
 set of pages and source notes. The agent uses `list_new`, `diary_read` and `diary_grep` to gather evidence.
 `propose_updates` appends a verified quotation. `write_overview` submits complete prose with the assigned revision
 and original note IDs. The kernel checks the read sources, page links and body budget before publication.
+
+Shared names are left unlinked until the context distinguishes the subjects. The dump, digest builder
+and page editor receive a bounded list of matching files and opening descriptions. A canonical link
+can use a shared label, for example `[[Mercury (planet)|Mercury]]` alongside `[[Mercury (element)|Mercury]]`.
+Opening a conversation by numeric key does not also inject an unrelated namesake through a shared alias.
+
+A page can attach a clarification to an older entry using a two-line Obsidian callout.
+For example, replace the links below with the original file stems.
+
+```markdown
+> [!update] [[Earlier observation]]
+> The observatory revised the date after checking its logbook. [[Later observation]]
+```
+
+The editor must read and cite both originals. The later entry must have a newer timestamp.
+The clarification is an editorial interpretation. Search can show it alongside historical evidence.
+Existing verified updates retain their own attribution. The original notes stay unchanged.
+
 With `misc.diary_page_organizer` enabled, sleep and `pages-pass` also draft new articles this way.
 Creation requires two distinct read originals naming the subject. Unfinished groups remain in the lifecycle
 state for a later pass. A ten-minute scheduling window limits new drafting sessions per pass.

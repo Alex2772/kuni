@@ -352,6 +352,24 @@ TEST(PageLifecycleUnit, OneAndTwoEntriesAreCandidates) {
     EXPECT_TRUE(tail.contains("[["));   // the candidates carry links to their entries
 }
 
+TEST(PageLifecycleUnit, ASharedNameCannotBecomeAnotherPageOrAnAlias) {
+    Fixture f("pages_lifecycle_shared_name_diary");
+    f.diary.pages().save({ .title = "Лиса (студия)", .note = "Студия живописи." });
+    f.diary.pages().save({ .title = "Лиса (журнал)", .note = "Издание о спорте." });
+    for (int i = 0; i < 3; ++i) {
+        f.saveEntry(BASE + i, "Белка и Лиса обсуждали программу выставки.");
+    }
+    f.onChat = [](const IOpenAIChat::Params&, const IOpenAIChat::Session&) -> AString {
+        return R"([{"name":"Лиса"},{"name":"Белка","also":["Лиса"]}])";
+    };
+    const auto result = f.pass();
+    EXPECT_EQ(result.createdTitles, AStringVector { "Белка" });
+    EXPECT_FALSE(f.state().names.contains("лиса"));
+    for (const auto& page : f.diary.pages().list()) {
+        EXPECT_TRUE(page.aliases.empty());
+    }
+}
+
 TEST(PageLifecycleUnit, FunctionWordsNeverBecomeNames) {
     Fixture f("pages_lifecycle_function_words_diary");
     f.saveEntry(BASE + 0, "мне написали странное сообщение вечером");
@@ -707,7 +725,7 @@ TEST(PageLifecycleUnit, NewOverviewRequiresReadSourcesAndSurvivesRejectedDraft) 
     Fixture f("pages_overview_diary");
     f.saveEntry(BASE, "Лиса собрала телескоп в обсерватории.");
     f.saveEntry(BASE + 1, "Лиса измерила орбиту кометы в воскресенье.");
-    f.saveEntry(BASE + 2, "Лиса построила карту созвездий во вторник.");
+    f.saveEntry(BASE + 2, "Лиса построила карту созвездий во вторник и уточнила дату сборки телескопа.");
     auto state = f.state();
     auto& candidate = state.names["лиса"];
     candidate.spellings << "Лиса";
@@ -759,12 +777,18 @@ TEST(PageLifecycleUnit, NewOverviewRequiresReadSourcesAndSurvivesRejectedDraft) 
     EXPECT_EQ(f.state().pages.at("лиса").ownedBodyFp, page_lifecycle::bodyFingerprint(page.note));
     EXPECT_EQ(f.pass({ .draftWithOrganizer = true }).requests, 0);
 
-    const auto write = [&](AString id, AString body) {
+    const auto write = [&](AString id, AString body, bool citeOld = false) {
+        AJson::Array sources { "{}"_format(BASE + 2) };
+        if (citeOld) {
+            sources << "{}"_format(BASE);
+        }
         return call(std::move(id), "write_overview", {
             { "page", "pages/Лиса" }, { "revision", page.revision }, { "body", std::move(body) },
-            { "sources", AJson::Array { "{}"_format(BASE + 2) } },
+            { "sources", std::move(sources) },
         });
     };
+    const auto withUpdate = page.note + "\nЛиса также построила карту созвездий.\n\n"
+        "> [!update] [[{}]]\n> Лиса уточнила дату сборки телескопа. [[{}]]"_format(BASE, BASE + 2);
     EXPECT_CALL(*f.openAI, chatStreaming)
         .WillOnce([&](auto, auto) {
             return answer({ call("page", "diary_read", { { "note", "pages/Лиса" } }),
@@ -775,16 +799,22 @@ TEST(PageLifecycleUnit, NewOverviewRequiresReadSourcesAndSurvivesRejectedDraft) 
         })
         .WillOnce([&](auto, auto messages) {
             EXPECT_TRUE(messages.last().content.contains("preserve_existing_link"));
-            return answer({ write("full", page.note + "\nЛиса также построила карту созвездий.") });
+            return answer({ write("uncited", withUpdate) });
+        })
+        .WillOnce([&](auto, auto messages) {
+            EXPECT_TRUE(messages.last().content.contains("read_and_cite_both_sides_of_update"));
+            return answer({ call("old", "diary_read", { { "note", "{}"_format(BASE) } }),
+                            write("full", withUpdate, true) });
         });
     const auto update = util::await_synchronously(diary_organizer::run(f.diary, {
         .openAI = f.openAI, .apply = true, .titles = { "Лиса" },
     }));
     ASSERT_TRUE(update.completed);
-    EXPECT_EQ(update.rejected, 1);
+    EXPECT_EQ(update.rejected, 2);
     EXPECT_EQ(update.updatedTitles, AStringVector({ "Лиса" }));
     const auto updated = f.diary.pages().list().first();
     EXPECT_TRUE(updated.note.contains("карту созвездий"));
+    EXPECT_EQ(memory_updates::parseClarifications(f.diary, updated.note).items.size(), 1);
     EXPECT_EQ(Diary::foldedLinkTargets(updated.note).size(), 3);
 }
 
