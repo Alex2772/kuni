@@ -943,7 +943,9 @@ AFuture<DigestOutcome> buildOne(Ctx& ctx, int level, int n, const AVector<Item>&
     }
     const PageResolver resolver(ctx.pages);
     userPrompt = resolver.check(userPrompt).text;
-    const auto hints = page_tools::ambiguityHints(ctx.pages, resolver, userPrompt);
+    // A namesake's preview may repeat the very claim this rebuild is replacing.
+    const auto hints = page_tools::ambiguityHints(ctx.diary.pages(), ctx.pages, resolver, userPrompt,
+                                                  replacements.empty());
     const auto glossary = pagesBlock(ctx.pages, resolver, userPrompt, GLOSSARY_CAP - codepointLength(hints));
     auto systemPrompt = systemPromptFor(level, glossary, sources.size());
     userPrompt += hints;

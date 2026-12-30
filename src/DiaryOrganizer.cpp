@@ -878,7 +878,7 @@ AFuture<Result> run(Diary& diary, Options options) {
             mentions += passage.text + "\n";
         }
     }
-    if (auto hints = page_tools::ambiguityHints(pages, PageResolver(pages), mentions); !hints.empty()) {
+    if (auto hints = page_tools::ambiguityHints(diary.pages(), pages, PageResolver(pages), mentions); !hints.empty()) {
         assignment.emplace_back("ambiguous_names", std::move(hints));
     }
     if (options.candidate) {

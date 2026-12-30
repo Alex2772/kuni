@@ -555,19 +555,26 @@ TEST(PageResolverUnit, SharedNamesNeverOverrideQualifiedLinks) {
 }
 
 TEST(PageResolverUnit, CandidateGroupRequiresAWholeNameAndFitsAsAUnit) {
+    const Pages vault({ .diaryDir = APath("test_data/page_resolver_hints") });
     const AVector<Pages::Page> pages {
         { .title = "Лиса (архив)", .note = "Студия [[Кисть|живописи]].\nЛишняя строка." },
         { .title = "Лиса (журнал)", .note = "Издание о спорте." },
     };
     const PageResolver resolver(pages);
     EXPECT_TRUE(resolver.ambiguous("Лиса"));
-    EXPECT_TRUE(page_tools::ambiguityHints(pages, resolver, "Лисаведение @лиса").empty());
-    const auto hints = page_tools::ambiguityHints(pages, resolver, "Открылась «ЛИСА».");
+    EXPECT_TRUE(page_tools::ambiguityHints(vault, pages, resolver, "Лисаведение @лиса").empty());
+    const auto hints = page_tools::ambiguityHints(vault, pages, resolver, "Открылась «ЛИСА».");
     ASSERT_TRUE(hints.contains("[[Лиса (архив)]] — Студия живописи.")) << hints;
     EXPECT_TRUE(hints.contains("[[Лиса (журнал)]] — Издание о спорте.")) << hints;
     EXPECT_FALSE(hints.contains("Лишняя"));
-    const auto length = entry_tools::codepointLength(hints);
-    EXPECT_TRUE(page_tools::ambiguityHints(pages, resolver, "Лиса", length - 1).empty());
+    const auto filesOnly = page_tools::ambiguityHints(vault, pages, resolver, "Лиса", false);
+    EXPECT_TRUE(filesOnly.contains("[[Лиса (архив)]]"));
+    EXPECT_FALSE(filesOnly.contains("живописи"));
+    auto crowded = pages;
+    for (int i = 0; i < 80; ++i) {
+        crowded << Pages::Page { .title = "Лиса ({})"_format(i) };
+    }
+    EXPECT_TRUE(page_tools::ambiguityHints(vault, crowded, PageResolver(crowded), "Лиса").empty());
 }
 
 TEST(PyramidBuildTest, GivesTheModelBothCandidatesAndRejectsSharedTargets) {

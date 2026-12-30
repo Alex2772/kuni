@@ -593,8 +593,9 @@ inline bool mentionsWholeName(std::string_view text, std::string_view name) {
 }
 
 // Keep each set of alternatives together. A truncated set could make a namesake look unique.
-inline AString ambiguityHints(const AVector<Pages::Page>& pages, const PageResolver& resolver,
-                              AStringView text, std::size_t budget = 1'200) {
+inline AString ambiguityHints(const Pages& vault, const AVector<Pages::Page>& pages, const PageResolver& resolver,
+                              AStringView text, bool includeDescriptions = true) {
+    std::size_t budget = 1'200;
     if (resolver.ambiguousNames().empty()) {
         return {};
     }
@@ -612,9 +613,14 @@ inline AString ambiguityHints(const AVector<Pages::Page>& pages, const PageResol
             if (resolver.ambiguous(file)) {
                 continue;
             }
-            const auto note = AStringView(page.note).trim();
-            const auto lead = util::visibleText(note.substr(0, note.find('\n')));
-            group += "- [[{}]] — {}\n"_format(file, entry_tools::excerpt(lead, CARD_EXCERPT_CODEPOINTS));
+            group += "- [[{}]]"_format(file);
+            if (includeDescriptions) {
+                const auto rendered = vault.noteForModel(page);
+                const auto note = AStringView(rendered).trim();
+                const auto lead = util::visibleText(note.substr(0, note.find('\n')));
+                group += " — " + entry_tools::excerpt(lead, CARD_EXCERPT_CODEPOINTS);
+            }
+            group += "\n";
         }
         const auto length = entry_tools::codepointLength(group);
         if (length <= budget) {

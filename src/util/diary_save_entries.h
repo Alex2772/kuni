@@ -483,7 +483,7 @@ inline AFuture<DiaryDumpResult> diaryDump(
                     mentions += call.function.arguments + "\n";
                 }
             }
-            diaryPrompt += page_tools::ambiguityHints(pages, resolver, mentions);
+            diaryPrompt += page_tools::ambiguityHints(diary.pages(), pages, resolver, mentions);
         }
     }
     if (!tail.prompt.empty()) {
