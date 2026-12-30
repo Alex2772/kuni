@@ -472,6 +472,20 @@ inline AFuture<DiaryDumpResult> diaryDump(
     using namespace diary_dump_detail;
     page_drafts::retryWrites(diary);
     AString diaryPrompt = prompts().diarySave;
+    {
+        const auto pages = diary.pages().list();
+        const PageResolver resolver(pages);
+        if (!resolver.ambiguousNames().empty()) {
+            AString mentions;
+            for (const auto& message : context) {
+                mentions += message.content + "\n";
+                for (const auto& call : message.tool_calls) {
+                    mentions += call.function.arguments + "\n";
+                }
+            }
+            diaryPrompt += page_tools::ambiguityHints(pages, resolver, mentions);
+        }
+    }
     if (!tail.prompt.empty()) {
         diaryPrompt += "\n\n" + tail.prompt;
     }

@@ -19,10 +19,9 @@
  * of Telegram: whatever she works with, the same mechanism serves it.
  *
  * Alex2772 (20 Dec 2026): moved out of the Telegram layer (llmui::formatOpenChatPages, which decided what to
- * load from td::td_api types and glued the <page> blocks into the open-chat text itself). The selection rules
- * are unchanged: an id reference loads the first page carrying it, each page once; a name reference loads the
- * id-less pages matching it by folded spelling - a numeric key always takes precedence over a name; and when a
- * name reference matches a page that belongs to a different id than the subject's (the first reference, when it
+ * load from td::td_api types and glued the <page> blocks into the open-chat text itself). An id must resolve uniquely.
+ * A name alone can load only an unambiguous page without an id. When a name reference matches a page
+ * that belongs to a different id than the subject's (the first reference, when it
  * carries an id), a spoofing warning says so - the guard lives in code, not in prompts.
  */
 namespace page_injection {
@@ -69,8 +68,7 @@ struct OpenChatInjection {
  *       `<page title="…" id="…" aliases="…">` + the note truncated to the remaining budget + a #diary_read
  *       pointer + `</page>`.
  * @details
- * An id reference loads the first page carrying it that is not loaded yet; a name reference loads every
- * id-less page matching it by folded spelling. The first page goes in regardless of the remaining budget, the
+ * Each resolved page is loaded at most once. The first page goes in regardless of the remaining budget, the
  * next ones only while at least 40 codepoints of it remain. The spoofing warning (a name reference matching a
  * page that belongs to another id than the subject's) does not consume the budget and is emitted after all the
  * pages regardless of it, exactly as the Telegram path did.
