@@ -362,7 +362,7 @@ OpenAITools::Tool tools::diaryGrep(Diary& diary) {
                        entry.fileStemOrId(),
                        entry.fileStemOrId(),
                        entry_tools::inboundLinkCount(linkCounts, { entry.fileStemOrId(), entry.id }),
-                       diary.entryTextForModel(entry),
+                       diary.entryTextForSearch(entry),
                        page_lifecycle::entryDateUnix(entry),
                        { entry.id });
             }
@@ -596,7 +596,12 @@ OpenAITools::Tool tools::diaryGrep(Diary& diary) {
                     out += "## [[{}]]\n(already in the context above)\n\n"_format(hit.name);
                     continue;
                 }
-                const auto passage = includeContent ? search_passage::hitPassage(hit.lines, hit.matchedTerms, hit.matchedVariants, termDf) : AString {};
+                auto passage = includeContent ? search_passage::hitPassage(hit.lines, hit.matchedTerms, hit.matchedVariants, termDf) : AString {};
+                if (includeContent && hit.kind == NoteKind::ENTRY) {
+                    if (const auto* entry = diary.entryByNoteName(hit.name)) {
+                        passage = diary.entryClarification(*entry) + passage;
+                    }
+                }
                 if (entry_tools::alreadySkimmed(skimmed, hit.name, passage)) {
                     out += "## [[{}]]\n(matching excerpt already in the context above)\n\n"_format(hit.name);
                     continue;

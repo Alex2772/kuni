@@ -157,6 +157,27 @@ TEST(DiarySearchTest, ToolMetadata) {
     EXPECT_TRUE(tool.parameters.properties.at("max_results").nullable);
 }
 
+TEST(DiarySearchTest, PageClarificationSurvivesPassageSelectionByNumericIdAndFilename) {
+    auto openAI = _new<OpenAIMock>();
+    Diary diary({ .diaryDir = makeDiaryDir("diary_search_updates"), .openAI = openAI });
+    saveEntry(diary, "1738000001", "Log\nFirst version.\nThe red train leaves at three.", { 1.0, 0.0 });
+    saveEntry(diary, "1738000002", "The service has stopped.", { 0.0, 1.0 });
+    const auto source = noteNameOf(diary, "1738000002");
+    ASSERT_FALSE(source.empty());
+    diary.pages().save({ .title = "Schedule",
+                         .note = "> [!update] [[1738000001]]\n> Discontinued. [[./{}.md]]"_format(source) });
+    EXPECT_CALL(*openAI, embedding(testing::_, testing::_)).WillRepeatedly([](auto&&...) {
+        return AFuture<std::valarray<double>>(std::valarray<double> { 1.0, 0.0 });
+    });
+    auto tool = tools::diarySearch(diary);
+    OpenAITools tools {};
+    const auto result = util::await_synchronously(tool.handler(
+        ctxFor(tools, AJson::Object { { "query", "train" }, { "max_results", 1 } })));
+    const auto passage = passageAfterAttrLine(result, "1738000001");
+    EXPECT_TRUE(passage.startsWith("Page clarification: Discontinued. [[{}]]\nEarlier entry: "_format(source))) << result;
+    EXPECT_TRUE(passage.contains("**train**")) << result;
+}
+
 TEST(DiarySearchTest, ReturnsCardsWithIdRelatednessAndReadStats) {
     auto openAI = _new<OpenAIMock>();
     auto diaryDir = makeDiaryDir("diary_search_diary");

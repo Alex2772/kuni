@@ -330,7 +330,10 @@ Diary::Diary(Init init)
              // a page write changes the links of the vault (the pages' notes are part of the all-notes link
              // index): the index built before the write answers for the pages as they were then. The lambda
              // dereferences the index on the first save, long after the construction has finished.
-             .onSaved = [this] { invalidateLinkIndex(); },
+             .onSaved = [this] {
+                 invalidateLinkIndex();
+                 mPageClarifications.reset();
+             },
              .noteForModel = [this](const Pages::Page& page) {
                  const auto& index = memoryUpdates();
                  auto note = page_sections::forRecall(page.note);
@@ -459,6 +462,23 @@ AString Diary::digestTitleForModel(const Digests::Digest& digest) const {
 }
 
 AString Diary::entryTextForModel(const EntryEx& entry) const {
+    auto text = entryTextForSearch(entry);
+    if (auto recent = entryClarification(entry); !recent.empty()) {
+        return recent + text;
+    }
+    return text;
+}
+
+AString Diary::entryClarification(const EntryEx& entry) const {
+    const auto& index = *mPageClarifications;
+    const auto found = index.find(entry.id);
+    if (found == index.end() || memoryUpdates().entryAnchors.contains(entry.id)) {
+        return {};
+    }
+    return found->second;
+}
+
+AString Diary::entryTextForSearch(const EntryEx& entry) const {
     const auto& direct = memoryUpdates().direct;
     const auto it = direct.find(entry.id);
     if (it == direct.end()) {

@@ -7,6 +7,25 @@ class Diary;
 
 namespace memory_updates {
 
+/** A page author's interpretation of two or more dated originals, distinct from a verified subject update. */
+struct Clarification {
+    AStringVector oldIds;
+    AString newId;
+    AString newNote;
+    AString text;
+
+    bool operator==(const Clarification&) const = default;
+};
+
+struct Clarifications {
+    AVector<Clarification> items;
+    AString error;
+};
+
+/** Obsidian callout: "> [!update] [[old]]" then "> Short clarification. [[new]]". */
+[[nodiscard]] Clarifications parseClarifications(const Diary& diary, AStringView body);
+[[nodiscard]] AMap<AString, AString> buildPageClarifications(Diary& diary);
+
 struct Record {
     memory_update::Update update;
     AString id;
