@@ -352,6 +352,9 @@ public:
     [[nodiscard]] const memory_updates::Index& memoryUpdates() const { return *mMemoryUpdates; }
     [[nodiscard]] AString digestTextForModel(const Digests::Digest& digest) const;
     [[nodiscard]] AString digestTitleForModel(const Digests::Digest& digest) const;
+    /** Search the original projected text. Attach the page clarification only after choosing the passage. */
+    [[nodiscard]] AString entryTextForSearch(const EntryEx& entry) const;
+    [[nodiscard]] AString entryClarification(const EntryEx& entry) const;
     [[nodiscard]] AString entryTextForModel(const EntryEx& entry) const;
 
     /**
@@ -733,6 +736,7 @@ public:
         mNameIndex.reset();
         mSubjectUpdates.reset();
         mMemoryUpdates.reset();
+        mPageClarifications.reset();
         mNoteLinkCounts.reset();
     }
 
@@ -920,6 +924,9 @@ private:
     static SubjectUpdates buildSubjectUpdates(const std::list<EntryEx>& listing);
     aui::lazy<SubjectUpdates> mSubjectUpdates = [this] { return buildSubjectUpdates(*mCachedDiary); };
     aui::lazy<memory_updates::Index> mMemoryUpdates = [this] { return memory_updates::buildIndex(*this); };
+    aui::lazy<AMap<AString, AString>> mPageClarifications = [this] {
+        return memory_updates::buildPageClarifications(*this);
+    };
 
     /**
      * @brief The per-target link counts of the vault (see {@link noteLinkCounts}), built lazily on the first use

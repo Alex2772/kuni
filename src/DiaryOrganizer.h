@@ -2,6 +2,7 @@
 
 #include "IOpenAIChat.h"
 #include "MaintenanceLog.h"
+#include "Pages.h"
 
 class Diary;
 
@@ -15,6 +16,8 @@ struct Options {
     AStringVector titles;
     AStringVector entries;
     AString focus;
+    AOptional<Pages::Page> candidate;
+    bool updatesOnly = false;
 };
 
 struct Result {
@@ -28,6 +31,7 @@ struct Result {
     int citationsWritten = 0;
     AStringVector createdTitles;
     AStringVector updatedTitles;
+    AString draft;
 };
 
 AFuture<Result> run(Diary& diary, Options options);

@@ -114,6 +114,54 @@ void saveTimelineFixture(Diary& diary, const APath& diaryDir) {
 }
 }   // namespace
 
+TEST(DiaryGrepTest, PageClarificationFollowsOldHitsWithoutChangingWhatMatches) {
+    auto openAI = _new<OpenAIMock>();
+    Diary diary({ .diaryDir = makeDiaryDir("diary_grep_updates"), .openAI = openAI });
+    saveEntry(diary, "1000", "We meet on Thursdays.");
+    saveEntry(diary, "1100", "Thursdays again.");
+    saveEntry(diary, "1200", "The meeting moved to Friday.");
+    saveEntry(diary, "1300", "The meeting was cancelled.");
+    const auto* old = diary.entryByNoteName("1000");
+    ASSERT_NE(old, nullptr);
+    EXPECT_EQ(diary.entryTextForModel(*old), "We meet on Thursdays.");
+
+    diary.pages().save({ .title = "Scheduling",
+                         .note = "> [!update] [[1000]] [[1100]]\n> Rescheduled. [[1200]]\n"
+                                 "> [!update] [[1000]]\n> Cancelled. [[1300]]" });
+    EXPECT_EQ(diary.entryTextForModel(*old), "Page clarification: Cancelled. [[1300]]\nEarlier entry: We meet on Thursdays.");
+    EXPECT_EQ(old->freeformBody, "We meet on Thursdays.");
+
+    auto tool = tools::diaryGrep(diary);
+    OpenAITools tools {};
+    const auto grep = [&](AString pattern, bool content = true) {
+        return util::await_synchronously(tool.handler(ctxFor(
+            tools, AJson::Object { { "pattern", std::move(pattern) }, { "include_content", content } })));
+    };
+    const auto hits = grep("Thursdays");
+    EXPECT_TRUE(hits.contains("Cancelled. [[1300]]\nEarlier entry: We meet on **Thursdays**.")) << hits;
+    EXPECT_TRUE(hits.contains("Rescheduled. [[1200]]\nEarlier entry: **Thursdays** again.")) << hits;
+    EXPECT_FALSE(grep("Thursdays", false).contains("Page clarification"));
+    EXPECT_FALSE(grep("Rescheduled").contains("## [[1100]]"));
+    diary.pages().save({ .title = "Scheduling", .note = "Ordinary citation. [[1000]] [[1300]]" });
+    EXPECT_EQ(diary.entryTextForModel(*old), old->freeformBody);
+}
+
+TEST(DiaryGrepTest, PageClarificationsRequireRealOriginalsInChronologicalOrder) {
+    auto openAI = _new<OpenAIMock>();
+    Diary diary({ .diaryDir = makeDiaryDir("diary_grep_bad_updates"), .openAI = openAI });
+    saveEntry(diary, "1000", "First");
+    saveEntry(diary, "1200", "Second");
+    for (const auto& bad : { "> [!update] [[1200]]\n> Wrong order [[1000]]",
+                             "> [!update] [[1000]]\n> Same [[1000]]",
+                             "> [!update] [[1000]]\n> Missing [[1300]]",
+                             "> [!update] [[pages/1000]]\n> Wrong folder [[1200]]",
+                             "> [!update] [[1000]]\n> No source",
+                             "> [!update] [[1000]]\n> [[1200]]",
+                             "> [!update] [[1000]]" }) {
+        EXPECT_FALSE(memory_updates::parseClarifications(diary, bad).error.empty()) << bad;
+    }
+}
+
 TEST(DiaryGrepTest, ToolMetadata) {
     auto openAI = _new<OpenAIMock>();
     Diary diary({.diaryDir = makeDiaryDir("diary_grep_diary"), .openAI = openAI});

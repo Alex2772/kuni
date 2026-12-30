@@ -15,8 +15,10 @@
 
 #include "entry_common.h"
 #include "util/frontmatter.h"
+#include "util/visible_text.h"
 #include "util/cosine_similarity.h"
 #include "PageLifecycle.h"
+#include "PageResolver.h"
 
 // Alex2772 (10 Dec 2026):
 // Pages are her working notes (one mechanism for all: no fixed entity types). They are written only by
@@ -369,34 +371,18 @@ inline bool matchesByName(const Pages::Page& page, AStringView name) {
 }
 
 /**
- * @brief Looks up a page in a listing by its exact title, then by an alias, then by file name (case-insensitive,
+ * @brief Looks up a page in a listing by title, file name or unique alias (case-insensitive,
  * Cyrillic included).
  */
 inline AOptional<Pages::Page> findPage(const AVector<Pages::Page>& pages, AStringView title) {
-    const auto folded = entry_tools::foldCase(title);
-    AOptional<Pages::Page> byAlias;
-    AOptional<Pages::Page> byFile;
-    for (const auto& page : pages) {
-        if (entry_tools::foldCase(page.title) == folded) {
-            return page;
-        }
-        for (const auto& alias : page.aliases) {
-            if (!byAlias && entry_tools::foldCase(alias) == folded) {
-                byAlias = page;
-            }
-        }
-        if (!byFile && page.fileName == title) {
-            byFile = page;
-        }
+    if (const auto match = PageResolver(pages).resolve(title)) {
+        return pages[*match];
     }
-    if (byAlias) {
-        return byAlias;
-    }
-    return byFile;
+    return {};
 }
 
 /**
- * @brief Looks up a page by its exact title, then by an alias, then by file name (case-insensitive, Cyrillic
+ * @brief Looks up a page by title, file name or unique alias (case-insensitive, Cyrillic
  * included).
  */
 inline AOptional<Pages::Page> findPage(const Pages& pages, AStringView title) {
@@ -493,6 +479,8 @@ struct PageLink {
 
 inline AVector<PageLink> outgoingLinks(const Pages& pages, AStringView note) {
     AVector<PageLink> result;
+    const auto listing = pages.list();
+    const PageResolver resolver(listing);
     ASet<AString> seen;
     const auto bytes = note.bytes();
     for (auto pos = bytes.find("[["); pos != std::string_view::npos;) {
@@ -515,8 +503,8 @@ inline AVector<PageLink> outgoingLinks(const Pages& pages, AStringView note) {
             continue;
         }
         seen << target;
-        if (auto resolved = findPage(pages, target)) {
-            result << PageLink { .target = std::move(target), .resolved = true, .resolvedTo = resolved->title };
+        if (auto resolved = resolver.resolve(target)) {
+            result << PageLink { .target = std::move(target), .resolved = true, .resolvedTo = listing[*resolved].title };
         } else {
             result << PageLink { .target = std::move(target), .resolved = false, .resolvedTo = {} };
         }
@@ -590,6 +578,59 @@ inline bool isWordCodepoint(char32_t codepoint) {
            (codepoint >= '0' && codepoint <= '9') || codepoint == '_' || codepoint == '@';
 }
 
+inline bool mentionsWholeName(std::string_view text, std::string_view name) {
+    if (name.empty()) {
+        return false;
+    }
+    for (auto pos = text.find(name); pos != std::string_view::npos; pos = text.find(name, pos + 1)) {
+        const auto end = pos + name.size();
+        if ((pos == 0 || !isWordCodepoint(codepointBefore(text, pos))) &&
+            (end == text.size() || !isWordCodepoint(decodeCodepoint(text, end)))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Keep each set of alternatives together. A truncated set could make a namesake look unique.
+inline AString ambiguityHints(const Pages& vault, const AVector<Pages::Page>& pages, const PageResolver& resolver,
+                              AStringView text, bool includeDescriptions = true) {
+    std::size_t budget = 1'200;
+    if (resolver.ambiguousNames().empty()) {
+        return {};
+    }
+    const auto folded = Diary::foldedNoteName(text);
+    AString result;
+    for (const auto& [name, candidates] : resolver.ambiguousNames()) {
+        if (!mentionsWholeName(folded.bytes(), name.bytes())) {
+            continue;
+        }
+        AString group = "\nShared name “{}” — link only when the source identifies the subject, otherwise use "
+                        "plain text. Candidate descriptions are for disambiguation only.\n"_format(name);
+        for (const auto index : candidates) {
+            const auto& page = pages[index];
+            const auto& file = page.fileName.empty() ? page.title : page.fileName;
+            if (resolver.ambiguous(file)) {
+                continue;
+            }
+            group += "- [[{}]]"_format(file);
+            if (includeDescriptions) {
+                const auto rendered = vault.noteForModel(page);
+                const auto note = AStringView(rendered).trim();
+                const auto lead = util::visibleText(note.substr(0, note.find('\n')));
+                group += " — " + entry_tools::excerpt(lead, CARD_EXCERPT_CODEPOINTS);
+            }
+            group += "\n";
+        }
+        const auto length = entry_tools::codepointLength(group);
+        if (length <= budget) {
+            result += group;
+            budget -= length;
+        }
+    }
+    return result;
+}
+
 /**
  * @brief Codepoints of a UTF-8 string.
  */
@@ -630,7 +671,9 @@ struct LinkifyCandidate {
  * @brief The linkify candidates of a pages listing: every title, longest first — and every unambiguous alias when
  *       `linkAliases` asks for it.
  */
-inline AVector<LinkifyCandidate> linkifyCandidates(const AVector<Pages::Page>& pages, bool linkAliases) {
+inline AVector<LinkifyCandidate> linkifyCandidates(const AVector<Pages::Page>& pages, bool linkAliases,
+                                                  AStringView excludedTitle = {}) {
+    const PageResolver resolver(pages);
     AMap<AString, int> aliasClaims;   // folded alias -> how many pages claim it
     for (const auto& page : pages) {
         ASet<AString> seen;
@@ -653,7 +696,10 @@ inline AVector<LinkifyCandidate> linkifyCandidates(const AVector<Pages::Page>& p
                                          .isAlias = isAlias };
     };
     for (const auto& page : pages) {
-        if (!page.title.empty()) {
+        if (!excludedTitle.empty() && page.title == excludedTitle) {
+            continue;
+        }
+        if (!page.title.empty() && !resolver.ambiguous(page.title)) {
             push(page.title, "[[{}]]"_format(page.title), false);
         }
         if (!linkAliases) {
@@ -668,7 +714,7 @@ inline AVector<LinkifyCandidate> linkifyCandidates(const AVector<Pages::Page>& p
             if (folded.empty() || !seen.insert(folded).second) {
                 continue;
             }
-            if (aliasClaims[folded] > 1) {
+            if (aliasClaims[folded] > 1 || resolver.ambiguous(alias)) {
                 continue;   // two pages claim this alias: linking it would choose for the reader
             }
             push(alias, "[[{}|{}]]"_format(page.title, alias), true);
@@ -704,11 +750,12 @@ inline AVector<LinkifyCandidate> linkifyCandidates(const AVector<Pages::Page>& p
  * and lowercase spellings as aliases, and wrapping them links wrong (a lowercase alias can be a common word) and
  * adds two and a half times as many links again. `misc.linkify_page_aliases` turns the alias wrapping on.
  */
-inline AString linkifyPageTitles(AStringView note, const AVector<Pages::Page>& pages, bool linkAliases = false) {
+inline AString linkifyPageTitles(AStringView note, const AVector<Pages::Page>& pages, bool linkAliases = false,
+                                 AStringView excludedTitle = {}) {
     if (pages.empty()) {
         return AString(note);
     }
-    const auto candidates = linkifyCandidates(pages, linkAliases);
+    const auto candidates = linkifyCandidates(pages, linkAliases, excludedTitle);
     AString result;
     const auto bytes = AStringView(note).bytes();
     std::size_t copied = 0;
@@ -767,7 +814,7 @@ inline AString linkifyPageTitles(AStringView note, const AVector<Pages::Page>& p
  * @details
  * The model writes whatever it remembers — [[Лиса]], [[лисичка]], [[Лиса Смирнова]] may be the same person — and
  * the saved note must link the way the vault reads. Every link is normalized against the existing pages through
- * {@link findPage} (title, then alias, then file name; case- and whitespace-tolerant), never by similarity: a name
+ * {@link PageResolver} (title, file name or unique alias, case- and whitespace-tolerant), never by similarity: a name
  * is not an identity, two people can share one. `[[X|X]]` collapses to `[[X]]` — as does a link whose alias is the
  * page's exact title while its target is that title's alias or case/spacing variant, which the as-written collapse
  * above cannot see; a target that is the page's title
@@ -780,54 +827,7 @@ inline AString linkifyPageTitles(AStringView note, const AVector<Pages::Page>& p
  * (`kuni diary-linkify`); the Diary overload reads the pages folder per call, as the save path does.
  */
 inline AString normalizeLinks(const AVector<Pages::Page>& pages, AStringView note) {
-    AString result;
-    const auto bytes = note.bytes();
-    std::size_t copied = 0;
-    for (auto pos = bytes.find("[["); pos != std::string_view::npos;) {
-        const auto end = bytes.find("]]", pos + 2);
-        if (end == std::string_view::npos) {
-            break;
-        }
-        auto target = AString(bytes.substr(pos + 2, end - pos - 2));
-        AString alias;
-        if (auto bar = target.find('|'); bar != AString::NPOS) {
-            alias = AString(AStringView(target).substr(bar + 1).trim());
-            target = AString(AStringView(target).substr(0, bar).trim());
-        }
-        if (alias == target) {
-            alias.clear();   // [[X|X]] is just [[X]]
-        }
-        result += AString(bytes.substr(copied, pos - copied));
-        if (auto page = findPage(pages, target)) {
-            // Alex2772 (12 Dec 2026): the alias can equal the page's exact title while the target resolves
-            // through an alias or a case/spacing variant ([[alias-spelling|ExactTitle]], [[lowercase|Title]):
-            // canonicalizing the target would print [[Title|Title]] — the very [[X|X]] the collapse above
-            // exists to prevent. Such a link prints as [[Title]]: the visible word stays what the model showed.
-            if (alias == page->title) {
-                result += "[[{}]]"_format(page->title);
-            } else if (Diary::foldedNoteName(target) == Diary::foldedNoteName(page->title)) {
-                // already the page's title (up to case and spacing): canonicalize the spelling
-                if (alias.empty()) {
-                    result += "[[{}]]"_format(page->title);
-                } else {
-                    result += "[[{}|{}]]"_format(page->title, alias);
-                }
-            } else {
-                // a known alias or file name: link the main page, the visible word stays as written
-                result += "[[{}|{}]]"_format(page->title, alias.empty() ? target : alias);
-            }
-        } else {
-            // an entry, a digest, or a name that names nothing: untouched
-            if (alias.empty()) {
-                result += "[[{}]]"_format(target);
-            } else {
-                result += "[[{}|{}]]"_format(target, alias);
-            }
-        }
-        copied = end + 2;
-        pos = bytes.find("[[", copied);
-    }
-    return result + AString(bytes.substr(copied));
+    return PageResolver(pages).check(note).text;
 }
 
 inline AString normalizeLinks(Diary& diary, AStringView note) {
@@ -845,15 +845,17 @@ inline AString linkifyPageOwnNote(AStringView note,
                                   const AVector<Pages::Page>& pages,
                                   const Pages::Page& self,
                                   bool linkAliases = false) {
-    AVector<Pages::Page> others;
-    others.reserve(pages.size());
+    AVector<Pages::Page> listing;
+    listing.reserve(pages.size() + 1);
     for (const auto& page : pages) {
         const bool isSelf = page.title == self.title || (self.id() && page.id() == *self.id());
         if (!isSelf) {
-            others << page;
+            listing << page;
         }
     }
-    return linkifyPageTitles(note, others, linkAliases);
+    // Self participates in name collisions even though its own links are excluded.
+    listing << self;
+    return linkifyPageTitles(note, listing, linkAliases, self.title);
 }
 
 /**

@@ -176,7 +176,7 @@ Two more kinds of notes live in the same vault, both written outside the diary e
   resolve the way Obsidian resolves links — case-insensitively, with loose whitespace — and a digest is embedded
   without the markup. The pyramid is built by the binary itself: `kuni pyramid-build` clusters the entries
   (deterministically, groups of about six) and writes one digest per cluster, level by level, through the diary LLM
-  endpoint — every occurrence of an existing page's title in a digest is linked in code, so the links never depend on
+  endpoint — unambiguous page titles in a digest are linked in code, so the links never depend on
   the model alone. It is still a cache, rebuildable from the entries: a full run (`kuni pyramid-build`) keeps the
   digests already in the output folder and builds what is missing, and a running instance is maintained
   incrementally — every night the sleep builds only what the existing digests do not cover yet (see
@@ -188,7 +188,7 @@ Two more kinds of notes live in the same vault, both written outside the diary e
   additionally gives up on indigestible clusters after three failed nights (`--retry-given-up` retries them
   once, see **Sleeping**).
 
-Pages grow while Kuni sleeps. The overview keeps verbatim excerpts from levels 4, 3 and 2, each linked to its
+Pages grow while Kuni sleeps. With the organizer disabled, the overview keeps verbatim excerpts from levels 4, 3 and 2, each linked to its
 digest. When the upper layers have no usable excerpt, an L1 digest or an original entry supplies a cited
 prose introduction. The refresh also searches raw entries and all digest levels for excerpts that name the page by a
 canonical wikilink, an unambiguous title or a unique alias. The diary model selects up to four numbered passages.
@@ -203,8 +203,31 @@ The branch uses the existing memory budget and makes no additional model call.
 
 `kuni pages-organize` runs a tool-enabled diary session through `general.llm_diary` and previews its proposals.
 `--apply` publishes accepted citations to harness-owned pages. Repeat `--title` and `--entry` to replay a specific
-set of pages and source notes. The agent uses `list_new`, `diary_read`, `diary_grep`, and `propose_updates`. The
-kernel checks the page revision, subject and verbatim source, then appends the citation within the page budget.
+set of pages and source notes. The agent uses `list_new`, `diary_read` and `diary_grep` to gather evidence.
+`propose_updates` appends a verified quotation. `write_overview` submits complete prose with the assigned revision
+and original note IDs. The kernel checks the read sources, page links and body budget before publication.
+
+Shared names are left unlinked until the context distinguishes the subjects. The dump, digest builder
+and page editor receive a bounded list of matching files and opening descriptions. A canonical link
+can use a shared label, for example `[[Mercury (planet)|Mercury]]` alongside `[[Mercury (element)|Mercury]]`.
+Opening a conversation by numeric key does not also inject an unrelated namesake through a shared alias.
+
+A page can attach a clarification to an older entry using a two-line Obsidian callout.
+For example, replace the links below with the original file stems.
+
+```markdown
+> [!update] [[Earlier observation]]
+> The observatory revised the date after checking its logbook. [[Later observation]]
+```
+
+The editor must read and cite both originals. The later entry must have a newer timestamp.
+The clarification is an editorial interpretation. Search can show it alongside historical evidence.
+Existing verified updates retain their own attribution. The original notes stay unchanged.
+
+With `misc.diary_page_organizer` enabled, sleep and `pages-pass` also draft new articles this way.
+Creation requires two distinct read originals naming the subject. Unfinished groups remain in the lifecycle
+state for a later pass. A ten-minute scheduling window limits new drafting sessions per pass.
+The hot-reloaded `diary_overview.md` supplements `diary_organizer.md`.
 Search and reading use the same tools as the main conversation. Organizer reads leave source files and their
 usage counters intact. The citation pass is scoped to two pages and 20 recent entries, with 150 seconds for model calls.
 The maintenance journal records `organizer.tool`, `organizer.proposal`, and `organizer.done`. Enabling
@@ -216,7 +239,7 @@ The night organizer prioritizes one large page, reads its block catalog with `di
 and assigns the blocks to thematic pages with `move_blocks` and `finish_structure`. Each child has a backlink,
 and the original keeps its opening prose followed by short links. For a page without opening prose, the editor
 provides a factual introduction in `finish_structure`. Links are grouped
-under the relevant year, period, or topic. Several phases can share one topic index. The kernel checks the
+under the relevant year, period, or topic. Several phases can share one topic index. A single new detail links directly from the parent. The kernel checks the
 original revision and every output size before publishing the details and finally updating the overview.
 The structural pass has 280 seconds for model calls. It stops repeated tool batches against the same plan
 and repeated output exhaustion without progress. The nightly queue records the last attempt per page revision

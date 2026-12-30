@@ -182,6 +182,21 @@ TEST(PageInjectionTest, NameFallbackForIdLessPages) {
     EXPECT_TRUE(result.contains("<page title=\"Курсы английского\">")) << result;
 }
 
+TEST(PageInjectionTest, SharedNameCannotPullANamesakeIntoAConversation) {
+    Pages pages({ .diaryDir = makePagesTestDir("page_injection_namesakes") });
+    pages.save(Pages::Page { .title = "Лис (200)", .aliases = { "Лис" },
+                             .properties = { Pages::Property { .key = "id", .value = "200" } },
+                             .note = "Оператор телескопа." });
+    pages.save(Pages::Page { .title = "Лис (спутник)", .aliases = { "Лис" }, .note = "Спутник на орбите." });
+
+    const auto identified = page_injection::injectPages(
+        pages, { page_injection::PageById { 200 }, page_injection::PageByName { "Лис" } }, 2000);
+    EXPECT_TRUE(identified.contains("Оператор телескопа"));
+    EXPECT_FALSE(identified.contains("Спутник на орбите"));
+    const auto unknown = page_injection::injectPages(pages, { page_injection::PageByName { "Лис" } }, 2000);
+    EXPECT_FALSE(unknown.contains("<page "));
+}
+
 TEST(PageInjectionTest, SpoofWarning) {
     Pages pages({ .diaryDir = makePagesTestDir("page_injection_spoof") });
     pages.save(Pages::Page {

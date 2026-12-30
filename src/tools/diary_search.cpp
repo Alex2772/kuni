@@ -108,12 +108,19 @@ AFuture<AVector<AString>> relatedDigests(
  *        occurs in (a purely semantic hit) falls back to the beginning of the entry.
  */
 AString cardPassage(
+    const Diary& diary,
     const Diary::EntryEx& entry,
-    AStringView body,
     const AVector<search_passage::TermVariants>& terms,
     const AMap<AString, int>& termDf,
     std::size_t maxLines,
     std::size_t maxCodepoints) {
+    const auto clarification = diary.entryClarification(entry);
+    const auto reserved = entry_tools::codepointLength(clarification);
+    if (reserved >= maxCodepoints) {
+        return entry_tools::excerpt("Later clarification available. Open this entry with #diary_read.", maxCodepoints);
+    }
+    maxCodepoints -= reserved;
+    const auto body = diary.entryTextForSearch(entry);
     const auto foldedBody = entry_tools::foldCase(body);
     AVector<search_passage::TermVariants> matchedVariants;
     for (const auto& term : terms) {
@@ -122,7 +129,7 @@ AString cardPassage(
         }
     }
     if (matchedVariants.empty()) {
-        return entry_tools::excerpt(entry_tools::singleLine(body), maxCodepoints);
+        return clarification + entry_tools::excerpt(entry_tools::singleLine(body), maxCodepoints);
     }
     AVector<AString> matchedTerms;
     for (const auto& term : matchedVariants) {
@@ -135,7 +142,7 @@ AString cardPassage(
     for (auto& line : lines) {
         line.titleLine = titled && line.start == 0;
     }
-    return search_passage::hitPassage(lines, matchedTerms, matchedVariants, termDf, maxLines, maxCodepoints);
+    return clarification + search_passage::hitPassage(lines, matchedTerms, matchedVariants, termDf, maxLines, maxCodepoints);
 }
 
 /**
@@ -302,7 +309,7 @@ OpenAITools::Tool tools::diarySearch(Diary& diary) {
             AMap<AString, int> pageTermDf;
             if (includeContent) {
                 for (const auto& hit : pool) {
-                    const auto foldedBody = entry_tools::foldCase(diary.entryTextForModel(*hit.entry));
+                    const auto foldedBody = entry_tools::foldCase(diary.entryTextForSearch(*hit.entry));
                     for (const auto& term : terms) {
                         if (search_passage::containsVariant(foldedBody, term)) {
                             ++termDf[term.term];
@@ -348,8 +355,7 @@ OpenAITools::Tool tools::diarySearch(Diary& diary) {
                     out += "## [[{}]]\n(already in the context above)\n\n"_format(hit.entry->fileStemOrId());
                 } else {
                     const auto passage = includeContent
-                                           ? cardPassage(*hit.entry, diary.entryTextForModel(*hit.entry), terms, termDf,
-                                                         cardLines, cardChars)
+                                           ? cardPassage(diary, *hit.entry, terms, termDf, cardLines, cardChars)
                                            : AString {};
                     if (entry_tools::alreadySkimmed(skimmed, hit.entry->fileStemOrId(), passage)) {
                         out += "## [[{}]]\n(matching excerpt already in the context above)\n\n"_format(hit.entry->fileStemOrId());

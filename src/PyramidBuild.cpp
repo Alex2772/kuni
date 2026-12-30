@@ -4,6 +4,7 @@
 // sidecar embedding. See PyramidBuild.h.
 //
 
+#include "PageResolver.h"
 #include "PyramidBuild.h"
 
 #include "Digests.h"
@@ -17,6 +18,8 @@
 #include "util/frontmatter.h"
 #include "util/publish_file.h"
 #include "util/visible_text.h"
+#include "util/tokenize.h"
+#include "util/stop_words.h"
 
 #include <AUI/Common/AByteBuffer.h>
 #include <AUI/IO/AFileInputStream.h>
@@ -511,51 +514,47 @@ AOptional<DigestAnswer> conservativeAnswer(AStringView raw) {
 
 // ---------------------------------------------------------------- the prompts
 
-bool isMentioned(AStringView haystack, const Pages::Page& page) {
-    const auto folded = AString(haystack).lowercase();
-    if (folded.contains(AString(page.title).lowercase())) {
-        return true;
-    }
-    for (const auto& alias : page.aliases) {
-        if (folded.contains(AString(alias).lowercase())) {
-            return true;
-        }
-    }
-    return false;
-}
-
-/**
- * @brief The glossary block of a prompt: one line per page, up to a few aliases. Pages named in the sources come
- *       first; the block is capped, the rest is dropped (the model falls back to the ordinary name, which the
- *       link rules allow).
- */
-AString pagesBlock(const AVector<Pages::Page>& pages, AStringView sourcesText) {
+// Prefer pages mentioned in the sources. The same glossary budget also covers disambiguation hints.
+AString pagesBlock(const AVector<Pages::Page>& pages, const PageResolver& resolver, AStringView sourcesText,
+                   std::size_t budget) {
     if (pages.empty()) {
         return {};
     }
-    AVector<const Pages::Page*> ordered;
-    ordered.reserve(pages.size());
-    for (const auto& page : pages) {
-        ordered << &page;
+    const auto folded = Diary::foldedNoteName(sourcesText);
+    const auto mentioned = [&](AStringView name) {
+        return !name.empty() && page_tools::mentionsWholeName(folded.bytes(), Diary::foldedNoteName(name).bytes());
+    };
+    AVector<std::size_t> ordered;
+    for (std::size_t i = 0; i < pages.size(); ++i) {
+        if (!resolver.ambiguous(pages[i].title)) {
+            ordered << i;
+        }
     }
-    std::stable_sort(ordered.begin(), ordered.end(),
-                     [&](const Pages::Page* a, const Pages::Page* b) {
-                         return isMentioned(sourcesText, *a) > isMentioned(sourcesText, *b);
-                     });
+    std::stable_partition(ordered.begin(), ordered.end(), [&](std::size_t index) {
+        const auto& page = pages[index];
+        return mentioned(page.title) || std::ranges::any_of(page.aliases, mentioned);
+    });
     AString block =
       "Страницы, которые уже есть (название страницы — другие имена). Для них ставь в ссылке точно название страницы:";
     std::size_t total = codepointLength(block);
-    for (const auto* page : ordered) {
-        AString line = "- {}"_format(page->title);
-        if (!page->aliases.empty()) {
-            const auto shown =
-              std::min(page->aliases.size(), GLOSSARY_ALIASES_SHOWN);
-            const AStringVector aliases(page->aliases.begin(),
-                                        page->aliases.begin() + static_cast<std::ptrdiff_t>(shown));
-            line = "- {} — {}"_format(page->title, aliases.join(", "));
+    for (const auto index : ordered) {
+        const auto& page = pages[index];
+        AString line = "- {}"_format(page.title);
+        AStringVector aliases;
+        for (const auto& alias : page.aliases) {
+            const auto owner = resolver.resolve(alias);
+            if (owner && *owner == index) {
+                aliases << alias;
+                if (aliases.size() == GLOSSARY_ALIASES_SHOWN) {
+                    break;
+                }
+            }
+        }
+        if (!aliases.empty()) {
+            line = "- {} — {}"_format(page.title, aliases.join(", "));
         }
         const auto length = codepointLength(line);
-        if (total + length + 1 > GLOSSARY_CAP) {
+        if (total + length + 1 > budget) {
             break;
         }
         block += '\n';
@@ -569,11 +568,10 @@ AString pagesBlock(const AVector<Pages::Page>& pages, AStringView sourcesText) {
  * @brief The system prompt of a digest: the level picks the prompt file, the glossary of pages is inserted before
  *       the answer format (the link rules send the model to that list for exact titles).
  */
-AString systemPromptFor(int level, const AVector<Pages::Page>& pages, AStringView sourcesText,
-                        std::size_t sourceCount) {
+AString systemPromptFor(int level, const AString& block, std::size_t sourceCount) {
     const auto& base = level <= 1 ? prompts().pyramidBuild : prompts().pyramidBuildHigher;
     AString result = base;
-    if (const auto block = pagesBlock(pages, sourcesText); !block.empty()) {
+    if (!block.empty()) {
         auto anchorPos = base.bytes().find("\n\nOutput format:");
         if (anchorPos == std::string_view::npos) {
             anchorPos = base.bytes().find("\n\nФормат ответа:");
@@ -651,8 +649,16 @@ AString buildPrompt(const AVector<Item>& sources) {
     const auto per = std::min<std::size_t>(
       PER_SOURCE_CAP, std::max<std::size_t>(1200, PROMPT_CAP / std::max<std::size_t>(sources.size(), 1)));
     AString prompt;
+    AMap<AString, AString> seenDigests;
     std::size_t total = 0;
     for (const auto& source : sources) {
+        if (source.id.startsWith("digest-")) {
+            const auto [it, first] = seenDigests.try_emplace(source.body, source.id);
+            if (!first) {
+                prompt += "\n\n### источник {}\nДублирует {}."_format(source.id, it->second);
+                continue;
+            }
+        }
         auto body = truncateCodepoints(util::trimAscii(AStringView(source.body)), per);
         if (total + codepointLength(body) > PROMPT_CAP) {
             body = truncateCodepoints(body, std::max<std::size_t>(400, PROMPT_CAP - total));
@@ -935,7 +941,14 @@ AFuture<DigestOutcome> buildOne(Ctx& ctx, int level, int n, const AVector<Item>&
         userPrompt = "## Verified memory updates\n" + memory_updates::render(outcome.updates) + "\n" +
                      memory_update::apply(userPrompt, replacements);
     }
-    auto systemPrompt = systemPromptFor(level, ctx.pages, userPrompt, sources.size());
+    const PageResolver resolver(ctx.pages);
+    userPrompt = resolver.check(userPrompt).text;
+    // A namesake's preview may repeat the very claim this rebuild is replacing.
+    const auto hints = page_tools::ambiguityHints(ctx.diary.pages(), ctx.pages, resolver, userPrompt,
+                                                  replacements.empty());
+    const auto glossary = pagesBlock(ctx.pages, resolver, userPrompt, GLOSSARY_CAP - codepointLength(hints));
+    auto systemPrompt = systemPromptFor(level, glossary, sources.size());
+    userPrompt += hints;
     if (!outcome.updates.empty()) {
         systemPrompt += "\nVerified memory updates take precedence for current claims. Keep the chronology of "
                         "the earlier events and include their verified updates.";
@@ -965,6 +978,14 @@ AFuture<DigestOutcome> buildOne(Ctx& ctx, int level, int n, const AVector<Item>&
                 continue;
             }
             break;
+        }
+        const auto checked = resolver.check(parsed->body);
+        if (!checked.conflicts.empty() && attempts < MAX_ATTEMPTS && !ctx.budget.exhausted()) {
+            userPrompt += "\nAmbiguous or contradictory links in your answer: {}. Use a verified destination "
+                          "or plain text for these mentions."_format(checked.conflicts.join(", "));
+            kept = std::move(*parsed);
+            ++outcome.linksRetried;
+            continue;
         }
         if (brokenLinks(raw.content).empty()) {
             kept = std::move(*parsed);
@@ -1054,7 +1075,7 @@ AFuture<DigestOutcome> buildOne(Ctx& ctx, int level, int n, const AVector<Item>&
     // occurrence of an existing page's title the model left bare (aliases behind misc.linkify_page_aliases) — the
     // links must not depend on the model alone. The text is applied to the body only: the title line and the
     // `## Sources` section stay as they are.
-    body = page_tools::normalizeLinks(ctx.diary, body);
+    body = resolver.check(body).text;
     const auto modelLinks = countWikilinks(title) + countWikilinks(body);
     body = page_tools::linkifyPageTitles(body, ctx.pages, config().linkifyPageAliases);
     outcome.linksModel = static_cast<int>(modelLinks);
@@ -1773,16 +1794,69 @@ std::size_t pickSeedIndex(std::size_t count, std::default_random_engine& random)
     return std::uniform_int_distribution<std::size_t>(0, count - 1)(random);
 }
 
+// Compute document frequency only over the uncovered batch. Repeated participants lose
+// their influence, while a shared rare term or note distinguishes close neighbours.
+class TopicSignals {
+public:
+    explicit TopicSignals(const AVector<AStringView>& texts) {
+        for (auto text : texts) {
+            ASet<AString> terms;
+            for (const auto& word : util::tokenize(text)) {
+                if (word.size() >= 3 && !util::STOP_WORDS.contains(word) &&
+                    !Digests::isAllDigits(word)) {
+                    terms << word;
+                }
+            }
+            for (const auto& link : Diary::foldedLinkTargets(text)) {
+                terms << "[[" + link;
+            }
+            for (const auto& term : terms) {
+                ++mFrequency[term];
+            }
+            mTerms << std::move(terms);
+        }
+    }
+
+    float similarity(std::size_t a, std::size_t b, float cosine) const {
+        if (cosine < MIN_NIGHTLY_PAIR_COSINE || mTerms.size() < 2 * MIN_NIGHTLY_SOURCES) {
+            return cosine;
+        }
+        const auto& left = mTerms[a];
+        const auto& right = mTerms[b];
+        float support = 0.f;
+        for (const auto& term : left) {
+            if (right.contains(term)) {
+                const auto frequency = mFrequency.at(term);
+                const auto idf = std::log(static_cast<float>(mTerms.size()) / frequency);
+                support += term.startsWith("[[") ? 2.f * idf : idf;
+            }
+        }
+        // Keep the original hard cosine floor. Weak semantic neighbours need some
+        // corroboration. A strong paraphrase can still qualify with no shared words.
+        constexpr float MAX_ADJUSTMENT = 0.06f;
+        return cosine + MAX_ADJUSTMENT * std::clamp(support - 1.f, -1.f, 1.f);
+    }
+
+private:
+    AVector<ASet<AString>> mTerms;
+    AMap<AString, std::size_t> mFrequency;
+};
+
 AVector<AVector<std::size_t>> coherentClusters(const pyramid_cluster::VectorMatrix& vectors,
-                                              const SeedPicker& picksSeed, int target) {
+                                              const SeedPicker& picksSeed, int target,
+                                              const AVector<AStringView>& texts) {
     AVector<AVector<std::size_t>> clusters;
     if (target < MIN_NIGHTLY_SOURCES) {
         return clusters;
     }
     const auto count = vectors.rowCount();
+    if (!texts.empty() && texts.size() != count) {
+        throw AException("One topic text is required per embedding");
+    }
+    const TopicSignals topics(texts);
     const auto cosine = [&](std::size_t a, std::size_t b) {
         const auto row = vectors.row(a);
-        return std::inner_product(row.begin(), row.end(), vectors.row(b).begin(), 0.f);
+        return topics.similarity(a, b, std::inner_product(row.begin(), row.end(), vectors.row(b).begin(), 0.f));
     };
     AVector<bool> taken(count, false);
     AVector<std::size_t> remaining(count);
@@ -1916,8 +1990,12 @@ AFuture<BuildResult> buildIncremental(BuildOptions options, Diary& diary) {
     // runs on the thread pool, and only the digests are built from the coroutine, exactly as build() builds them —
     // the chat requests go through the same client on the same thread its curl multi runs on
     auto selectionTask = AUI_THREADPOOL_X [&] {
+        AVector<AStringView> texts;
+        for (const auto& row : clusterable) {
+            texts << AStringView(row.body);
+        }
         return coherentClusters(matrix, [](std::size_t count) { return pickSeedIndex(count, gRandomEngine); },
-                                options.target);
+                                options.target, texts);
     };
     const auto clusters = co_await selectionTask;
 
@@ -2097,9 +2175,13 @@ AFuture<BuildResult> buildIncremental(BuildOptions options, Diary& diary) {
         }
 
         auto levelTask = AUI_THREADPOOL_X [&] {
+            AVector<AStringView> texts;
+            for (const auto& row : clusterableRows) {
+                texts << AStringView(row.text);
+            }
             return coherentClusters(levelMatrix,
                                     [](std::size_t count) { return pickSeedIndex(count, gRandomEngine); },
-                                    options.target);
+                                    options.target, texts);
         };
         const auto levelClusters = co_await levelTask;
 

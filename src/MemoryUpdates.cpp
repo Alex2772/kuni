@@ -1,11 +1,36 @@
 #include "MemoryUpdates.h"
 
 #include "Diary.h"
+#include "util/context_dedup.h"
 
 #include <algorithm>
 
 namespace memory_updates {
 namespace {
+
+struct Original {
+    AString id;
+    AString note;
+};
+
+AOptional<Original> original(const Diary& diary, AStringView link) {
+    const auto reference = context_dedup::parseNoteReference(link);
+    if (reference.name.empty() || (reference.kind && *reference.kind != context_dedup::NoteKind::ENTRY)) {
+        return std::nullopt;
+    }
+    if (const auto* entry = diary.entryByNoteName(reference.name)) {
+        return Original { .id = entry->id, .note = entry->fileStemOrId() };
+    }
+    if (!Digests::isAllDigits(reference.name)) {
+        return std::nullopt;
+    }
+    const auto& entries = diary.list();
+    const auto entry = std::ranges::find(entries, reference.name, &Diary::EntryEx::id);
+    if (entry == entries.end()) {
+        return std::nullopt;
+    }
+    return Original { .id = entry->id, .note = entry->fileStemOrId() };
+}
 
 bool matches(const memory_update::Update& update, AStringView text) {
     return update.supplements || memory_update::uniqueMatch(text, update.oldText).hasValue();
@@ -36,6 +61,81 @@ void collectSubjectEntries(
 }
 
 }   // namespace
+
+Clarifications parseClarifications(const Diary& diary, AStringView body) {
+    constexpr AStringView MARKER = "> [!update]";
+    constexpr std::size_t MAX_TEXT = 300;
+    if (!body.contains(MARKER)) {
+        return {};
+    }
+    Clarifications result;
+    const auto lines = body.split('\n');
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        auto header = AStringView(lines[i]).trim(" \t\r");
+        if (!header.startsWith(MARKER)) {
+            continue;
+        }
+        header = header.substr(MARKER.size()).trim();
+        if (header.empty() || i + 1 == lines.size()) {
+            return { .error = "expected > [!update] [[old]] followed by > Clarification. [[new]]" };
+        }
+        const auto line = AStringView(lines[++i]).trim(" \t\r");
+        const auto at = line.rfind("[[");
+        if (!line.startsWith("> ") || at == AStringView::NPOS || !line.endsWith("]]")) {
+            return { .error = "end the clarification line with a newer original [[note]]" };
+        }
+        const auto text = line.substr(2, at - 2).trim();
+        if (text.empty() || Pages::bodySize(text) > MAX_TEXT || text.contains("[[") || text.contains("]]")) {
+            return { .error = "use 1–300 characters of plain text before the newer source" };
+        }
+        const auto newer = original(diary, line.substr(at));
+        if (!newer || newer->id.toLong().valueOr(0) <= 0) {
+            return { .error = "unknown newer entry: " + AString(line.substr(at)) };
+        }
+        Clarification item { .newId = newer->id, .newNote = newer->note, .text = AString(text) };
+        while (!header.empty()) {
+            const auto end = header.find("]]");
+            if (!header.startsWith("[[") || end == AStringView::NPOS) {
+                return { .error = "list only original [[notes]] after > [!update]" };
+            }
+            const auto link = header.substr(0, end + 2);
+            const auto older = original(diary, link);
+            if (!older || older->id.toLong().valueOr(0) <= 0 ||
+                older->id.toLong().valueOr(0) >= item.newId.toLong().valueOr(0)) {
+                return { .error = "expected an existing older entry: " + AString(link) };
+            }
+            if (!item.oldIds.contains(older->id)) {
+                item.oldIds << older->id;
+            }
+            header = header.substr(end + 2).trim();
+        }
+        result.items << std::move(item);
+    }
+    return result;
+}
+
+AMap<AString, AString> buildPageClarifications(Diary& diary) {
+    AMap<AString, AString> result;
+    AMap<AString, std::int64_t> newest;
+    for (const auto& page : diary.pages().list()) {
+        const auto parsed = parseClarifications(diary, page.note);
+        for (const auto& item : parsed.items) {
+            const auto date = item.newId.toLong().valueOr(0);
+            for (const auto& id : item.oldIds) {
+                if (date <= newest[id]) {
+                    continue;
+                }
+                newest[id] = date;
+                auto text = item.text;
+                text.replaceAll("&", "&amp;");
+                text.replaceAll("<", "&lt;");
+                text.replaceAll(">", "&gt;");
+                result[id] = "Page clarification: {} [[{}]]\nEarlier entry: "_format(text, item.newNote);
+            }
+        }
+    }
+    return result;
+}
 
 void merge(AVector<Record>& result, const AVector<Record>& updates) {
     for (const auto& record : updates) {

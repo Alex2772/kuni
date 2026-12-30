@@ -286,7 +286,8 @@ constexpr float MIN_NIGHTLY_PAIR_COSINE = 0.60f;
  * thread pool ({@link buildIncremental} does).
  */
 AVector<AVector<std::size_t>> coherentClusters(const pyramid_cluster::VectorMatrix& vectors,
-                                              const SeedPicker& picksSeed, int target = pyramid_cluster::TARGET);
+                                              const SeedPicker& picksSeed, int target = pyramid_cluster::TARGET,
+                                              const AVector<AStringView>& texts = {});
 
 /**
  * @brief What one sleep consolidates: the incremental pyramid build over what the digests folder does not cover

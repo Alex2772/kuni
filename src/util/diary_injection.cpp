@@ -748,7 +748,7 @@ AVector<page_view::Source> linkedDetailSources(Diary& diary,
     const auto addEntry = [&](AStringView name) {
         const auto entry = diary.entryByNoteName(name);
         if (!entry || result.size() >= MAX_DETAIL_ENTRIES || !seenEntries.insert(entry->id).second ||
-            stale.contains(entry->id) || page_tools::isMemoryUpdate(*entry) ||
+            stale.contains(entry->id) || !diary.entryClarification(*entry).empty() || page_tools::isMemoryUpdate(*entry) ||
             entryTooOld(*entry, now, static_cast<std::int64_t>(config().diaryInjectionMaxAgeDays)) ||
             entry->freeformBody.contains("｜") || onCooldown.indexOf(entry->id).hasValue() ||
             entryEvidenceShown(diary, *entry, context)) {
@@ -1012,7 +1012,7 @@ AFuture<AOptional<RecentEvidence>> questionEvidence(
     if (onCooldown.indexOf(entry.id).hasValue() || entryEvidenceShown(diary, entry, context)) {
         co_return std::nullopt;
     }
-    const auto projected = diary.entryTextForModel(entry);
+    const auto projected = diary.entryTextForSearch(entry);
     AStringView source = projected;
     auto matchedTerms = matches.at(entry.id);
     AVector<search_passage::TermVariants> matchedVariants;
@@ -1048,7 +1048,13 @@ AFuture<AOptional<RecentEvidence>> questionEvidence(
             line.titleLine = line.start == 0;
         }
     }
-    const auto passage = search_passage::hitPassage(lines, matchedTerms, matchedVariants, termDf, 3, config().diaryInjectionMaxChars);
+    const auto clarification = diary.entryClarification(entry);
+    const auto reserved = entry_tools::codepointLength(clarification);
+    const auto budget = static_cast<std::size_t>(config().diaryInjectionMaxChars);
+    if (!clarification.empty() && reserved >= budget) {
+        co_return std::nullopt;
+    }
+    const auto passage = search_passage::hitPassage(lines, matchedTerms, matchedVariants, termDf, 3, budget - reserved);
     if (passage.empty()) {
         co_return std::nullopt;
     }
@@ -1059,7 +1065,7 @@ AFuture<AOptional<RecentEvidence>> questionEvidence(
         .entryId = entry.id,
         .card =
             "<diary_entry id={} rel={:.2f}>\n{}\ndiary_read({}) opens the full entry; diary_search searches more\n</diary_entry>\n"_format(
-                entry.id, best->relatedness, passage, entry.id),
+                entry.id, best->relatedness, clarification + passage, entry.id),
     };
 }
 

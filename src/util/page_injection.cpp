@@ -53,26 +53,15 @@ injectPages(const Pages& pages, const AVector<PageReference>& pageReferences, st
         out += block;
     };
 
-    // the first page carrying the id; each page is injected once
-    auto pushById = [&](std::int64_t id) {
-        for (const auto& page : all) {
-            if (page.id() == id && !alreadyInjected(page)) {
-                pushPage(page);
-                break;
-            }
+    const PageResolver resolver(all);
+    const auto pushById = [&](std::int64_t id) {
+        if (const auto index = resolver.resolve({}, id); index && !alreadyInjected(all[*index])) {
+            pushPage(all[*index]);
         }
     };
-
-    // the id-less pages matching the name by folded spelling, all of them: a numeric key always takes
-    // precedence over a name
-    auto pushByName = [&](AStringView name) {
-        for (const auto& page : all) {
-            if (page.id() || alreadyInjected(page)) {
-                continue;
-            }
-            if (page_tools::matchesByName(page, name)) {
-                pushPage(page);
-            }
+    const auto pushByName = [&](AStringView name) {
+        if (const auto index = resolver.resolve(name); index && !all[*index].id() && !alreadyInjected(all[*index])) {
+            pushPage(all[*index]);
         }
     };
 
