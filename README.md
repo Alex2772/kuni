@@ -1,8 +1,8 @@
 # kuni (くに)
 
-LLM character AI. It interacts with the world through a text-based Telegram Client optimized for LLM (tdlib; not to be
-confused with Telegram Bot API). It features RAG (persistent memory storage with ANN search) and nightly sanity
-checks.
+LLM character AI (serverside harness). It interacts with the world through a text-based Telegram Client optimized for
+LLM (tdlib; not to be confused with Telegram Bot API). It features RAG (persistent memory storage with ANN search)
+and nightly sanity checks.
 
 ## Goals
 
